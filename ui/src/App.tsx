@@ -218,6 +218,24 @@ export function App() {
             tone={snapshot.banner.tone}
             title={snapshot.banner.title}
             onDismiss={() => setDismissedBanner(bannerKey)}
+            action={
+              snapshot.banner.title.toLowerCase().includes("winfsp") ||
+              snapshot.banner.message.toLowerCase().includes("rclone")
+                ? {
+                    label: "Install now",
+                    onClick: () => {
+                      notify("Installing WinFsp & rclone via winget…");
+                      void api
+                        .installMountDeps()
+                        .then((msg) => {
+                          notify(msg);
+                          void refresh();
+                        })
+                        .catch((e) => notify(String(e)));
+                    },
+                  }
+                : undefined
+            }
           >
             {snapshot.banner.message}
           </Alert>

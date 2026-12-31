@@ -681,6 +681,11 @@ export const api = {
     return { removed_namespaces: 2, freed_bytes: 148_900_000, kept_dirty: 0, skipped_uncertain: 0 };
   },
 
+  async installMountDeps(): Promise<string> {
+    if (isTauriRuntime()) return invoke<string>("install_mount_deps");
+    return "WinFsp & rclone installer runs inside the Windows desktop app.";
+  },
+
   async startQrLogin(): Promise<AuthState> {
     if (isTauriRuntime()) return invoke<AuthState>("start_qr_login");
     mockState.auth.status = "qrpending";

@@ -218,6 +218,68 @@ async fn trigger_sandbox_flood_wait(
 }
 
 #[tauri::command]
+async fn install_mount_deps(state: State<'_, AppState>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let rclone_ok = td_core::Mounter::new(
+            state.engine.data_dir.join("cache"),
+            state.engine.is_sandbox(),
+        )
+        .rclone_available();
+        let winfsp_ok = td_core::Mounter::winfsp_installed();
+
+        let mut actions = Vec::new();
+        if !rclone_ok {
+            let status = std::process::Command::new("winget")
+                .args([
+                    "install",
+                    "--id",
+                    "Rclone.Rclone",
+                    "--exact",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                    "--silent",
+                ])
+                .status()
+                .map_err(|e| format!("Failed to start winget for rclone: {e}"))?;
+            if status.success() {
+                actions.push("rclone installed");
+            } else {
+                actions.push("rclone install failed (try manually)");
+            }
+        }
+        if !winfsp_ok {
+            let status = std::process::Command::new("winget")
+                .args([
+                    "install",
+                    "--id",
+                    "WinFsp.WinFsp",
+                    "--exact",
+                    "--accept-source-agreements",
+                    "--accept-package-agreements",
+                    "--silent",
+                ])
+                .status()
+                .map_err(|e| format!("Failed to start winget for WinFsp: {e}"))?;
+            if status.success() {
+                actions.push("WinFsp installed");
+            } else {
+                actions.push("WinFsp needs admin approval (run installer manually)");
+            }
+        }
+        if actions.is_empty() {
+            return Ok("WinFsp and rclone are already installed.".into());
+        }
+        return Ok(actions.join(" · "));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Ok("Automatic driver install is Windows-only.".into())
+    }
+}
+
+#[tauri::command]
 async fn create_drive(
     state: State<'_, AppState>,
     label: String,
@@ -406,6 +468,7 @@ pub fn run() {
             complete_sandbox_login,
             sign_out,
             trigger_sandbox_flood_wait,
+            install_mount_deps,
             create_drive,
             add_account,
             remove_account,
