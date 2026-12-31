@@ -1,0 +1,54 @@
+# Orbstow
+
+Windows app that shows Telegram accounts as drive letters. `crates/td-core` is the engine (no UI),
+`src-tauri` the window and tray, `ui` the React front end.
+
+## Commands
+
+- Everything: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`
+- One suite: `cargo test -p td-core --test drive_behaviour`
+- Real drive letters through rclone and WinFsp, no Telegram: `cargo test -p td-core --test explorer -- --ignored --test-threads=1`
+- Real Telegram, in its own test channels: `cargo run --release -p td-core --example live_check -- <data folder with a sign-in>`
+- UI: in `ui/`, `npm run build` (type-checks too)
+- Run the app: `npm --prefix ui run dev`, then
+  `cargo run -p orbstow --no-default-features -- --sandbox --data-dir <empty folder>`.
+  The sandbox is the real engine with real drive letters, but Telegram is replaced by memory.
+  `ORBSTOW_SANDBOX_DELAY=150` slows it down to the pace of a real connection.
+- Installer: `./scripts/fetch-tools.ps1`, then `npx @tauri-apps/cli@2 build --config src-tauri/tauri.release.json`. Needs
+  `TAURI_SIGNING_PRIVATE_KEY`; without that config there is no signing and rclone and WinFsp are missing.
+
+## Rules
+
+- Never start a development build without `--sandbox` or `--data-dir`: the default data folder holds the
+  user's real sign-in and drives.
+- Never commit session files, keys or drive data, and never print them.
+- No sample or placeholder data in the app. Show numbers only when the engine measured them.
+- Never create or mount a drive the user did not ask for.
+- UI texts are short, plain sentences. Rust errors reach the user through `TdError::user_message`.
+- `ui/src/knowns` is vendored from Knowns UI. Do not edit it; wrap its parts in `ui/src/components`.
+- `ui/src/lib/types.ts` mirrors the Rust structs by hand. Change both together.
+- Check a UI change in the real window: narrow (380 px) and wide, dark and light, by mouse and by keyboard.
+
+## Facts that are not obvious
+
+- A channel message is deleted only by the garbage queue in `db.rs`, after no file refers to it. Snapshots
+  carry that queue, otherwise deleted files return after a restore.
+- rclone gets its remote from a config file, never from `RCLONE_CONFIG_*` variables: those add a hash to the
+  cache folder's name, and files not handed over before a restart would be lost (`mount.rs`).
+- Windows can hold back the start of `rclone.exe` for minutes, so a mount can be cancelled and nothing may wait for it.
+- Transfer blocks are 512 KiB because grammers panics on 1 MiB answers (`telegram/transfer.rs`).
+- Telegram limits a file to 2000 MiB, so parts are at most 1900 MiB.
+- `reconcile` drops files whose channel vanished only after a second check. One failed check is often the network.
+- `custom-protocol` is on by default and embeds `ui/dist`. Without it the window loads the Vite server.
+- Channels carry `#td-` tags and backups say `telegram-drive`, the app's old name. Changing either breaks existing drives.
+- The public name must not contain "Telegram" (Telegram API terms 2.3), and sign-in must say the app is unofficial (2.2).
+
+## Website
+
+- `docs/` is the website (GitHub Pages from `main`). The app is also listed in the `picode-apps` repository.
+
+## Git
+
+- Commit, push or release only when asked. Then: branch from `main`, raise the version in `Cargo.toml` and
+  `ui/package.json`, update `CHANGELOG.md`, run all checks, open a pull request. After the merge, pushing the tag `vX.Y.Z` publishes the release.
+- No `Co-Authored-By` or "Generated with" lines.

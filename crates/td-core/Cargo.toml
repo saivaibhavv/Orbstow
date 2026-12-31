@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Core engine for TelegramDrive: virtual filesystem index, chunked multi-part storage, WebDAV server, Telegram MTProto backend, folder-to-channel sync, and Windows mounter."
+description = "Core engine for Orbstow: virtual filesystem index, chunked multi-part storage, WebDAV server, Telegram MTProto backend, folder-to-channel sync, and Windows mounter."
 
 [dependencies]
 tokio.workspace = true
@@ -31,37 +31,40 @@ quick-xml.workspace = true
 mime_guess.workspace = true
 directories.workspace = true
 qrcode.workspace = true
+hmac = "0.12"
+flate2 = "1"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
 ] }
 
-# Optional real Telegram MTProto backend (enable with `--features telegram`).
-# Uses grammers-client when compiling with full Telegram network access.
-[features]
-default = []
-telegram = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-mtsender", "dep:grammers-tl-types"]
+[dependencies.moka]
+version = "0.12"
+features = ["future"]
 
 [dependencies.grammers-client]
 version = "0.12"
-optional = true
 
 [dependencies.grammers-session]
 version = "0.12"
 default-features = false
 features = ["serde"]
-optional = true
 
 [dependencies.grammers-mtsender]
 version = "0.12"
-optional = true
 
 [dependencies.grammers-tl-types]
 version = "0.12"
-optional = true
 
 [dev-dependencies]
 tempfile = "3"

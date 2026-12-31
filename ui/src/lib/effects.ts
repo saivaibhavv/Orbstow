@@ -1,37 +1,60 @@
-import { createContext, useContext } from "react";
+// How lively the window is. "full" adds the WebGL effects, "minimal" keeps short transitions and
+// the border glow, "none" stops all motion. Kept per PC, because it depends on the graphics card.
+import { useSyncExternalStore } from "react";
 
-export type EffectsMode = "full" | "minimal" | "none";
+export type Effects = "full" | "minimal" | "none";
+const KEY = "td-effects";
 
-export const EFFECTS_STORAGE_KEY = "td-effects-mode";
+const read = (): Effects => {
+  const v = localStorage.getItem(KEY);
+  return v === "minimal" || v === "none" ? v : "full";
+};
 
-export function loadEffectsMode(): EffectsMode {
-  try {
-    const raw = localStorage.getItem(EFFECTS_STORAGE_KEY);
-    if (raw === "full" || raw === "minimal" || raw === "none") return raw;
-  } catch {}
-  return "minimal";
+let chosen = read();
+let systemReduced = false;
+const listeners = new Set<() => void>();
+const media = window.matchMedia.bind(window);
+
+const effective = (): Effects => (systemReduced || media("(prefers-reduced-motion: reduce)").matches ? "none" : chosen);
+
+function apply() {
+  document.documentElement.dataset.motion = effective() === "none" ? "off" : "on";
+  listeners.forEach((l) => l());
 }
 
-export function saveEffectsMode(mode: EffectsMode) {
-  try {
-    localStorage.setItem(EFFECTS_STORAGE_KEY, mode);
-  } catch {}
-  if (typeof document !== "undefined") {
-    document.documentElement.dataset.effects = mode;
-    if (mode === "none") {
-      document.documentElement.dataset.reducedMotion = "true";
-    }
+// Components with scripted motion ask the browser. Answer for the setting as well.
+window.matchMedia = (query) => {
+  const list = media(query);
+  if (!query.includes("prefers-reduced-motion: reduce") || effective() !== "none") return list;
+  return new Proxy(list, {
+    get(target, key) {
+      if (key === "matches") return true;
+      const v = Reflect.get(target, key, target) as unknown;
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+};
+media("(prefers-reduced-motion: reduce)").addEventListener("change", apply);
+apply();
+
+export function setEffects(next: Effects) {
+  chosen = next;
+  localStorage.setItem(KEY, next);
+  apply();
+}
+
+/** From the engine: the Windows setting "Animation effects" or an override for tests. */
+export function setSystemReduced(on: boolean) {
+  if (on !== systemReduced) {
+    systemReduced = on;
+    apply();
   }
 }
 
-export const EffectsContext = createContext<{
-  mode: EffectsMode;
-  setMode: (mode: EffectsMode) => void;
-}>({
-  mode: "minimal",
-  setMode: () => {},
-});
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => void listeners.delete(l);
+};
 
-export function useEffectsMode() {
-  return useContext(EffectsContext);
-}
+export const useEffects = () => useSyncExternalStore(subscribe, effective);
+export const useChosenEffects = () => useSyncExternalStore(subscribe, () => chosen);

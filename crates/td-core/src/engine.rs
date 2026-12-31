@@ -1,1459 +1,1772 @@
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+//! The application core: accounts, sign-in, drives, mounting and background work.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rand::RngCore;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::sync::{broadcast, RwLock};
+use tokio_util::sync::CancellationToken;
 
-use crate::config::{should_reduce_motion, AppConfig};
-use crate::crypto::ChunkCipher;
-use crate::drives::{DriveHealthSnapshot, DriveProfile, MergeQueueItem, QueueItemStatus, TelegramAccount};
-use crate::error::{TdError, TdResult};
-use crate::folders::FolderCoordinator;
-use crate::index::{
-    ChannelEntry, ChannelStorageStat, FilePart, IndexStats, IndexStore, Node, SyncChatEntry,
+use crate::config::{should_reduce_motion, AppConfig, MountEngineMode, ThemeMode};
+use crate::drive::{DriveRuntime, EngineEvent, EventBus};
+use crate::drives::{
+    label_from_tag, parse_tag, DiscoveredDrive, DriveChannelLink, DriveHealthSnapshot, DriveProfile, DriveStatus,
+    QueueItem, QueueItemStatus, TelegramAccount, COLORS, MAX_PART_MIB, MIN_PART_MIB,
 };
-use crate::mount::{cleanup_old_vfs_cache, CleanupReport, Mounter, MounterStatus};
+use crate::error::{TdError, TdResult};
+use crate::folders::label_from_home;
+use crate::index::{ChannelStorageStat, ChatRef, IndexStats, Node, SyncChatEntry};
+use crate::mount::{cleanup_old_vfs_cache, letter_in_use, normalize_letter, unsaved_files, used_letters};
+use crate::mount::{CleanupReport, Mount, MountRequest, MountTools, REMOTE};
 use crate::storage::{DialogSummary, FloodWaitState, MemoryStorage, StorageBackend};
-use crate::telemetry::{ActiveTransfer, TelemetrySnapshot, TelemetryStore};
-use crate::util::{categorize_file, key_of, now_ms, safe_windows_name, TELEGRAM_ROOT_FOLDER};
-use crate::webdav::{DriveServerState, RunningWebDav};
+use crate::telegram::{AccountClient, AccountPool, CodeOutcome, DriveStorage, FileSession, QrOutcome, UserInfo};
+use crate::telemetry::TelemetrySnapshot;
+use crate::uploads::UploadLimiter;
+use crate::util::{categorize_file, is_in_trash, join_path, mtime_ms, now_ms, safe_windows_name, TRASH_ROOT};
+use crate::webdav::WebDavServer;
 
-#[derive(Debug, Error)]
-#[error("{0}")]
-pub struct EngineCommandError(pub String);
+/// Changes are backed up once the drive was quiet this long…
+const BACKUP_QUIET_MS: i64 = 60_000;
+/// …or at the latest after this long.
+const BACKUP_LATEST_MS: i64 = 10 * 60_000;
+const QUEUE_ITEMS: usize = 100;
+/// A QR code nobody scans stops refreshing after this long.
+const QR_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum AuthStatus {
-    SignedOut,
-    Connecting,
-    QrPending,
-    CodePending,
-    PasswordPending,
-    SignedIn,
-    Error,
+pub enum LoginStep {
+    #[default]
+    Idle,
+    Qr,
+    Code,
+    Password,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthState {
-    pub status: AuthStatus,
-    pub user_name: Option<String>,
-    pub phone: Option<String>,
+/// A sign-in that is under way, for the first or a further account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoginState {
+    pub step: LoginStep,
     pub qr_svg: Option<String>,
+    pub phone: Option<String>,
     pub password_hint: Option<String>,
     pub error: Option<String>,
-    pub backend: String,
-    pub has_api_credentials: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCategoryStat {
     pub id: String,
-    pub label: String,
     pub files: u64,
     pub bytes: u64,
-    pub chunks: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Everything the window shows, sent once per second while it is visible.
+#[derive(Debug, Clone, Serialize)]
 pub struct EngineSnapshot {
     pub config: AppConfig,
-    pub auth: AuthState,
-    pub mounter: MounterStatus,
-    pub free_letters: Vec<String>,
-    pub system_used_letters: Vec<String>,
-    pub webdav_port: u16,
-    pub stats: IndexStats,
-    pub media_stats: Vec<MediaCategoryStat>,
-    pub channels: Vec<ChannelStorageStat>,
-    pub detached_channels: Vec<ChannelEntry>,
+    pub signed_in: bool,
+    pub login: LoginState,
+    pub tools: MountTools,
+    pub used_letters: Vec<String>,
     pub drives: Vec<DriveHealthSnapshot>,
-    pub merge_queue: Vec<MergeQueueItem>,
+    pub active_drive_id: Option<String>,
+    /// Changes whenever the files of the active drive change.
+    pub index_rev: u64,
+    pub stats: IndexStats,
+    pub media: Vec<MediaCategoryStat>,
+    pub channels: Vec<ChannelStorageStat>,
+    pub sync_chats: Vec<SyncChatEntry>,
+    pub queue: Vec<QueueItem>,
     pub telemetry: TelemetrySnapshot,
-    pub flood_wait: FloodWaitState,
-    pub uptime_seconds: u64,
+    pub flood_wait_seconds: u64,
     pub reduced_motion: bool,
     pub data_dir: String,
-    pub last_sync_at_ms: i64,
-    pub banner: Option<BannerNotice>,
+    pub sandbox: bool,
+    pub app_version: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BannerNotice {
-    pub tone: String, // "info" | "success" | "warning" | "danger"
-    pub title: String,
-    pub message: String,
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct NewDrive {
+    pub label: String,
+    pub letter: String,
+    pub color: String,
+    /// `None` spreads folders over all accounts.
+    pub account_id: Option<String>,
+    /// Turns on encryption.
+    pub passphrase: Option<String>,
+    pub mount_now: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EngineEvent {
-    pub kind: String,
-    pub message: String,
-    pub ts_ms: i64,
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DrivePatch {
+    pub label: Option<String>,
+    pub letter: Option<String>,
+    pub color: Option<String>,
+    pub cache_enabled: Option<bool>,
+    pub cache_size_gb: Option<u32>,
+    pub part_size_mib: Option<u64>,
+    pub mount_engine: Option<MountEngineMode>,
+    pub auto_mount: Option<bool>,
+    pub encryption_enabled: Option<bool>,
+    /// Needed when encryption is turned on for the first time on this PC.
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SettingsPatch {
+    pub theme: Option<ThemeMode>,
+    pub start_on_login: Option<bool>,
+    pub auto_sync_interval_min: Option<u32>,
+    pub max_concurrent_uploads: Option<u32>,
+    pub check_updates: Option<bool>,
+}
+
+#[derive(Default)]
+struct DerivedStats {
+    rev: u64,
+    stats: IndexStats,
+    media: Vec<MediaCategoryStat>,
+    channels: Vec<ChannelStorageStat>,
+    links: Vec<DriveChannelLink>,
+}
+
+#[derive(Default)]
+struct MountView {
+    since_ms: Option<i64>,
+    letter: Option<String>,
+    mode: Option<String>,
+    busy: bool,
+    problem: Option<String>,
+}
+
+impl MountView {
+    fn connected(&self) -> bool {
+        self.since_ms.is_some() && !self.busy
+    }
+
+    fn connecting(&self) -> bool {
+        self.since_ms.is_none() && self.busy
+    }
+}
+
+struct Drive {
+    rt: Arc<DriveRuntime>,
+    server: WebDavServer,
+    /// Held for the whole of a mount or unmount, so the two can never overlap.
+    mount: tokio::sync::Mutex<Option<Mount>>,
+    /// Ends a mount that is under way. Windows can hold one up for minutes.
+    stop_mounting: Mutex<CancellationToken>,
+    /// What `mount` is doing, readable without waiting for it.
+    view: Mutex<MountView>,
+    derived: Mutex<Arc<DerivedStats>>,
+    next_sync_ms: AtomicI64,
+    next_backup_ms: AtomicI64,
+}
+
+struct PendingLogin {
+    dir: PathBuf,
+    client: Arc<AccountClient>,
+    cancel: CancellationToken,
 }
 
 pub struct DriveEngine {
-    pub data_dir: PathBuf,
+    data_dir: PathBuf,
     config_path: PathBuf,
-    pub config: Arc<RwLock<AppConfig>>,
-    pub index: Arc<RwLock<IndexStore>>,
-    pub storage: Arc<dyn StorageBackend>,
-    memory_handle: Option<MemoryStorage>,
-    #[cfg(feature = "telegram")]
-    telegram_mgr: Option<Arc<crate::telegram::TelegramManager>>,
-    pub folders: Arc<FolderCoordinator>,
-    pub telemetry: Arc<Mutex<TelemetryStore>>,
-    mounter: Arc<Mutex<Mounter>>,
-    webdav: Arc<RwLock<Option<RunningWebDav>>>,
-    webdav_token: String,
-    pub auth: Arc<RwLock<AuthState>>,
-    pub cipher: Arc<RwLock<Option<ChunkCipher>>>,
-    started_at_ms: i64,
-    mounted_at_ms: Arc<Mutex<Option<i64>>>,
-    last_sync_at_ms: Arc<Mutex<i64>>,
-    mounted_drives: Arc<Mutex<std::collections::HashSet<String>>>,
-    merge_queue: Arc<Mutex<Vec<MergeQueueItem>>>,
-    sandbox_mode: bool,
-    events: broadcast::Sender<EngineEvent>,
+    config: StdRwLock<AppConfig>,
+    sandbox: Option<MemoryStorage>,
+    pool: Arc<AccountPool>,
+    drives: RwLock<BTreeMap<String, Arc<Drive>>>,
+    /// Creating, changing and removing drives happens one at a time.
+    drive_admin: tokio::sync::Mutex<()>,
+    limiter: Arc<UploadLimiter>,
+    events: EventBus,
+    login: Mutex<LoginState>,
+    pending: tokio::sync::Mutex<Option<PendingLogin>>,
+    tools: StdRwLock<MountTools>,
+    stopping: AtomicBool,
+    shutdown: CancellationToken,
+    /// Checks the connection now instead of at the next interval.
+    probe_now: tokio::sync::Notify,
+    /// Two processes on one data folder would corrupt each other's queues.
+    _lock: std::fs::File,
+}
+
+fn qr_svg(payload: &str) -> TdResult<String> {
+    use qrcode::render::svg::Color;
+    let code = qrcode::QrCode::new(payload).map_err(|e| TdError::InvalidInput(e.to_string()))?;
+    Ok(code
+        .render::<Color<'_>>()
+        .min_dimensions(200, 200)
+        .dark_color(Color("#171717"))
+        .light_color(Color("#FFFFFF"))
+        .build())
+}
+
+fn valid_label(raw: &str) -> TdResult<String> {
+    let label: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() {
+        return Err(TdError::InvalidInput("Give the drive a name".into()));
+    }
+    // Windows volume labels end at 32 characters.
+    if label.chars().count() > 32 {
+        return Err(TdError::InvalidInput("Drive names can have up to 32 characters".into()));
+    }
+    Ok(label)
+}
+
+/// Checks the last part of a path the user typed.
+fn valid_name(path: &str) -> TdResult<()> {
+    let name = path.rsplit('/').next().unwrap_or("");
+    if name.trim().is_empty() {
+        return Err(TdError::InvalidInput("Enter a name".into()));
+    }
+    if safe_windows_name(name, "") != name {
+        return Err(TdError::InvalidInput(
+            "Windows does not allow this name. Avoid \\ / : * ? \" < > | and a dot or space at the end.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_passphrase(p: &str) -> TdResult<&str> {
+    if p.chars().count() < 8 {
+        return Err(TdError::InvalidInput(
+            "Use at least 8 characters for the passphrase".into(),
+        ));
+    }
+    Ok(p)
+}
+
+/// The sandbox answers at once. `ORBSTOW_SANDBOX_DELAY` (milliseconds) makes it as slow as a real connection.
+fn sandbox_storage() -> MemoryStorage {
+    let storage = MemoryStorage::new();
+    if let Some(ms) = std::env::var("ORBSTOW_SANDBOX_DELAY").ok().and_then(|v| v.parse().ok()) {
+        storage.set_block_delay(Duration::from_millis(ms));
+    }
+    storage
 }
 
 impl DriveEngine {
-    /// Creates and initializes a `DriveEngine` using an isolated data directory.
-    /// When `sandbox_mode` is true, uses `MemoryStorage` pre-seeded with realistic demo data
-    /// and simulates virtual mounting without touching real Telegram, network, or Windows drives.
-    pub async fn new(data_dir: PathBuf, sandbox_mode: bool) -> TdResult<Self> {
-        std::fs::create_dir_all(&data_dir)?;
+    /// Opens the data folder. Works offline; no drive is created or mounted here.
+    pub async fn open(data_dir: PathBuf, sandbox: bool) -> TdResult<Arc<Self>> {
+        std::fs::create_dir_all(data_dir.join("accounts"))?;
+        let lock = std::fs::File::create(data_dir.join("engine.lock"))?;
+        lock.try_lock()
+            .map_err(|_| TdError::Storage("Orbstow is already running with this data folder".into()))?;
         let config_path = data_dir.join("config.json");
-        let index_path = data_dir.join("index.json");
-        let mut cfg = AppConfig::load(&config_path);
-        let had_existing = idx_exists_check(&index_path);
-        if sandbox_mode && cfg.drives.len() <= 1 {
-            let mut work = TelegramAccount::new_default();
-            work.id = "acc-work".into();
-            work.label = "Work Telegram".into();
-            work.phone = "+1 ••• ••• ••89".into();
-            work.color = "sky".into();
-            cfg.accounts = vec![TelegramAccount::new_default(), work];
-
-            let mut studio = DriveProfile::new_custom(
-                "drive-studio".into(),
-                "U".into(),
-                "Studio Media".into(),
-                "sky".into(),
-                Some("acc-work".into()),
-            );
-            studio.encryption_enabled = false;
-            studio.auto_mount = true;
-            let mut backups = DriveProfile::new_custom(
-                "drive-backups".into(),
-                "V".into(),
-                "Cold Backups".into(),
-                "amber".into(),
-                None, // Pooled across both accounts
-            );
-            backups.encryption_enabled = true;
-            backups.part_size_mib = 1000;
-            cfg.drives = vec![DriveProfile::default_primary(), studio, backups];
-            let _ = cfg.save(&config_path);
+        let mut config = AppConfig::load(&config_path)?;
+        if sandbox && config.accounts.is_empty() {
+            config.accounts.push(TelegramAccount {
+                id: "sandbox".into(),
+                label: "Sandbox".into(),
+                phone: String::new(),
+                user_id: 1,
+                connected: true,
+                color: COLORS[0].into(),
+                created_at_ms: now_ms(),
+            });
         }
-
-        let mut idx = IndexStore::new(index_path);
-        let loaded = idx.load();
-        let _ = had_existing;
-
-        #[cfg(feature = "telegram")]
-        let (storage, memory_handle, telegram_mgr): (
-            Arc<dyn StorageBackend>,
-            Option<MemoryStorage>,
-            Option<Arc<crate::telegram::TelegramManager>>,
-        ) = if sandbox_mode {
-            let mem = MemoryStorage::new();
-            mem.seed_sandbox_dialogs();
-            if !loaded {
-                seed_sandbox_index(&mut idx, &mem);
-                let _ = idx.save_now();
-            }
-            (Arc::new(mem.clone()), Some(mem), None)
-        } else {
-            let mgr = Arc::new(crate::telegram::TelegramManager::new(
-                data_dir.join("telegram.session.json"),
-            ));
-            let real_storage = Arc::new(crate::telegram::TelegramStorage::new(Arc::clone(&mgr)));
-            (real_storage, None, Some(mgr))
-        };
-
-        #[cfg(not(feature = "telegram"))]
-        let (storage, memory_handle): (Arc<dyn StorageBackend>, Option<MemoryStorage>) = {
-            let mem = MemoryStorage::new();
-            if sandbox_mode {
-                mem.seed_sandbox_dialogs();
-                if !loaded {
-                    seed_sandbox_index(&mut idx, &mem);
-                    let _ = idx.save_now();
-                }
-            }
-            (Arc::new(mem.clone()), Some(mem))
-        };
-
-        let index_arc = Arc::new(RwLock::new(idx));
-        let folders = Arc::new(FolderCoordinator::new(index_arc.clone(), storage.clone()));
-        let telemetry = Arc::new(Mutex::new(TelemetryStore::new()));
-        if sandbox_mode {
-            seed_sandbox_telemetry(&telemetry);
-        }
-
-        let mut token_bytes = [0u8; 24];
-        rand::rng().fill_bytes(&mut token_bytes);
-        let webdav_token = URL_SAFE_NO_PAD.encode(token_bytes);
-
-        let cache_dir = cfg
-            .cache_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("cache"));
-        let mounter = Mounter::new(cache_dir, sandbox_mode);
-        let auth_state = AuthState {
-            status: if sandbox_mode {
-                AuthStatus::SignedIn
-            } else {
-                AuthStatus::SignedOut
-            },
-            user_name: if sandbox_mode {
-                Some("Vaibhav (Sandbox)".to_string())
-            } else {
-                None
-            },
-            phone: if sandbox_mode {
-                Some("+91 ••••• •••42".to_string())
-            } else {
-                None
-            },
-            qr_svg: None,
-            password_hint: None,
-            error: None,
-            backend: storage.backend_name().to_string(),
-            has_api_credentials: sandbox_mode
-                || (cfg.api_id > 0
-                    && cfg
-                        .api_hash_secret
-                        .as_deref()
-                        .map(|s| s.len() >= 16)
-                        .unwrap_or(false)),
-        };
-
-        let mut initial_mounted = std::collections::HashSet::new();
-        if sandbox_mode {
-            initial_mounted.insert("drive-personal".into());
-            initial_mounted.insert("drive-studio".into());
-        }
-        let initial_queue = if sandbox_mode {
-            seed_sandbox_queue()
-        } else {
-            Vec::new()
-        };
-
-        let (events, _) = broadcast::channel(64);
-        let engine = Self {
-            data_dir,
+        let engine = Arc::new(Self {
+            limiter: UploadLimiter::new(config.max_concurrent_uploads as usize),
+            config: StdRwLock::new(config),
+            sandbox: sandbox.then(sandbox_storage),
+            pool: Default::default(),
+            drives: Default::default(),
+            drive_admin: Default::default(),
+            events: EventBus::default(),
+            login: Default::default(),
+            pending: Default::default(),
+            tools: StdRwLock::new(MountTools::detect()),
+            stopping: AtomicBool::new(false),
+            shutdown: CancellationToken::new(),
+            probe_now: Default::default(),
             config_path,
-            config: Arc::new(RwLock::new(cfg)),
-            index: index_arc,
-            storage,
-            memory_handle,
-            #[cfg(feature = "telegram")]
-            telegram_mgr,
-            folders,
-            telemetry,
-            mounter: Arc::new(Mutex::new(mounter)),
-            webdav: Arc::new(RwLock::new(None)),
-            webdav_token,
-            auth: Arc::new(RwLock::new(auth_state)),
-            cipher: Arc::new(RwLock::new(None)),
-            started_at_ms: now_ms(),
-            mounted_at_ms: Arc::new(Mutex::new(None)),
-            last_sync_at_ms: Arc::new(Mutex::new(if sandbox_mode { now_ms() - 48_000 } else { 0 })),
-            mounted_drives: Arc::new(Mutex::new(initial_mounted)),
-            merge_queue: Arc::new(Mutex::new(initial_queue)),
-            sandbox_mode,
-            events,
-        };
-
-        engine.start_webdav().await?;
-
-        // Attempt non-blocking session restore on launch in production mode
-        #[cfg(feature = "telegram")]
-        if !sandbox_mode {
-            if let Some(ref mgr) = engine.telegram_mgr {
-                let (api_id, api_hash) = {
-                    let c = engine.config.read().await;
-                    (c.api_id, c.api_hash_secret.clone().unwrap_or_default())
-                };
-                if api_id > 0 && api_hash.len() >= 16 && mgr.session_exists() {
-                    let mgr_c = Arc::clone(mgr);
-                    let auth_c = Arc::clone(&engine.auth);
-                    tokio::spawn(async move {
-                        match mgr_c.check_authorized(api_id, &api_hash).await {
-                            Ok(Some(user)) => {
-                                let mut a = auth_c.write().await;
-                                a.status = AuthStatus::SignedIn;
-                                a.user_name = Some(user.name.clone());
-                                a.phone = user.phone.clone();
-                                a.error = None;
-                            }
-                            Ok(None) => {
-                                let mut a = auth_c.write().await;
-                                a.status = AuthStatus::SignedOut;
-                            }
-                            Err(e) => {
-                                let mut a = auth_c.write().await;
-                                a.status = AuthStatus::Error;
-                                a.error = Some(e.to_string());
-                            }
-                        }
-                    });
-                }
+            data_dir,
+            _lock: lock,
+        });
+        engine.open_accounts();
+        engine.import_single_drive_layout();
+        for profile in engine.config().drives {
+            let id = profile.id.clone();
+            if let Err(e) = engine.open_drive(profile).await {
+                // One damaged drive must not take the others down.
+                engine.events.emit(
+                    "error",
+                    Some(&id),
+                    format!("A drive could not be opened: {}", e.user_message()),
+                );
             }
         }
-
+        engine.save_config()?;
         Ok(engine)
+    }
+
+    /// Starts background work and mounts the drives the user marked for it.
+    pub fn start(self: &Arc<Self>) {
+        tokio::spawn(self.clone().run_ticks());
+        tokio::spawn(self.clone().run_probes());
+        tokio::spawn(self.clone().run_sync());
+        tokio::spawn(self.clone().run_mount_watch());
+        let me = self.clone();
+        tokio::spawn(async move {
+            for d in me.config().drives.iter().filter(|d| d.auto_mount) {
+                let _ = me.mount(&d.id).await; // failures are shown on the drive's card
+            }
+        });
+    }
+
+    pub fn config(&self) -> AppConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    fn save_config(&self) -> TdResult<()> {
+        self.config.read().unwrap().save(&self.config_path)
+    }
+
+    /// Changes the config and writes it. On a write error the change is undone.
+    fn change_config<R>(&self, f: impl FnOnce(&mut AppConfig) -> R) -> TdResult<R> {
+        let mut g = self.config.write().unwrap();
+        let before = g.clone();
+        let r = f(&mut g);
+        if let Err(e) = g.save(&self.config_path) {
+            *g = before;
+            return Err(e);
+        }
+        Ok(r)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events.subscribe()
     }
 
-    fn emit(&self, kind: &str, message: impl Into<String>) {
-        let _ = self.events.send(EngineEvent {
-            kind: kind.to_string(),
-            message: message.into(),
-            ts_ms: now_ms(),
-        });
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
-    pub async fn start_webdav(&self) -> TdResult<u16> {
-        let mut guard = self.webdav.write().await;
-        if let Some(ref srv) = *guard {
-            return Ok(srv.port);
+    #[doc(hidden)]
+    pub fn accounts(&self) -> Arc<AccountPool> {
+        self.pool.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn sandbox_storage(&self) -> Option<MemoryStorage> {
+        self.sandbox.clone()
+    }
+
+    pub fn update_settings(&self, p: SettingsPatch) -> TdResult<AppConfig> {
+        self.change_config(|c| {
+            c.theme = p.theme.unwrap_or(c.theme);
+            c.start_on_login = p.start_on_login.unwrap_or(c.start_on_login);
+            c.check_updates = p.check_updates.unwrap_or(c.check_updates);
+            c.auto_sync_interval_min = p
+                .auto_sync_interval_min
+                .unwrap_or(c.auto_sync_interval_min)
+                .min(24 * 60);
+            c.max_concurrent_uploads = p.max_concurrent_uploads.unwrap_or(c.max_concurrent_uploads).clamp(1, 8);
+        })?;
+        let c = self.config();
+        self.limiter.set_max(c.max_concurrent_uploads as usize);
+        Ok(c.redacted())
+    }
+
+    // ── Accounts ─────────────────────────────────────────────────────────────
+
+    fn session_path(&self, account: &str) -> PathBuf {
+        self.data_dir.join("accounts").join(account).join("session.dat")
+    }
+
+    fn open_accounts(&self) {
+        if self.sandbox.is_some() {
+            return;
         }
-        let cfg = self.config.read().await.clone();
-        let state = Arc::new(DriveServerState {
-            index: self.index.clone(),
-            storage: self.storage.clone(),
-            folders: self.folders.clone(),
-            telemetry: self.telemetry.clone(),
-            token: Some(self.webdav_token.clone()),
-            drive_label: cfg.drive_label.clone(),
-            part_size: Arc::new(RwLock::new(cfg.part_size_bytes())),
-            cipher: self.cipher.clone(),
-            cancel_tokens: Mutex::new(Default::default()),
-            cancelled_paths: Mutex::new(Default::default()),
-        });
-        let srv = match RunningWebDav::start(cfg.webdav_port, state.clone()).await {
-            Ok(s) => s,
-            Err(_) if cfg.webdav_port != 0 => RunningWebDav::start(0, state).await?,
-            Err(e) => return Err(e),
-        };
-        let port = srv.port;
-        *guard = Some(srv);
-        self.emit("webdav", format!("Local WebDAV server ready on 127.0.0.1:{port}"));
-        Ok(port)
-    }
-
-    pub async fn webdav_port(&self) -> u16 {
-        self.webdav.read().await.as_ref().map(|s| s.port).unwrap_or(0)
-    }
-
-    pub fn webdav_token(&self) -> &str {
-        &self.webdav_token
-    }
-
-    pub async fn snapshot(&self) -> EngineSnapshot {
-        let cfg = self.config.read().await.redacted();
-        let auth = self.auth.read().await.clone();
-        let mounter_status = self.mounter.lock().unwrap().status();
-        let port = self.webdav_port().await;
-        let (stats, media_stats, channels, detached_channels) = {
-            let idx = self.index.read().await;
-            let detached = idx
-                .meta
-                .folders
-                .values()
-                .filter(|e| e.detached)
-                .cloned()
-                .collect::<Vec<_>>();
-            // Compute real media category counts/sizes from indexed files (zero hardcoded mock values)
-            let mut buckets: std::collections::BTreeMap<&'static str, (u64, u64, u64)> =
-                std::collections::BTreeMap::new();
-            for cat in ["Photos", "Videos", "Music", "Documents", "Archives", "Programs", "Other"] {
-                buckets.insert(cat, (0, 0, 0));
+        let accounts_dir = self.data_dir.join("accounts");
+        for e in std::fs::read_dir(&accounts_dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("pending-") {
+                let _ = std::fs::remove_dir_all(e.path());
             }
-            for node in idx.all_nodes() {
-                if node.is_dir() {
-                    continue;
+        }
+        let cfg = self.config();
+        let (api_id, api_hash) = cfg.api_credentials();
+        for (i, a) in cfg.accounts.iter().enumerate() {
+            let path = self.session_path(&a.id);
+            let mut old = vec![accounts_dir.join(format!("{}.session.json", a.id))];
+            if i == 0 {
+                old.push(self.data_dir.join("telegram.session.json"));
+            }
+            for o in old {
+                match FileSession::migrate_plaintext(&o, &path) {
+                    Ok(true) => tracing::info!("Protected an existing Telegram session"),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("An existing session could not be protected: {e}"),
                 }
-                let cat = categorize_file(&node.path, None);
-                let entry = buckets.entry(cat).or_insert((0, 0, 0));
-                entry.0 += 1;
-                entry.1 += node.size;
-                entry.2 += node.parts.len().max(1) as u64;
             }
-            let mstats: Vec<MediaCategoryStat> = ["Photos", "Videos", "Music", "Documents", "Archives", "Programs"]
-                .iter()
-                .map(|&name| {
-                    let (files, bytes, chunks) = buckets.get(name).copied().unwrap_or((0, 0, 0));
-                    MediaCategoryStat {
-                        id: name.to_lowercase(),
-                        label: name.to_string(),
-                        files,
-                        bytes,
-                        chunks,
-                    }
-                })
-                .collect();
-            (idx.stats(), mstats, idx.channel_stats(), detached)
-        };
-        let tel = self.telemetry.lock().unwrap().snapshot();
-        let flood_wait = self.storage.flood_wait();
-        let uptime_seconds = {
-            let base = self.mounted_at_ms.lock().unwrap().unwrap_or(self.started_at_ms);
-            ((now_ms() - base).max(0) / 1000) as u64
-        };
-        let last_sync = *self.last_sync_at_ms.lock().unwrap();
+            let opened = if path.exists() {
+                AccountClient::open(&path, api_id, &api_hash)
+            } else {
+                Err(TdError::AuthRequired("not signed in".into()))
+            };
+            match opened {
+                Ok(c) => {
+                    self.pool.insert(&a.id, c);
+                    self.set_connected(&a.id, true);
+                }
+                Err(e) => {
+                    tracing::warn!("Account needs a new sign-in: {e}");
+                    self.set_connected(&a.id, false);
+                }
+            }
+        }
+    }
 
-        let banner = if flood_wait.remaining_seconds() > 0 {
-            Some(BannerNotice {
-                tone: "warning".into(),
-                title: "Telegram rate limit active".into(),
-                message: format!(
-                    "Slowing requests automatically for {}s (FloodWait protection).",
-                    flood_wait.remaining_seconds()
-                ),
-            })
-        } else if let Some(ref w) = mounter_status.warning {
-            Some(BannerNotice {
-                tone: "warning".into(),
-                title: "WinFsp not detected".into(),
-                message: w.clone(),
-            })
-        } else if matches!(auth.status, AuthStatus::Error) {
-            Some(BannerNotice {
-                tone: "danger".into(),
-                title: "Connection error".into(),
-                message: auth
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Unable to reach Telegram.".into()),
-            })
-        } else {
-            None
-        };
-
-        let is_signed_in = matches!(auth.status, AuthStatus::SignedIn);
-        let queue = if is_signed_in {
-            self.merge_queue.lock().unwrap().clone()
-        } else {
-            Vec::new()
-        };
-        let mounted_set = self.mounted_drives.lock().unwrap().clone();
-        // Never expose drives before the user is actually connected to Telegram
-        let drives: Vec<DriveHealthSnapshot> = if !is_signed_in {
-            Vec::new()
-        } else {
-            cfg.drives
+    fn set_connected(&self, id: &str, connected: bool) {
+        let changed = self
+            .config
+            .read()
+            .unwrap()
+            .accounts
             .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let is_mounted = mounted_set.contains(&d.id) || (i == 0 && mounter_status.mounted);
-                let active_uploads = queue
-                    .iter()
-                    .filter(|q| q.drive_id == d.id && q.status == QueueItemStatus::Uploading)
-                    .count() as u32;
-                let conflicts = queue
-                    .iter()
-                    .filter(|q| q.drive_id == d.id && q.status == QueueItemStatus::Conflict)
-                    .count() as u32;
-                let status = if conflicts > 0 {
-                    "degraded"
-                } else if active_uploads > 0 && is_mounted {
-                    "syncing"
-                } else if is_mounted {
-                    "healthy"
-                } else {
-                    "idle"
-                };
-                DriveHealthSnapshot {
-                    drive: d.clone(),
-                    mounted: is_mounted,
-                    status: status.to_string(),
-                    latency_ms: if self.sandbox_mode {
-                        tel.latency_ms.saturating_add((i as u64) * 7)
-                    } else {
-                        tel.latency_ms
-                    },
-                    uptime_pct: if self.sandbox_mode {
-                        if conflicts > 0 { 96.8 } else if i == 1 { 99.6 } else { 99.9 }
-                    } else if conflicts > 0 {
-                        95.0
-                    } else if is_mounted {
-                        100.0
-                    } else {
-                        0.0
-                    },
-                    files: if i == 0 {
-                        stats.files
-                    } else if self.sandbox_mode {
-                        if i == 1 { 24 } else { 11 }
-                    } else {
-                        0
-                    },
-                    folders: if i == 0 {
-                        stats.folders
-                    } else if self.sandbox_mode {
-                        if i == 1 { 6 } else { 3 }
-                    } else {
-                        0
-                    },
-                    bytes: if i == 0 {
-                        stats.bytes
-                    } else if self.sandbox_mode {
-                        if i == 1 { 8_420_000_000 } else { 19_600_000_000 }
-                    } else {
-                        0
-                    },
-                    parts: if i == 0 {
-                        stats.total_parts
-                    } else if self.sandbox_mode {
-                        if i == 1 { 19 } else { 14 }
-                    } else {
-                        0
-                    },
-                    channels: if i == 0 {
-                        stats.active_channels
-                    } else if self.sandbox_mode {
-                        if i == 1 { 3 } else { 2 }
-                    } else {
-                        0
-                    },
-                    active_uploads,
-                    conflicts,
-                    upload_bps: if is_mounted && active_uploads > 0 { tel.upload_bps } else { 0 },
-                    download_bps: if is_mounted { tel.download_bps } else { 0 },
-                    sparkline: tel.history.iter().map(|h| h.latency_ms).collect(),
-                    mode: mounter_status.mode.clone().unwrap_or_else(|| "Ready".into()),
-                }
-            })
-            .collect()
-        };
-
-        EngineSnapshot {
-            config: cfg,
-            auth,
-            mounter: mounter_status,
-            free_letters: Mounter::free_drive_letters(),
-            system_used_letters: Mounter::system_used_letters(),
-            webdav_port: port,
-            stats,
-            media_stats,
-            channels,
-            detached_channels,
-            drives,
-            merge_queue: queue,
-            telemetry: tel,
-            flood_wait,
-            uptime_seconds,
-            reduced_motion: should_reduce_motion(),
-            data_dir: self.data_dir.display().to_string(),
-            last_sync_at_ms: last_sync,
-            banner,
+            .any(|a| a.id == id && a.connected != connected);
+        if changed {
+            let r = self.change_config(|c| {
+                c.accounts
+                    .iter_mut()
+                    .filter(|a| a.id == id)
+                    .for_each(|a| a.connected = connected)
+            });
+            if let Err(e) = r {
+                tracing::warn!("Saving the account state failed: {e}");
+            }
         }
     }
 
-    pub async fn mount_drive(&self) -> TdResult<String> {
-        let port = self.start_webdav().await?;
-        let cfg = self.config.read().await.clone();
-        let letter = {
-            let mut m = self.mounter.lock().unwrap();
-            m.mount(
-                &cfg.drive_letter,
-                port,
-                &self.webdav_token,
-                &cfg.drive_label,
-                cfg.cache_enabled,
-                cfg.cache_size_gb,
-                cfg.mount_engine,
-            )?
+    pub fn login_state(&self) -> LoginState {
+        self.login.lock().unwrap().clone()
+    }
+
+    fn set_login(&self, s: LoginState) -> LoginState {
+        *self.login.lock().unwrap() = s.clone();
+        s
+    }
+
+    async fn begin_login(&self) -> TdResult<(Arc<AccountClient>, CancellationToken)> {
+        if self.sandbox.is_some() {
+            return Err(TdError::InvalidInput("Sandbox mode does not use Telegram".into()));
+        }
+        self.cancel_login().await;
+        let dir = self
+            .data_dir
+            .join("accounts")
+            .join(format!("pending-{}", uuid::Uuid::new_v4().simple()));
+        let (api_id, api_hash) = self.config().api_credentials();
+        let client = AccountClient::open(&dir.join("session.dat"), api_id, &api_hash)?;
+        let cancel = CancellationToken::new();
+        *self.pending.lock().await = Some(PendingLogin {
+            dir,
+            client: client.clone(),
+            cancel: cancel.clone(),
+        });
+        Ok((client, cancel))
+    }
+
+    pub async fn cancel_login(&self) {
+        if let Some(p) = self.pending.lock().await.take() {
+            p.cancel.cancel();
+            let _ = std::fs::remove_dir_all(&p.dir);
+        }
+        self.set_login(LoginState::default());
+    }
+
+    async fn pending_client(&self) -> TdResult<Arc<AccountClient>> {
+        self.pending
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| p.client.clone())
+            .ok_or_else(|| TdError::InvalidInput("Start the sign-in again".into()))
+    }
+
+    /// Shows a QR code and keeps it fresh until it is scanned or the login is cancelled.
+    pub async fn start_qr_login(self: &Arc<Self>) -> TdResult<LoginState> {
+        let (client, cancel) = self.begin_login().await?;
+        let first = match self.qr_step(&client).await {
+            Ok((state, _)) => state,
+            Err(e) => {
+                self.cancel_login().await;
+                return Err(e);
+            }
         };
-        *self.mounted_at_ms.lock().unwrap() = Some(now_ms());
-        self.emit("mount", format!("Mounted TelegramDrive at {letter}:\\"));
+        let me = self.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + QR_LIFETIME;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                }
+                if tokio::time::Instant::now() > deadline {
+                    me.cancel_login().await;
+                    return;
+                }
+                match me.qr_step(&client).await {
+                    Ok((_, false)) => {}
+                    Ok((_, true)) => return,
+                    Err(e) => {
+                        if !cancel.is_cancelled() {
+                            me.login.lock().unwrap().error = Some(e.user_message());
+                        }
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                }
+            }
+        });
+        Ok(first)
+    }
+
+    /// Returns the new state and whether polling is over.
+    async fn qr_step(&self, client: &Arc<AccountClient>) -> TdResult<(LoginState, bool)> {
+        Ok(match client.poll_qr().await? {
+            QrOutcome::Waiting { url, .. } => {
+                let state = LoginState {
+                    step: LoginStep::Qr,
+                    qr_svg: Some(qr_svg(&url)?),
+                    ..Default::default()
+                };
+                // A cancelled login must not reappear.
+                if self
+                    .pending
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.client, client))
+                {
+                    self.set_login(state.clone());
+                }
+                (state, false)
+            }
+            QrOutcome::PasswordRequired { hint } => (
+                self.set_login(LoginState {
+                    step: LoginStep::Password,
+                    password_hint: hint,
+                    ..Default::default()
+                }),
+                true,
+            ),
+            QrOutcome::SignedIn(user) => (self.finish_login(user).await?, true),
+        })
+    }
+
+    pub async fn send_login_code(&self, phone: &str) -> TdResult<LoginState> {
+        let (client, _) = self.begin_login().await?;
+        if let Err(e) = client.send_code(phone).await {
+            self.cancel_login().await;
+            return Err(e);
+        }
+        Ok(self.set_login(LoginState {
+            step: LoginStep::Code,
+            phone: Some(phone.trim().into()),
+            ..Default::default()
+        }))
+    }
+
+    pub async fn verify_login_code(&self, code: &str) -> TdResult<LoginState> {
+        match self.pending_client().await?.verify_code(code).await? {
+            CodeOutcome::SignedIn(user) => self.finish_login(user).await,
+            CodeOutcome::PasswordRequired { hint } => Ok(self.set_login(LoginState {
+                step: LoginStep::Password,
+                password_hint: hint,
+                ..self.login_state()
+            })),
+        }
+    }
+
+    pub async fn verify_password(&self, password: &str) -> TdResult<LoginState> {
+        let user = self.pending_client().await?.verify_password(password).await?;
+        self.finish_login(user).await
+    }
+
+    async fn finish_login(&self, user: UserInfo) -> TdResult<LoginState> {
+        let pending = self
+            .pending
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| TdError::InvalidInput("Start the sign-in again".into()))?;
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        let cfg = self.config();
+        // Signing in again with a known account continues it, with all its drives.
+        let known = cfg.accounts.iter().find(|a| {
+            a.user_id == user.user_id
+                || (a.user_id == 0 && user.phone.as_deref().is_some_and(|p| digits(p) == digits(&a.phone)))
+        });
+        let id = known.map_or_else(|| format!("tg-{}", user.user_id), |a| a.id.clone());
+        if let Some(old) = self.pool.remove(&id) {
+            if !old.is_signed_out() {
+                old.sign_out().await;
+            }
+        }
+        pending.client.relocate(&self.session_path(&id))?;
+        let _ = std::fs::remove_dir_all(&pending.dir);
+        self.pool.insert(&id, pending.client);
+        self.change_config(|c| {
+            let color = COLORS[c.accounts.len() % COLORS.len()].to_string();
+            let phone = user.phone.clone().unwrap_or_default();
+            match c.accounts.iter_mut().find(|a| a.id == id) {
+                Some(a) => (a.label, a.phone, a.user_id, a.connected) = (user.name.clone(), phone, user.user_id, true),
+                None => c.accounts.push(TelegramAccount {
+                    id,
+                    label: user.name.clone(),
+                    phone,
+                    user_id: user.user_id,
+                    connected: true,
+                    color,
+                    created_at_ms: now_ms(),
+                }),
+            }
+        })?;
+        for d in self.drives.read().await.values() {
+            d.rt.retry_uploads(None);
+            d.next_sync_ms.store(0, Ordering::Relaxed);
+        }
+        self.events.emit("success", None, format!("Signed in as {}", user.name));
+        Ok(self.set_login(LoginState::default()))
+    }
+
+    /// Drives that need this account.
+    fn drives_of(&self, account: &str) -> Vec<DriveProfile> {
+        let cfg = self.config();
+        let only_account = cfg.accounts.len() == 1;
+        cfg.drives
+            .into_iter()
+            .filter(|d| d.account_id.as_deref() == Some(account) || (d.account_id.is_none() && only_account))
+            .collect()
+    }
+
+    /// Ends the session. Drives stay configured and continue after the next sign-in.
+    pub async fn sign_out(&self, account: &str) -> TdResult<()> {
+        for d in self.drives_of(account) {
+            self.unmount(&d.id).await?;
+        }
+        if let Some(c) = self.pool.remove(account) {
+            if !c.sign_out().await {
+                self.events.emit(
+                    "warning",
+                    None,
+                    "Signed out on this PC. Telegram was not reachable, so also end the session in Telegram under Settings > Devices.",
+                );
+            }
+        }
+        self.set_connected(account, false);
+        Ok(())
+    }
+
+    /// Signs out and forgets the account together with its drives on this PC. Files stay on Telegram.
+    pub async fn remove_account(&self, account: &str, force: bool) -> TdResult<()> {
+        let drives = self.drives_of(account);
+        if !drives.is_empty() && !force {
+            let names: Vec<_> = drives.iter().map(|d| d.label.as_str()).collect();
+            return Err(TdError::PermissionDenied(format!(
+                "These drives use this account: {}",
+                names.join(", ")
+            )));
+        }
+        for d in drives {
+            self.remove_drive(&d.id, force).await?;
+        }
+        self.sign_out(account).await?;
+        self.change_config(|c| c.accounts.retain(|a| a.id != account))?;
+        let _ = std::fs::remove_dir_all(self.data_dir.join("accounts").join(account));
+        Ok(())
+    }
+
+    // ── Drives ───────────────────────────────────────────────────────────────
+
+    fn drive_dir(&self, id: &str) -> PathBuf {
+        self.data_dir.join("drives").join(id)
+    }
+
+    /// The first builds kept one drive's data directly in the data folder.
+    fn import_single_drive_layout(&self) {
+        let Some(first) = self.config().drives.into_iter().next() else {
+            return;
+        };
+        let dir = self.drive_dir(&first.id);
+        let old = self.data_dir.join("index.json");
+        if !old.exists() || dir.join("drive.db").exists() || dir.join("index.json").exists() {
+            return;
+        }
+        let moved = std::fs::create_dir_all(&dir).and_then(|_| {
+            for f in ["drive.db", "drive.db-wal", "index.json"] {
+                if self.data_dir.join(f).exists() {
+                    std::fs::rename(self.data_dir.join(f), dir.join(f))?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = moved {
+            tracing::error!("Moving the old drive data failed: {e}");
+        }
+    }
+
+    fn storage_for(&self, account: Option<String>) -> Arc<dyn StorageBackend> {
+        match &self.sandbox {
+            Some(m) => Arc::new(m.clone()),
+            None => Arc::new(DriveStorage::new(self.pool.clone(), account)),
+        }
+    }
+
+    async fn open_drive(&self, profile: DriveProfile) -> TdResult<Arc<Drive>> {
+        let id = profile.id.clone();
+        let storage = self.storage_for(profile.account_id.clone());
+        let dir = self.drive_dir(&id);
+        let rt = DriveRuntime::open(profile, dir, storage, self.limiter.clone(), self.events.clone()).await?;
+        let server = WebDavServer::start(rt.clone()).await?;
+        rt.start();
+        let d = Arc::new(Drive {
+            rt,
+            server,
+            mount: Default::default(),
+            stop_mounting: Default::default(),
+            view: Default::default(),
+            derived: Default::default(),
+            next_sync_ms: AtomicI64::new(0),
+            next_backup_ms: AtomicI64::new(0),
+        });
+        self.drives.write().await.insert(id, d.clone());
+        self.probe_now.notify_one();
+        Ok(d)
+    }
+
+    async fn drive(&self, id: &str) -> TdResult<Arc<Drive>> {
+        self.drives
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| TdError::NotFound("This drive no longer exists".into()))
+    }
+
+    /// The drive the caller names, or the one selected in the window.
+    pub async fn runtime(&self, id: Option<&str>) -> TdResult<Arc<DriveRuntime>> {
+        let id = match id {
+            Some(id) => id.to_string(),
+            None => self
+                .active_drive_id()
+                .ok_or_else(|| TdError::NotFound("Create a drive first".into()))?,
+        };
+        Ok(self.drive(&id).await?.rt.clone())
+    }
+
+    fn active_drive_id(&self) -> Option<String> {
+        let c = self.config.read().unwrap();
+        let selected = c
+            .active_drive_id
+            .as_ref()
+            .filter(|id| c.drives.iter().any(|d| d.id == **id));
+        selected.or(c.drives.first().map(|d| &d.id)).cloned()
+    }
+
+    pub fn select_drive(&self, id: &str) -> TdResult<()> {
+        self.config.read().unwrap().drive(id)?;
+        self.change_config(|c| c.active_drive_id = Some(id.into()))
+    }
+
+    fn check_letter(&self, letter: &str, own: Option<&str>) -> TdResult<String> {
+        let letter = normalize_letter(letter)?;
+        let c = self.config();
+        if let Some(d) = c
+            .drives
+            .iter()
+            .find(|d| d.letter == letter && Some(d.id.as_str()) != own)
+        {
+            return Err(TdError::InvalidInput(format!("“{}” already uses {letter}:", d.label)));
+        }
+        let current = own
+            .and_then(|id| c.drives.iter().find(|d| d.id == id))
+            .map(|d| d.letter.clone());
+        if current.as_deref() != Some(&letter) && letter_in_use(&letter) {
+            return Err(TdError::InvalidInput(format!("Windows already uses {letter}:")));
+        }
         Ok(letter)
     }
 
-    pub async fn unmount_drive(&self) -> TdResult<()> {
-        let prev = {
-            let mut m = self.mounter.lock().unwrap();
-            let l = m.mounted_letter.clone();
-            m.unmount()?;
-            l
+    pub async fn create_drive(&self, n: NewDrive) -> TdResult<DriveProfile> {
+        let admin = self.drive_admin.lock().await;
+        let profile = self.new_profile(&n)?;
+        let d = self.add_drive(profile, n.passphrase.as_deref()).await?;
+        drop(admin);
+        if n.mount_now {
+            let _ = self.mount(&d.id).await; // the drive exists either way; its card shows the reason
+        }
+        Ok(d)
+    }
+
+    fn new_profile(&self, n: &NewDrive) -> TdResult<DriveProfile> {
+        if !self.config().accounts.iter().any(|a| a.connected) {
+            return Err(TdError::AuthRequired("Sign in to Telegram first".into()));
+        }
+        if let Some(a) = &n.account_id {
+            if !self.config().accounts.iter().any(|x| x.id == *a) {
+                return Err(TdError::NotFound("That Telegram account is not signed in here".into()));
+            }
+        }
+        if let Some(p) = &n.passphrase {
+            valid_passphrase(p)?;
+        }
+        let letter = self.check_letter(&n.letter, None)?;
+        let mut p = DriveProfile::new(&letter, &valid_label(&n.label)?, &n.color, n.account_id.clone());
+        p.encryption_enabled = n.passphrase.is_some();
+        Ok(p)
+    }
+
+    async fn add_drive(&self, profile: DriveProfile, passphrase: Option<&str>) -> TdResult<DriveProfile> {
+        let d = self.open_drive(profile.clone()).await?;
+        let finish = async {
+            if let Some(p) = passphrase {
+                d.rt.enable_encryption(p).await?;
+            }
+            self.change_config(|c| {
+                c.drives.push(profile.clone());
+                c.active_drive_id = Some(profile.id.clone());
+            })
         };
-        *self.mounted_at_ms.lock().unwrap() = None;
-        if let Some(l) = prev {
-            self.emit("unmount", format!("Unmounted {l}:\\"));
+        if let Err(e) = finish.await {
+            self.discard_drive(&profile.id).await;
+            return Err(e);
         }
-        Ok(())
-    }
-
-    pub async fn update_config(&self, patch: serde_json::Value) -> TdResult<AppConfig> {
-        let mut cfg = self.config.write().await;
-        if let Some(v) = patch.get("theme") {
-            cfg.theme = serde_json::from_value(v.clone()).unwrap_or(cfg.theme);
-        }
-        if let Some(v) = patch.get("drive_letter").and_then(|x| x.as_str()) {
-            let cleaned: String = v
-                .chars()
-                .filter(|c| c.is_ascii_alphabetic())
-                .take(1)
-                .collect::<String>()
-                .to_ascii_uppercase();
-            if !cleaned.is_empty() {
-                cfg.drive_letter = cleaned;
-            }
-        }
-        if let Some(v) = patch.get("drive_label").and_then(|x| x.as_str()) {
-            if !v.trim().is_empty() {
-                cfg.drive_label = v.trim().to_string();
-            }
-        }
-        if let Some(v) = patch.get("mount_engine") {
-            cfg.mount_engine = serde_json::from_value(v.clone()).unwrap_or(cfg.mount_engine);
-        }
-        if let Some(v) = patch.get("cache_enabled").and_then(|x| x.as_bool()) {
-            cfg.cache_enabled = v;
-        }
-        if let Some(v) = patch.get("cache_size_gb").and_then(|x| x.as_u64()) {
-            cfg.cache_size_gb = (v as u32).clamp(1, 200);
-        }
-        if let Some(v) = patch.get("part_size_mib").and_then(|x| x.as_u64()) {
-            cfg.part_size_mib = v.clamp(64, 1950);
-        }
-        if let Some(v) = patch.get("encryption_enabled").and_then(|x| x.as_bool()) {
-            cfg.encryption_enabled = v;
-        }
-        if let Some(v) = patch.get("auto_mount").and_then(|x| x.as_bool()) {
-            cfg.auto_mount = v;
-        }
-        if let Some(v) = patch.get("start_on_login").and_then(|x| x.as_bool()) {
-            cfg.start_on_login = v;
-        }
-        if let Some(v) = patch.get("auto_sync_interval_min").and_then(|x| x.as_u64()) {
-            cfg.auto_sync_interval_min = (v as u32).clamp(1, 1440);
-        }
-        if let Some(v) = patch.get("webdav_port").and_then(|x| x.as_u64()) {
-            cfg.webdav_port = v.min(65535) as u16;
-        }
-        if let Some(v) = patch.get("auto_retry_flood_wait").and_then(|x| x.as_bool()) {
-            cfg.auto_retry_flood_wait = v;
-        }
-        if let Some(v) = patch.get("max_concurrent_uploads").and_then(|x| x.as_u64()) {
-            cfg.max_concurrent_uploads = (v as u32).clamp(1, 8);
-        }
-        if let Some(v) = patch.get("api_id").and_then(|x| x.as_i64()) {
-            cfg.api_id = v as i32;
-        }
-        if let Some(v) = patch.get("api_hash").and_then(|x| x.as_str()) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                cfg.api_hash_secret = Some(trimmed.to_string());
-            }
-        }
-        cfg.save(&self.config_path)?;
-
-        // Update live WebDAV part size immediately
-        if let Some(ref srv) = *self.webdav.read().await {
-            *srv.state.part_size.write().await = cfg.part_size_bytes();
-        }
-        Ok(cfg.redacted())
-    }
-
-    pub async fn list_folder(&self, path: &str) -> Vec<Node> {
-        self.index.read().await.list(path)
-    }
-
-    pub async fn search_files(&self, query: &str) -> Vec<Node> {
-        self.index.read().await.search(query)
-    }
-
-    pub async fn create_folder(&self, path: &str) -> TdResult<Node> {
-        let node = {
-            let mut idx = self.index.write().await;
-            let n = idx.mkdir(path)?;
-            idx.save_now()?;
-            n
-        };
-        if let Some(top) = crate::util::top_channel_folder(&node.path) {
-            if node.path == top {
-                self.folders.ensure_channel_for_top(&top).await?;
-                self.emit("folder", format!("Created private channel for {}", node.path));
-            }
-        }
-        Ok(node)
-    }
-
-    pub async fn delete_path(&self, path: &str) -> TdResult<()> {
-        let detached = self.folders.before_delete(path).await;
-        let removed = {
-            let mut idx = self.index.write().await;
-            let r = idx.remove(path)?;
-            idx.save_now()?;
-            r
-        };
-        if !detached && !removed.is_empty() {
-            let _ = self.storage.delete_parts(&removed).await;
-        }
-        Ok(())
-    }
-
-    pub async fn restore_channel(&self, folder_path: &str) -> TdResult<()> {
-        self.folders.restore_detached(folder_path).await?;
-        self.emit("channel", format!("Restored folder {folder_path}"));
-        Ok(())
-    }
-
-    pub async fn list_dialogs(&self) -> TdResult<Vec<DialogSummary>> {
-        self.storage.list_dialogs().await
-    }
-
-    pub async fn sync_dialog(&self, chat_id: &str) -> TdResult<u64> {
-        let dialogs = self.storage.list_dialogs().await?;
-        let dialog = dialogs
-            .into_iter()
-            .find(|d| d.chat.id == chat_id)
-            .ok_or_else(|| TdError::NotFound(format!("Dialog {chat_id}")))?;
-        let media = self.storage.scan_media(&dialog.chat, 0).await?;
-
-        let mut imported = 0u64;
-        let mut idx = self.index.write().await;
-        let known = idx.known_part_tags();
-        let safe_chat = safe_windows_name(&dialog.title, "Chat");
-
-        for item in media {
-            let tag = format!("{}:{}", dialog.chat.key(), item.msg_id);
-            if known.contains(&tag) {
-                continue;
-            }
-            let cat = categorize_file(&item.file_name, item.mime.as_deref());
-            let dir = format!("{TELEGRAM_ROOT_FOLDER}/{safe_chat}/{cat}");
-            let _ = idx.mkdirp(&dir);
-            let target = idx.free_path(&format!(
-                "{dir}/{}",
-                safe_windows_name(&item.file_name, &format!("file_{}", item.msg_id))
-            ));
-            let part = FilePart {
-                msg_id: item.msg_id,
-                size: item.size,
-                chat: Some(dialog.chat.clone()),
-                owned: false, // Never delete user's original Telegram messages
-                encrypted: false,
-            };
-            let _ = idx.put_file(&target, item.size, vec![part], Some(item.date_ms));
-            imported += 1;
-        }
-        let ck = dialog.chat.key();
-        idx.meta.sync_chats.insert(
-            ck,
-            SyncChatEntry {
-                chat: dialog.chat.clone(),
-                title: dialog.title,
-                enabled: true,
-                last_msg_id: 0,
-                synced_at: now_ms(),
-                imported_count: imported,
-                updated_at: now_ms(),
-            },
-        );
-        idx.mark_changed();
-        let _ = idx.save_now();
-        *self.last_sync_at_ms.lock().unwrap() = now_ms();
-        self.emit("sync", format!("Imported {imported} file(s)"));
-        Ok(imported)
-    }
-
-    pub async fn cancel_transfer(&self, id: &str) -> bool {
-        if let Some(ref srv) = *self.webdav.read().await {
-            return srv.state.cancel_transfer(id);
-        }
-        false
-    }
-
-    pub fn dismiss_failure(&self, id: &str) -> bool {
-        self.telemetry.lock().unwrap().dismiss_failure(id)
-    }
-
-    pub fn cleanup_cache(&self) -> CleanupReport {
-        let dir = self.data_dir.join("cache");
-        cleanup_old_vfs_cache(&dir, None)
-    }
-
-    pub fn generate_qr_svg(&self, payload: &str) -> TdResult<String> {
-        let code = qrcode::QrCode::new(payload.as_bytes())
-            .map_err(|e| TdError::InvalidInput(e.to_string()))?;
-        let svg = code
-            .render::<qrcode::render::svg::Color<'_>>()
-            .min_dimensions(200, 200)
-            .dark_color(qrcode::render::svg::Color("#171717"))
-            .light_color(qrcode::render::svg::Color("#FFFFFF"))
-            .build();
-        Ok(svg)
-    }
-
-    async fn record_signed_in_account(&self, name: &str, phone: Option<&str>) {
-        let mut c = self.config.write().await;
-        let user_phone = phone.unwrap_or("").to_string();
-        let api_id = c.api_id;
-        let has_hash = c
-            .api_hash_secret
-            .as_deref()
-            .map(|s| s.len() >= 16)
-            .unwrap_or(false);
-        let acc_id = if let Some(existing) = c
-            .accounts
-            .iter_mut()
-            .find(|a| !user_phone.is_empty() && a.phone == user_phone)
-        {
-            existing.label = name.to_string();
-            existing.connected = true;
-            existing.api_id = api_id;
-            existing.has_api_hash = has_hash;
-            existing.id.clone()
-        } else {
-            let id = format!("acc-{}", uuid::Uuid::new_v4().simple());
-            c.accounts.push(TelegramAccount {
-                id: id.clone(),
-                label: name.to_string(),
-                phone: user_phone,
-                api_id,
-                has_api_hash: has_hash,
-                connected: true,
-                color: "emerald".to_string(),
-                created_at_ms: now_ms(),
-            });
-            id
-        };
-        if c.drives.is_empty() {
-            let mut d = DriveProfile::default_primary();
-            d.letter = c.drive_letter.clone();
-            d.label = name.to_string();
-            d.account_id = Some(acc_id);
-            c.drives.push(d);
-        }
-        let _ = c.save(&self.config_path);
-    }
-
-    /// Starts or polls QR login. In production mode, calls Telegram MTProto `auth.exportLoginToken`.
-    pub async fn start_qr_login(&self) -> TdResult<AuthState> {
-        #[cfg(feature = "telegram")]
-        if !self.sandbox_mode {
-            let Some(ref mgr) = self.telegram_mgr else {
-                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
-            };
-            let (api_id, api_hash) = {
-                let c = self.config.read().await;
-                (c.api_id, c.api_hash_secret.clone().unwrap_or_default())
-            };
-            if api_id <= 0 || api_hash.len() < 16 {
-                let msg = "Enter your Telegram api_id and api_hash (from my.telegram.org) before signing in.".to_string();
-                let mut a = self.auth.write().await;
-                a.status = AuthStatus::Error;
-                a.error = Some(msg.clone());
-                a.has_api_credentials = false;
-                return Err(TdError::AuthRequired(msg));
-            }
-            match mgr.poll_qr_login(api_id, &api_hash).await {
-                Ok(crate::telegram::QrPollOutcome::Pending { url, .. }) => {
-                    let svg = self.generate_qr_svg(&url)?;
-                    let mut a = self.auth.write().await;
-                    a.status = AuthStatus::QrPending;
-                    a.qr_svg = Some(svg);
-                    a.error = None;
-                    a.has_api_credentials = true;
-                    return Ok(a.clone());
-                }
-                Ok(crate::telegram::QrPollOutcome::SignedIn(user)) => {
-                    self.record_signed_in_account(&user.name, user.phone.as_deref())
-                        .await;
-                    let mut a = self.auth.write().await;
-                    a.status = AuthStatus::SignedIn;
-                    a.user_name = Some(user.name);
-                    a.phone = user.phone;
-                    a.qr_svg = None;
-                    a.password_hint = None;
-                    a.error = None;
-                    a.has_api_credentials = true;
-                    return Ok(a.clone());
-                }
-                Err(e) => {
-                    let mut a = self.auth.write().await;
-                    a.status = AuthStatus::Error;
-                    a.error = Some(e.to_string());
-                    return Err(e);
-                }
-            }
-        }
-
-        let svg = self.generate_qr_svg("tg://login?token=telegramdrive-sandbox")?;
-        let mut a = self.auth.write().await;
-        a.status = AuthStatus::QrPending;
-        a.qr_svg = Some(svg);
-        a.error = None;
-        Ok(a.clone())
-    }
-
-    /// Requests a real Telegram OTP login code for `phone`.
-    pub async fn send_login_code(&self, phone: &str) -> TdResult<AuthState> {
-        #[cfg(feature = "telegram")]
-        if !self.sandbox_mode {
-            let Some(ref mgr) = self.telegram_mgr else {
-                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
-            };
-            let (api_id, api_hash) = {
-                let c = self.config.read().await;
-                (c.api_id, c.api_hash_secret.clone().unwrap_or_default())
-            };
-            mgr.send_login_code(api_id, &api_hash, phone).await?;
-            let mut a = self.auth.write().await;
-            a.status = AuthStatus::CodePending;
-            a.phone = Some(phone.trim().to_string());
-            a.error = None;
-            return Ok(a.clone());
-        }
-
-        let mut a = self.auth.write().await;
-        a.status = AuthStatus::CodePending;
-        a.phone = Some(phone.trim().to_string());
-        a.error = None;
-        Ok(a.clone())
-    }
-
-    /// Submits the OTP verification code to Telegram. Returns `AuthStatus::PasswordPending` if 2FA is enabled.
-    pub async fn verify_login_code(&self, code: &str) -> TdResult<AuthState> {
-        #[cfg(feature = "telegram")]
-        if !self.sandbox_mode {
-            let Some(ref mgr) = self.telegram_mgr else {
-                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
-            };
-            match mgr.verify_login_code(code).await? {
-                Ok(user) => {
-                    self.record_signed_in_account(&user.name, user.phone.as_deref())
-                        .await;
-                    let mut a = self.auth.write().await;
-                    a.status = AuthStatus::SignedIn;
-                    a.user_name = Some(user.name);
-                    a.phone = user.phone;
-                    a.qr_svg = None;
-                    a.password_hint = None;
-                    a.error = None;
-                    return Ok(a.clone());
-                }
-                Err(hint) => {
-                    let mut a = self.auth.write().await;
-                    a.status = AuthStatus::PasswordPending;
-                    a.password_hint = hint;
-                    a.error = None;
-                    return Ok(a.clone());
-                }
-            }
-        }
-
-        self.complete_sandbox_login("Vaibhav").await
-    }
-
-    /// Submits the 2FA cloud password to complete Telegram sign-in.
-    pub async fn verify_2fa_password(&self, password: &str) -> TdResult<AuthState> {
-        #[cfg(feature = "telegram")]
-        if !self.sandbox_mode {
-            let Some(ref mgr) = self.telegram_mgr else {
-                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
-            };
-            let user = mgr.verify_2fa_password(password).await?;
-            self.record_signed_in_account(&user.name, user.phone.as_deref())
-                .await;
-            let mut a = self.auth.write().await;
-            a.status = AuthStatus::SignedIn;
-            a.user_name = Some(user.name);
-            a.phone = user.phone;
-            a.qr_svg = None;
-            a.password_hint = None;
-            a.error = None;
-            return Ok(a.clone());
-        }
-
-        self.complete_sandbox_login("Vaibhav").await
-    }
-
-    pub async fn save_api_credentials(&self, api_id: i32, api_hash: &str) -> TdResult<AuthState> {
-        if api_id <= 0 {
-            return Err(TdError::InvalidInput("api_id must be a positive number from my.telegram.org.".into()));
-        }
-        let hash = api_hash.trim();
-        if hash.len() < 16 {
-            return Err(TdError::InvalidInput("api_hash looks too short. Paste the full hash from my.telegram.org.".into()));
-        }
-        {
-            let mut c = self.config.write().await;
-            c.api_id = api_id;
-            c.api_hash_secret = Some(hash.to_string());
-            c.has_api_hash = true;
-            c.save(&self.config_path)?;
-        }
-        let mut a = self.auth.write().await;
-        a.has_api_credentials = true;
-        a.error = None;
-        if matches!(a.status, AuthStatus::Error) {
-            a.status = AuthStatus::SignedOut;
-        }
-        Ok(a.clone())
-    }
-
-    pub async fn complete_sandbox_login(&self, user_name: &str) -> TdResult<AuthState> {
-        let mut a = self.auth.write().await;
-        a.status = AuthStatus::SignedIn;
-        a.user_name = Some(user_name.to_string());
-        a.qr_svg = None;
-        a.password_hint = None;
-        a.error = None;
-        Ok(a.clone())
-    }
-
-    pub async fn sign_out(&self) -> TdResult<AuthState> {
-        let _ = self.unmount_drive().await;
-        #[cfg(feature = "telegram")]
-        if !self.sandbox_mode {
-            if let Some(ref mgr) = self.telegram_mgr {
-                let _ = mgr.sign_out().await;
-            }
-        }
-        let mut a = self.auth.write().await;
-        a.status = AuthStatus::SignedOut;
-        a.user_name = None;
-        a.phone = None;
-        a.qr_svg = None;
-        a.password_hint = None;
-        a.error = None;
-        Ok(a.clone())
-    }
-
-    /// Advances telemetry ring buffer (called by background task every second).
-    pub async fn tick_telemetry(&self) {
-        if self.sandbox_mode {
-            let mounted = self.mounter.lock().unwrap().mounted_letter.is_some();
-            let mut tel = self.telemetry.lock().unwrap();
-            let t = (now_ms() / 1000) as f64;
-            if mounted {
-                let up = ((14.0 + 6.5 * (t * 0.35).sin() + 3.0 * (t * 0.9).cos()).max(1.2) * 1024.0 * 1024.0) as u64;
-                let down = ((8.5 + 4.2 * (t * 0.25 + 1.0).sin() + 2.0 * (t * 0.7).cos()).max(0.6) * 1024.0 * 1024.0) as u64;
-                let lat = (24.0 + 9.0 * (t * 0.5).sin().abs()) as u64;
-                tel.push_sample(up, down, lat);
-                // Slowly animate active sandbox transfer progress
-                let updates: Vec<_> = tel
-                    .snapshot()
-                    .active
-                    .into_iter()
-                    .map(|a| {
-                        let next = (a.done_bytes + 4_500_000) % a.total_bytes.max(1);
-                        let part = ((next as f64 / a.total_bytes.max(1) as f64) * a.total_parts as f64).ceil() as u32;
-                        (a.id, next, part.clamp(1, a.total_parts.max(1)), up)
-                    })
-                    .collect();
-                for (id, done, part, spd) in updates {
-                    tel.update_transfer(&id, done, part, spd);
-                }
-            } else {
-                tel.tick();
-            }
-        } else {
-            let lat = self.storage.ping_ms().await.unwrap_or(0);
-            let mut tel = self.telemetry.lock().unwrap();
-            tel.set_latency(lat);
-            tel.tick();
-        }
-    }
-
-    pub fn set_sandbox_flood_wait(&self, seconds: u64) {
-        if let Some(ref mem) = self.memory_handle {
-            mem.set_flood_wait(seconds);
-        }
-    }
-
-    pub async fn create_drive(
-        &self,
-        label: String,
-        letter: String,
-        color: String,
-        account_id: Option<String>,
-    ) -> TdResult<DriveProfile> {
-        let clean = letter
-            .chars()
-            .find(|c| c.is_ascii_alphabetic())
-            .map(|c| c.to_ascii_uppercase().to_string())
-            .ok_or_else(|| TdError::InvalidInput("Drive letter must be A-Z".into()))?;
-        let sys_used = Mounter::system_used_letters();
-        if sys_used.contains(&clean) {
-            return Err(TdError::AlreadyExists(format!(
-                "Drive {clean}: is already used by Windows"
-            )));
-        }
-        let mut cfg = self.config.write().await;
-        if cfg.drives.iter().any(|d| d.letter.eq_ignore_ascii_case(&clean)) {
-            return Err(TdError::AlreadyExists(format!(
-                "Drive {clean}: is already assigned in TelegramDrive"
-            )));
-        }
-        let id = format!("drive-{}", uuid::Uuid::new_v4().simple());
-        let profile = DriveProfile::new_custom(id, clean, label, color, account_id);
-        cfg.drives.push(profile.clone());
-        cfg.save(&self.config_path)?;
-        self.emit("drive", format!("Created drive {} ({}:\\)", profile.label, profile.letter));
         Ok(profile)
     }
 
-    pub async fn add_account(
-        &self,
-        label: String,
-        phone: String,
-        api_id: i32,
-        color: String,
-    ) -> TdResult<TelegramAccount> {
-        let acc = TelegramAccount {
-            id: format!("acc-{}", uuid::Uuid::new_v4().simple()),
-            label: label.trim().to_string(),
-            phone: phone.trim().to_string(),
-            api_id,
-            has_api_hash: api_id > 0,
-            connected: true,
-            color,
-            created_at_ms: now_ms(),
-        };
-        let mut cfg = self.config.write().await;
-        cfg.accounts.push(acc.clone());
-        cfg.save(&self.config_path)?;
-        self.emit("account", format!("Added Telegram account {}", acc.label));
-        Ok(acc)
-    }
-
-    pub async fn remove_account(&self, account_id: &str) -> TdResult<()> {
-        let mut cfg = self.config.write().await;
-        if cfg.accounts.len() <= 1 {
-            return Err(TdError::InvalidInput("At least one Telegram account is required".into()));
+    /// Stops a drive and deletes its local data.
+    async fn discard_drive(&self, id: &str) {
+        if let Some(d) = self.drives.write().await.remove(id) {
+            d.rt.stop();
         }
-        cfg.accounts.retain(|a| a.id != account_id);
-        for d in &mut cfg.drives {
-            if d.account_id.as_deref() == Some(account_id) {
-                d.account_id = None;
+        // Workers may still hold files open for a moment.
+        for _ in 0..20 {
+            match std::fs::remove_dir_all(self.drive_dir(id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(150)).await
+                }
+                _ => return,
             }
         }
-        cfg.save(&self.config_path)?;
+        tracing::warn!("Some local files of a removed drive could not be deleted yet");
+    }
+
+    pub async fn update_drive(&self, id: &str, patch: DrivePatch) -> TdResult<DriveProfile> {
+        let admin = self.drive_admin.lock().await;
+        let d = self.drive(id).await?;
+        let old = d.rt.profile();
+        let mut p = old.clone();
+        if let Some(l) = &patch.label {
+            p.label = valid_label(l)?;
+        }
+        if let Some(l) = &patch.letter {
+            p.letter = self.check_letter(l, Some(id))?;
+        }
+        if let Some(c) = patch.color.filter(|c| COLORS.contains(&c.as_str())) {
+            p.color = c;
+        }
+        p.cache_enabled = patch.cache_enabled.unwrap_or(p.cache_enabled);
+        p.cache_size_gb = patch.cache_size_gb.unwrap_or(p.cache_size_gb).clamp(1, 2000);
+        p.part_size_mib = patch
+            .part_size_mib
+            .unwrap_or(p.part_size_mib)
+            .clamp(MIN_PART_MIB, MAX_PART_MIB);
+        p.mount_engine = patch.mount_engine.unwrap_or(p.mount_engine);
+        p.auto_mount = patch.auto_mount.unwrap_or(p.auto_mount);
+        if let Some(on) = patch.encryption_enabled {
+            if on && d.rt.key().is_none() {
+                let phrase = patch
+                    .passphrase
+                    .as_deref()
+                    .ok_or_else(|| TdError::InvalidInput("Enter a passphrase".into()))?;
+                d.rt.enable_encryption(valid_passphrase(phrase)?).await?;
+            }
+            p.encryption_enabled = on;
+        }
+        self.change_config(|c| {
+            if let Some(slot) = c.drives.iter_mut().find(|x| x.id == id) {
+                *slot = p.clone();
+            }
+        })?;
+        d.rt.set_profile(p.clone());
+        if p.label != old.label {
+            d.rt.drive_renamed(&p.label);
+        }
+        // These only take effect when the drive letter is connected again.
+        let reconnect = p.letter != old.letter
+            || p.label != old.label
+            || p.mount_engine != old.mount_engine
+            || p.cache_enabled != old.cache_enabled
+            || (p.cache_enabled && p.cache_size_gb != old.cache_size_gb);
+        drop(admin);
+        let in_use = {
+            let v = d.view.lock().unwrap();
+            v.connected() || v.connecting()
+        };
+        if reconnect && in_use {
+            self.unmount(id).await?;
+            match self.mount(id).await {
+                Err(TdError::Cancelled) | Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(p)
+    }
+
+    /// Opens a drive that was encrypted on another PC.
+    pub async fn unlock_drive(&self, id: &str, passphrase: &str) -> TdResult<()> {
+        let d = self.drive(id).await?;
+        d.rt.enable_encryption(passphrase).await?;
+        d.rt.retry_uploads(None);
+        d.next_sync_ms.store(0, Ordering::Relaxed);
         Ok(())
     }
 
-    pub async fn set_account_mode(&self, mode: String) -> TdResult<()> {
-        let normalized = if mode == "pooled" { "pooled" } else { "segregated" };
-        let mut cfg = self.config.write().await;
-        cfg.account_mode = normalized.to_string();
-        cfg.save(&self.config_path)?;
+    /// Removes a drive from this PC. Its files stay on Telegram and can be restored later.
+    pub async fn remove_drive(&self, id: &str, force: bool) -> TdResult<()> {
+        let _admin = self.drive_admin.lock().await;
+        let Ok(d) = self.drive(id).await else {
+            // Its data could not be opened, but the user must still be able to remove it.
+            self.change_config(|c| c.drives.retain(|x| x.id != id))?;
+            return Ok(());
+        };
+        self.unmount(id).await?;
+        let cache = self.drive_dir(id).join("cache");
+        let in_cache = tokio::task::spawn_blocking(move || unsaved_files(&cache)).await;
+        let files = d.rt.pending_uploads().0 as usize + in_cache.unwrap_or(0);
+        if files > 0 && !force {
+            return Err(TdError::PermissionDenied(format!(
+                "{files} file(s) are not on Telegram yet and would be lost"
+            )));
+        }
+        // Without a backup the drive can still be rebuilt from its messages, so do not insist.
+        let last = tokio::time::timeout(Duration::from_secs(30), async {
+            d.rt.collect_garbage().await?;
+            d.rt.sync_index().await?;
+            d.rt.remove_tg_folders().await;
+            Ok::<_, TdError>(())
+        });
+        if !matches!(last.await, Ok(Ok(()))) {
+            tracing::warn!(drive = id, "No final backup before removing the drive");
+        }
+        self.change_config(|c| {
+            c.drives.retain(|x| x.id != id);
+            if c.active_drive_id.as_deref() == Some(id) {
+                c.active_drive_id = c.drives.first().map(|d| d.id.clone());
+            }
+        })?;
+        drop(d);
+        self.discard_drive(id).await;
         Ok(())
     }
 
-    pub async fn toggle_drive_mount(&self, drive_id: &str) -> TdResult<bool> {
-        let mut set = self.mounted_drives.lock().unwrap();
-        let now_mounted = if set.contains(drive_id) {
-            set.remove(drive_id);
-            false
-        } else {
-            set.insert(drive_id.to_string());
-            true
-        };
-        Ok(now_mounted)
-    }
-
-    pub fn resolve_queue_item(&self, id: &str, resolution: &str) -> bool {
-        let mut q = self.merge_queue.lock().unwrap();
-        if let Some(item) = q.iter_mut().find(|x| x.id == id) {
-            match resolution {
-                "keep-both" | "replace" => {
-                    item.status = QueueItemStatus::Merged;
-                    item.conflict_reason = None;
-                    item.done_bytes = item.total_bytes;
-                    item.current_part = item.total_parts;
-                }
-                "retry" => {
-                    item.status = QueueItemStatus::Uploading;
-                    item.conflict_reason = None;
-                }
-                _ => return false,
+    /// Finds drives on Telegram that are not set up on this PC.
+    pub async fn discover_drives(&self) -> TdResult<Vec<DiscoveredDrive>> {
+        let known: HashSet<String> = self.config().drives.into_iter().map(|d| d.marker_tag).collect();
+        let mut found: BTreeMap<String, DiscoveredDrive> = BTreeMap::new();
+        for (chat, about) in self.storage_for(None).discover_tagged_channels().await? {
+            let Some((tag, is_home)) = parse_tag(&about) else {
+                continue;
+            };
+            if known.contains(&tag) {
+                continue;
             }
-            item.updated_at_ms = now_ms();
-            return true;
+            let e = found.entry(tag.clone()).or_insert_with(|| DiscoveredDrive {
+                suggested_label: label_from_tag(&tag),
+                account_id: chat.account.clone(),
+                tag,
+                channels: Vec::new(),
+                home: None,
+            });
+            if e.account_id != chat.account {
+                e.account_id = None; // spread over several accounts
+            }
+            if is_home {
+                if let Some(label) = chat.title.as_deref().and_then(label_from_home) {
+                    e.suggested_label = label.to_string();
+                }
+                e.home = Some(chat);
+            } else {
+                e.channels.push(chat);
+            }
         }
-        false
+        Ok(found.into_values().collect())
     }
 
-    pub fn is_sandbox(&self) -> bool {
-        self.sandbox_mode
-    }
-}
-
-fn idx_exists_check(p: &std::path::Path) -> bool {
-    p.exists()
-}
-
-fn seed_sandbox_queue() -> Vec<MergeQueueItem> {
-    let now = now_ms();
-    vec![
-        MergeQueueItem {
-            id: "mq-1".into(),
-            drive_id: "drive-personal".into(),
-            drive_letter: "T".into(),
-            file_name: "kyoto-autumn-raws.zip".into(),
-            path: "/Photos/kyoto-autumn-raws.zip".into(),
-            channel: "Photos".into(),
-            status: QueueItemStatus::Merged,
-            done_bytes: 420_000_000,
-            total_bytes: 420_000_000,
-            current_part: 1,
-            total_parts: 1,
-            speed_bps: 0,
-            conflict_reason: None,
-            updated_at_ms: now - 190_000,
-        },
-        MergeQueueItem {
-            id: "mq-2".into(),
-            drive_id: "drive-studio".into(),
-            drive_letter: "U".into(),
-            file_name: "product-launch-4k.mkv".into(),
-            path: "/Videos/product-launch-4k.mkv".into(),
-            channel: "Videos".into(),
-            status: QueueItemStatus::Uploading,
-            done_bytes: 2_840_000_000,
-            total_bytes: 4_120_000_000,
-            current_part: 2,
-            total_parts: 3,
-            speed_bps: 18_400_000,
-            conflict_reason: None,
-            updated_at_ms: now - 4_000,
-        },
-        MergeQueueItem {
-            id: "mq-3".into(),
-            drive_id: "drive-backups".into(),
-            drive_letter: "V".into(),
-            file_name: "workstation-2026-12.tar.zst".into(),
-            path: "/Backups/workstation-2026-12.tar.zst".into(),
-            channel: "Backups".into(),
-            status: QueueItemStatus::Conflict,
-            done_bytes: 3_680_000_000,
-            total_bytes: 5_420_000_000,
-            current_part: 2,
-            total_parts: 3,
-            speed_bps: 0,
-            conflict_reason: Some("Remote file updated on another PC".into()),
-            updated_at_ms: now - 32_000,
-        },
-        MergeQueueItem {
-            id: "mq-4".into(),
-            drive_id: "drive-studio".into(),
-            drive_letter: "U".into(),
-            file_name: "soundtrack-master.wav".into(),
-            path: "/Music/soundtrack-master.wav".into(),
-            channel: "Music".into(),
-            status: QueueItemStatus::Queued,
-            done_bytes: 0,
-            total_bytes: 340_000_000,
-            current_part: 0,
-            total_parts: 1,
-            speed_bps: 0,
-            conflict_reason: None,
-            updated_at_ms: now - 60_000,
-        },
-    ]
-}
-
-fn seed_sandbox_index(idx: &mut IndexStore, mem: &MemoryStorage) {
-    use crate::index::ChatRef;
-    let now = now_ms();
-    let folders = [
-        ("Photos", "1001", 420_000_000u64, false),
-        ("Videos", "1002", 4_850_000_000u64, false),
-        ("Backups", "1003", 6_200_000_000u64, false),
-        ("Projects", "1004", 1_120_000_000u64, false),
-        ("Old Archive", "1005", 890_000_000u64, true),
-    ];
-
-    for (title, id, _sz, detached) in folders {
-        mem.seed_channel(id, title);
-        let path = format!("/{title}");
-        let chat = ChatRef::channel(id, Some(title.to_string()), Some(550_000));
-        idx.meta.folders.insert(
-            key_of(&path),
-            ChannelEntry {
-                path: path.clone(),
-                title: title.to_string(),
-                chat: chat.clone(),
-                last_msg_id: 120,
-                detached,
-                updated_at: now - 300_000,
-            },
-        );
-        if !detached {
-            let _ = idx.mkdirp(&path);
-        }
-    }
-
-    // Seed representative files including multi-part compiled archives & videos
-    let ch_photos = ChatRef::channel("1001", Some("Photos".into()), Some(550_000));
-    let ch_videos = ChatRef::channel("1002", Some("Videos".into()), Some(550_000));
-    let ch_backups = ChatRef::channel("1003", Some("Backups".into()), Some(550_000));
-    let ch_projects = ChatRef::channel("1004", Some("Projects".into()), Some(550_000));
-
-    let mk_parts = |chat: &ChatRef, sizes: &[u64], start_id: i32, enc: bool| -> Vec<FilePart> {
-        sizes
-            .iter()
-            .enumerate()
-            .map(|(i, &sz)| FilePart {
-                msg_id: start_id + i as i32,
-                size: sz,
-                chat: Some(chat.clone()),
-                owned: true,
-                encrypted: enc,
+    /// Sets up a drive found by [`Self::discover_drives`] with all its files.
+    pub async fn restore_drive(&self, tag: &str, n: NewDrive) -> TdResult<DriveProfile> {
+        let admin = self.drive_admin.lock().await;
+        let found = self.discover_drives().await?.into_iter().find(|d| d.tag == tag);
+        let found = found.ok_or_else(|| TdError::NotFound("This drive is no longer on Telegram".into()))?;
+        let mut profile = self.new_profile(&NewDrive {
+            account_id: found.account_id.clone(),
+            passphrase: None,
+            ..n.clone()
+        })?;
+        profile.marker_tag = found.tag;
+        let d = self.open_drive(profile.clone()).await?;
+        let r = async {
+            d.rt.restore_from_telegram(&found.channels, found.home.as_ref(), n.passphrase.as_deref())
+                .await?;
+            profile.encryption_enabled = d.rt.key().is_some();
+            d.rt.set_profile(profile.clone());
+            self.change_config(|c| {
+                c.drives.push(profile.clone());
+                c.active_drive_id = Some(profile.id.clone());
             })
-            .collect()
-    };
-
-    let _ = idx.put_file(
-        "/Videos/product-launch-4k.mkv",
-        4_120_000_000,
-        mk_parts(&ch_videos, &[1_992_294_400, 1_992_294_400, 135_411_200], 10, false),
-        Some(now - 3600_000),
-    );
-    let _ = idx.put_file(
-        "/Videos/drone-coastline.mp4",
-        730_000_000,
-        mk_parts(&ch_videos, &[730_000_000], 20, false),
-        Some(now - 7200_000),
-    );
-    let _ = idx.put_file(
-        "/Backups/workstation-2026-12.tar.zst",
-        5_420_000_000,
-        mk_parts(&ch_backups, &[1_992_294_400, 1_992_294_400, 1_435_411_200], 30, true),
-        Some(now - 14400_000),
-    );
-    let _ = idx.put_file(
-        "/Backups/notes-vault.7z",
-        780_000_000,
-        mk_parts(&ch_backups, &[780_000_000], 40, true),
-        Some(now - 86400_000),
-    );
-    let _ = idx.put_file(
-        "/Photos/kyoto-autumn-raws.zip",
-        420_000_000,
-        mk_parts(&ch_photos, &[420_000_000], 50, false),
-        Some(now - 172800_000),
-    );
-    let _ = idx.put_file(
-        "/Projects/telegram-drive-spec.pdf",
-        14_200_000,
-        mk_parts(&ch_projects, &[14_200_000], 60, false),
-        Some(now - 600_000),
-    );
-    let _ = idx.put_file(
-        "/Projects/design-system-tokens.json",
-        128_000,
-        mk_parts(&ch_projects, &[128_000], 61, false),
-        Some(now - 300_000),
-    );
-    let _ = idx.put_file(
-        "/Projects/rust-workspace-snapshot.tar.gz",
-        1_105_000_000,
-        mk_parts(&ch_projects, &[1_105_000_000], 62, false),
-        Some(now - 1800_000),
-    );
-    let _ = idx.mkdirp("/Telegram/Saved Messages/Documents");
-    let _ = idx.put_file(
-        "/Telegram/Saved Messages/Documents/welcome.md",
-        4_096,
-        vec![FilePart {
-            msg_id: 99,
-            size: 4_096,
-            chat: None,
-            owned: false,
-            encrypted: false,
-        }],
-        Some(now - 900_000),
-    );
-}
-
-fn seed_sandbox_telemetry(tel: &Arc<Mutex<TelemetryStore>>) {
-    let mut g = tel.lock().unwrap();
-    let now = now_ms();
-    for i in (0..32).rev() {
-        let t = (32 - i) as f64;
-        let up = ((11.0 + 7.5 * (t * 0.35).sin().abs() + 2.5 * (t * 0.8).cos().abs()) * 1024.0 * 1024.0) as u64;
-        let down = ((5.0 + 5.2 * (t * 0.28 + 0.9).sin().abs()) * 1024.0 * 1024.0) as u64;
-        let lat = (21.0 + 11.0 * (t * 0.4).sin().abs()) as u64;
-        g.push_sample(up, down, lat);
+        }
+        .await;
+        drop(d);
+        if let Err(e) = r {
+            self.discard_drive(&profile.id).await;
+            return Err(e);
+        }
+        drop(admin);
+        if n.mount_now {
+            let _ = self.mount(&profile.id).await;
+        }
+        Ok(profile)
     }
-    g.start_transfer(ActiveTransfer {
-        id: "tx-demo-1".into(),
-        kind: crate::telemetry::TransferKind::Upload,
-        name: "workstation-2026-12.tar.zst".into(),
-        path: "/Backups/workstation-2026-12.tar.zst".into(),
-        done_bytes: 3_680_000_000,
-        total_bytes: 5_420_000_000,
-        current_part: 2,
-        total_parts: 3,
-        speed_bps: 18_400_000,
-        started_at_ms: now - 142_000,
-        channel: Some("Backups".into()),
-    });
-    g.start_transfer(ActiveTransfer {
-        id: "tx-demo-2".into(),
-        kind: crate::telemetry::TransferKind::Download,
-        name: "product-launch-4k.mkv".into(),
-        path: "/Videos/product-launch-4k.mkv".into(),
-        done_bytes: 1_240_000_000,
-        total_bytes: 4_120_000_000,
-        current_part: 1,
-        total_parts: 3,
-        speed_bps: 11_200_000,
-        started_at_ms: now - 68_000,
-        channel: Some("Videos".into()),
-    });
-    g.start_transfer(ActiveTransfer {
-        id: "tx-done-tmp".into(),
-        kind: crate::telemetry::TransferKind::Upload,
-        name: "kyoto-autumn-raws.zip".into(),
-        path: "/Photos/kyoto-autumn-raws.zip".into(),
-        done_bytes: 420_000_000,
-        total_bytes: 420_000_000,
-        current_part: 1,
-        total_parts: 1,
-        speed_bps: 16_900_000,
-        started_at_ms: now - 215_000,
-        channel: Some("Photos".into()),
-    });
-    g.finish_transfer("tx-done-tmp", 1);
-    g.start_transfer(ActiveTransfer {
-        id: "tx-fail-tmp".into(),
-        kind: crate::telemetry::TransferKind::Upload,
-        name: "camera-dump-raw.tar".into(),
-        path: "/Photos/camera-dump-raw.tar".into(),
-        done_bytes: 412_000_000,
-        total_bytes: 1_890_000_000,
-        current_part: 1,
-        total_parts: 1,
-        speed_bps: 0,
-        started_at_ms: now - 400_000,
-        channel: Some("Photos".into()),
-    });
-    g.fail_transfer("tx-fail-tmp", "FloodWait expired after max retries".into());
+
+    // ── Mounting ─────────────────────────────────────────────────────────────
+
+    pub fn refresh_tools(&self) -> MountTools {
+        let t = MountTools::detect();
+        *self.tools.write().unwrap() = t.clone();
+        t
+    }
+
+    /// Connects the drive letter. Returns `Cancelled` when `unmount` is called meanwhile.
+    pub async fn mount(&self, id: &str) -> TdResult<String> {
+        let d = self.drive(id).await?;
+        let mut slot = d.mount.lock().await;
+        if let Some(m) = slot.as_ref() {
+            return Ok(m.letter.clone());
+        }
+        if self.stopping.load(Ordering::Relaxed) {
+            return Err(TdError::Cancelled);
+        }
+        let mut tools = self.tools.read().unwrap().clone();
+        if !tools.ready() {
+            tools = self.refresh_tools();
+        }
+        let stop = self.shutdown.child_token();
+        *d.stop_mounting.lock().unwrap() = stop.clone();
+        *d.view.lock().unwrap() = MountView {
+            busy: true,
+            ..Default::default()
+        };
+        let p = d.rt.profile();
+        let start = Mount::start(
+            MountRequest {
+                letter: &p.letter,
+                label: &p.label,
+                mode: p.mount_engine,
+                url: d.server.url(),
+                token: d.server.token.clone(),
+                url_with_token: d.server.url_with_token(),
+                cache_dir: self.drive_dir(id).join("cache"),
+                cache_gb: p.cache_enabled.then_some(p.cache_size_gb),
+            },
+            &tools,
+        );
+        let started = tokio::select! {
+            r = start => r,
+            _ = stop.cancelled() => Err(TdError::Cancelled),
+        };
+        let mut view = d.view.lock().unwrap();
+        match started {
+            Ok(m) => {
+                let letter = m.letter.clone();
+                *view = MountView {
+                    since_ms: Some(m.since_ms),
+                    letter: Some(letter.clone()),
+                    mode: Some(m.mode().into()),
+                    ..Default::default()
+                };
+                *slot = Some(m);
+                Ok(letter)
+            }
+            Err(e) => {
+                *view = MountView {
+                    problem: (!matches!(e, TdError::Cancelled)).then(|| e.user_message()),
+                    ..Default::default()
+                };
+                Err(e)
+            }
+        }
+    }
+
+    /// Disconnects the drive letter, or gives up connecting it.
+    pub async fn unmount(&self, id: &str) -> TdResult<()> {
+        let d = self.drive(id).await?;
+        let mut slot = loop {
+            // Asked again each time, because another mount may have been waiting for its turn.
+            d.stop_mounting.lock().unwrap().cancel();
+            if let Ok(slot) = tokio::time::timeout(Duration::from_millis(200), d.mount.lock()).await {
+                break slot;
+            }
+        };
+        let Some(m) = slot.take() else {
+            *d.view.lock().unwrap() = MountView::default();
+            return Ok(());
+        };
+        d.view.lock().unwrap().busy = true;
+        let r = m.stop().await;
+        *d.view.lock().unwrap() = MountView::default();
+        // Back up soon rather than after the usual quiet time.
+        d.next_backup_ms.store(0, Ordering::Relaxed);
+        r
+    }
+
+    /// Whether the drive is mounted, without waiting for a mount that is under way.
+    pub async fn is_mounted(&self, id: &str) -> bool {
+        self.drives
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|d| d.view.lock().unwrap().since_ms.is_some())
+    }
+
+    /// Letter of a mounted drive.
+    pub async fn mounted_letter(&self, id: &str) -> Option<String> {
+        let d = self.drive(id).await.ok()?;
+        let view = d.view.lock().unwrap();
+        view.connected().then(|| view.letter.clone()).flatten()
+    }
+
+    /// Makes Explorer show changes made in the window or on another PC.
+    async fn refresh_explorer(&self, id: &str) {
+        let Ok(d) = self.drive(id).await else { return };
+        // A drive that is just being connected has nothing old to show.
+        if !d.view.lock().unwrap().connected() {
+            return;
+        }
+        let slot = d.mount.lock().await;
+        if let Some(m) = slot.as_ref() {
+            m.refresh().await;
+        }
+    }
+
+    /// Removes files that rclone no longer needs from cache folders of earlier mounts.
+    pub async fn cleanup_cache(&self) -> CleanupReport {
+        let mut dirs = vec![(self.data_dir.join("cache"), false)];
+        for (id, d) in self.drives.read().await.iter() {
+            let in_use = {
+                let v = d.view.lock().unwrap();
+                v.busy || v.since_ms.is_some()
+            };
+            dirs.push((self.drive_dir(id).join("cache"), in_use));
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut total = CleanupReport::default();
+            for (dir, mounted) in dirs {
+                let r = cleanup_old_vfs_cache(&dir, mounted.then_some(REMOTE));
+                total.removed_namespaces += r.removed_namespaces;
+                total.freed_bytes += r.freed_bytes;
+                total.kept_dirty += r.kept_dirty;
+                total.skipped_uncertain += r.skipped_uncertain;
+            }
+            total
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    // ── Files, chats and queue, as used by the window ────────────────────────
+
+    pub async fn list_folder(&self, drive: Option<&str>, path: &str) -> TdResult<Vec<Node>> {
+        crate::drive::list(&*self.runtime(drive).await?, path).await
+    }
+
+    pub async fn list_trash(&self, drive: Option<&str>) -> TdResult<Vec<Node>> {
+        Ok(self.runtime(drive).await?.index.read().await.list(TRASH_ROOT))
+    }
+
+    /// The newest files of one kind, see [`MediaCategoryStat::id`].
+    pub async fn list_category(&self, drive: Option<&str>, category: &str) -> TdResult<Vec<Node>> {
+        let rt = self.runtime(drive).await?;
+        let idx = rt.index.read().await;
+        let mut found: Vec<&Node> = idx
+            .iter()
+            .filter(|n| !n.is_dir() && !is_in_trash(&n.path) && categorize_file(&n.path, None) == category)
+            .collect();
+        found.sort_by_key(|n| std::cmp::Reverse(n.mtime));
+        Ok(found.into_iter().take(500).cloned().collect())
+    }
+
+    pub async fn search(&self, drive: Option<&str>, query: &str) -> TdResult<Vec<Node>> {
+        Ok(self.runtime(drive).await?.index.read().await.search(query, 200))
+    }
+
+    pub async fn create_folder(&self, drive: Option<&str>, path: &str) -> TdResult<Node> {
+        valid_name(path)?;
+        let rt = self.runtime(drive).await?;
+        let n = rt.create_folder(path).await?;
+        self.refresh_explorer(&rt.id).await;
+        Ok(n)
+    }
+
+    /// Copies files and folders from this PC into a drive folder. Existing names are kept by
+    /// adding a number. Returns how many files were added.
+    pub async fn add_files(&self, drive: Option<&str>, folder: &str, sources: Vec<PathBuf>) -> TdResult<u64> {
+        let rt = self.runtime(drive).await?;
+        let mut todo = Vec::new();
+        for src in sources {
+            let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let to = rt.index.read().await.free_path(&join_path(folder, &name));
+            todo.push((src, to));
+        }
+        let mut added = 0;
+        while let Some((src, to)) = todo.pop() {
+            let meta = tokio::fs::metadata(&src).await?;
+            if meta.is_dir() {
+                rt.create_folder(&to).await?;
+                let mut entries = tokio::fs::read_dir(&src).await?;
+                while let Some(e) = entries.next_entry().await? {
+                    todo.push((e.path(), join_path(&to, &e.file_name().to_string_lossy())));
+                }
+            } else {
+                let file = tokio::fs::File::open(&src).await?;
+                let body = tokio_util::io::ReaderStream::with_capacity(file, 1 << 20);
+                rt.write_file(&to, body, Some(meta.len()), mtime_ms(&meta)).await?;
+                added += 1;
+            }
+        }
+        self.refresh_explorer(&rt.id).await;
+        Ok(added)
+    }
+
+    pub async fn rename_path(&self, drive: Option<&str>, from: &str, to: &str) -> TdResult<()> {
+        valid_name(to)?;
+        let rt = self.runtime(drive).await?;
+        rt.move_or_copy(from, to, false, false).await?;
+        self.refresh_explorer(&rt.id).await;
+        Ok(())
+    }
+
+    /// Moves to the Trash, or deletes for good what is already there.
+    pub async fn delete_path(&self, drive: Option<&str>, path: &str) -> TdResult<()> {
+        let rt = self.runtime(drive).await?;
+        rt.delete(path).await?;
+        self.refresh_explorer(&rt.id).await;
+        Ok(())
+    }
+
+    pub async fn restore_path(&self, drive: Option<&str>, path: &str) -> TdResult<String> {
+        let rt = self.runtime(drive).await?;
+        let to = rt.restore_from_trash(path).await?;
+        self.refresh_explorer(&rt.id).await;
+        Ok(to)
+    }
+
+    pub async fn empty_trash(&self, drive: Option<&str>) -> TdResult<u64> {
+        self.runtime(drive).await?.empty_trash().await
+    }
+
+    pub async fn restore_channel(&self, drive: Option<&str>, folder: &str) -> TdResult<()> {
+        let rt = self.runtime(drive).await?;
+        rt.restore_folder(folder).await?;
+        self.refresh_explorer(&rt.id).await;
+        Ok(())
+    }
+
+    /// Chats whose files can be shown in the drive. The drives' own channels are left out.
+    pub async fn list_dialogs(&self, drive: Option<&str>) -> TdResult<Vec<DialogSummary>> {
+        let rt = self.runtime(drive).await?;
+        let mut own = HashSet::new();
+        for d in self.drives.read().await.values() {
+            let idx = d.rt.index.read().await;
+            own.extend(idx.meta().folders.values().map(|e| e.chat.key()));
+            own.extend(idx.meta().home.iter().map(|h| h.key()));
+        }
+        let mut chats = rt.storage.list_dialogs(rt.profile().account_id.as_deref()).await?;
+        chats.retain(|c| !own.contains(&c.chat.key()));
+        Ok(chats)
+    }
+
+    pub async fn import_chat(&self, drive: Option<&str>, chat: &ChatRef, title: &str) -> TdResult<u64> {
+        let rt = self.runtime(drive).await?;
+        let n = rt.import_chat(chat, title).await?;
+        self.refresh_explorer(&rt.id).await;
+        Ok(n)
+    }
+
+    pub async fn set_chat_sync(&self, drive: Option<&str>, key: &str, enabled: bool) -> TdResult<bool> {
+        self.runtime(drive).await?.set_chat_sync(key, enabled).await
+    }
+
+    pub async fn cancel_upload(&self, drive: &str, id: &str) -> TdResult<bool> {
+        let done = self.runtime(Some(drive)).await?.cancel_upload(id).await?;
+        self.refresh_explorer(drive).await;
+        Ok(done)
+    }
+
+    pub async fn retry_uploads(&self, drive: Option<&str>, id: Option<&str>) -> bool {
+        let mut any = false;
+        for (k, d) in self.drives.read().await.iter() {
+            if drive.is_none_or(|x| x == k) {
+                any |= d.rt.retry_uploads(id);
+            }
+        }
+        any
+    }
+
+    pub async fn resolve_conflict(&self, drive: &str, id: &str, choice: &str) -> TdResult<bool> {
+        let r = self.runtime(Some(drive)).await?.resolve_conflict(id, choice).await?;
+        self.refresh_explorer(drive).await;
+        Ok(r)
+    }
+
+    /// Checks Telegram for changes and backs the drive up now.
+    pub async fn sync_now(&self, drive: Option<&str>) -> TdResult<()> {
+        let id = self.runtime(drive).await?.id.clone();
+        let d = self.drive(&id).await?;
+        self.sync_drive(&d, true).await
+    }
+
+    // ── Background work ──────────────────────────────────────────────────────
+
+    async fn run_ticks(self: Arc<Self>) {
+        let mut every = tokio::time::interval(Duration::from_secs(1));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = every.tick() => {}
+            }
+            for d in self.drives.read().await.values() {
+                d.rt.telemetry.lock().unwrap().tick();
+            }
+        }
+    }
+
+    /// Measures each account once and reports the result to its drives.
+    async fn run_probes(self: Arc<Self>) {
+        let mut greeted = HashSet::new();
+        loop {
+            let accounts = self.pool.all();
+            let mut results: HashMap<String, Option<u64>> = HashMap::new();
+            for (id, client) in &accounts {
+                if !greeted.contains(id) {
+                    match client.me().await {
+                        Ok(Some(user)) => {
+                            greeted.insert(id.clone());
+                            let r = self.change_config(|c| {
+                                if let Some(a) = c.accounts.iter_mut().find(|a| a.id == *id) {
+                                    a.user_id = user.user_id;
+                                    a.label = user.name;
+                                    a.phone = user.phone.unwrap_or_default();
+                                }
+                            });
+                            if let Err(e) = r {
+                                tracing::warn!("Saving account details failed: {e}");
+                            }
+                        }
+                        Ok(None) => self.session_ended(id),
+                        Err(_) => {}
+                    }
+                }
+                let ms = client.ping_ms().await.ok();
+                if client.is_signed_out() && self.pool.get(id).is_some() {
+                    self.session_ended(id);
+                }
+                results.insert(id.clone(), ms);
+            }
+            for d in self.drives.read().await.values() {
+                let ms = match (&self.sandbox, d.rt.profile().account_id) {
+                    (Some(_), _) => d.rt.storage.ping_ms().await.ok(),
+                    (_, Some(a)) => results.get(&a).copied().flatten(),
+                    (_, None) => results.values().flatten().min().copied(),
+                };
+                let was_online = d.rt.telemetry.lock().unwrap().online();
+                d.rt.telemetry.lock().unwrap().record_probe(ms);
+                if was_online == Some(false) && ms.is_some() {
+                    d.rt.retry_uploads(None); // the network is back
+                }
+            }
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = self.probe_now.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+        }
+    }
+
+    fn session_ended(&self, account: &str) {
+        self.pool.remove(account);
+        self.set_connected(account, false);
+        self.events.emit(
+            "error",
+            None,
+            "Telegram ended the session of an account. Sign in again to continue; your files are safe.",
+        );
+    }
+
+    async fn run_sync(self: Arc<Self>) {
+        loop {
+            // Wake early when Telegram reports a change in one of the drives' channels.
+            let clients = self.pool.all();
+            let changed = async {
+                let waits = clients.iter().map(|(_, c)| Box::pin(c.updates.notify.notified()));
+                if clients.is_empty() {
+                    std::future::pending::<()>().await;
+                }
+                futures_util::future::select_all(waits).await;
+                tokio::time::sleep(Duration::from_secs(5)).await; // changes come in bursts
+            };
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                _ = changed => {}
+            }
+            let touched: HashSet<String> = clients
+                .iter()
+                .flat_map(|(_, c)| c.updates.take_changed())
+                .map(|id| id.to_string())
+                .collect();
+            let drives: Vec<Arc<Drive>> = self.drives.read().await.values().cloned().collect();
+            for d in drives {
+                if !touched.is_empty() {
+                    let idx = d.rt.index.read().await;
+                    let m = idx.meta();
+                    let mine = m.folders.values().map(|e| &e.chat).chain(&m.home);
+                    let mine = mine.chain(m.sync_chats.values().filter(|s| s.enabled).map(|s| &s.chat));
+                    if mine.into_iter().any(|c| touched.contains(&c.id)) {
+                        // Our own uploads are reported as changes too, so do not check after each one.
+                        let wait = if d.rt.has_pending_uploads() { 60_000 } else { 0 };
+                        d.next_sync_ms.fetch_min(now_ms() + wait, Ordering::Relaxed);
+                    }
+                }
+                let full = now_ms() >= d.next_sync_ms.load(Ordering::Relaxed);
+                if let Err(e) = self.sync_drive(&d, full).await {
+                    // Try again in a minute instead of at every round.
+                    let retry = now_ms() + 60_000;
+                    d.next_sync_ms.fetch_max(retry, Ordering::Relaxed);
+                    d.next_backup_ms.store(retry, Ordering::Relaxed);
+                    d.rt.log_failure("Synchronising", Err(e));
+                }
+            }
+        }
+    }
+
+    /// `full` also looks for changes made elsewhere; otherwise only due backups are written.
+    async fn sync_drive(&self, d: &Arc<Drive>, full: bool) -> TdResult<()> {
+        if d.rt.is_locked().await {
+            return Ok(());
+        }
+        let rev_before = d.rt.index.read().await.rev();
+        if full {
+            let minutes = self.config.read().unwrap().auto_sync_interval_min as i64;
+            let next = if minutes == 0 {
+                i64::MAX
+            } else {
+                now_ms() + minutes * 60_000
+            };
+            d.next_sync_ms.store(next, Ordering::Relaxed);
+            // Merge first: a file another PC deleted must not look like a loss.
+            d.rt.sync_index().await?;
+            if d.rt.reconcile().await? {
+                d.next_sync_ms
+                    .fetch_min(now_ms() + d.rt.uploads.missing_grace_ms(), Ordering::Relaxed);
+            }
+            d.rt.import_new_messages().await?;
+        }
+        let now = now_ms();
+        let quiet = now - d.rt.last_change_ms.load(Ordering::Relaxed) > BACKUP_QUIET_MS;
+        let overdue = now - d.rt.last_backup_ms().unwrap_or(0) > BACKUP_LATEST_MS;
+        let allowed = now >= d.next_backup_ms.load(Ordering::Relaxed);
+        if allowed && (quiet || overdue) && !d.rt.has_pending_uploads() && d.rt.needs_backup().await {
+            d.rt.sync_index().await?;
+        }
+        if d.rt.index.read().await.rev() != rev_before {
+            self.refresh_explorer(&d.rt.id).await;
+        }
+        Ok(())
+    }
+
+    /// Notices when a mount ends on its own and brings it back.
+    async fn run_mount_watch(self: Arc<Self>) {
+        let mut failures: HashMap<String, (u32, i64)> = HashMap::new();
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+            let drives: Vec<Arc<Drive>> = self.drives.read().await.values().cloned().collect();
+            for d in drives {
+                let id = d.rt.id.clone();
+                let died = {
+                    // Busy means a mount or unmount is under way.
+                    let Ok(mut slot) = d.mount.try_lock() else { continue };
+                    let died = slot.as_mut().is_some_and(|m| !m.is_alive());
+                    if died {
+                        *slot = None;
+                    }
+                    died
+                };
+                if died {
+                    *d.view.lock().unwrap() = MountView {
+                        problem: Some("The drive disconnected. Reconnecting…".into()),
+                        ..Default::default()
+                    };
+                    failures.entry(id.clone()).or_insert((0, 0));
+                }
+                let Some((tries, next)) = failures.get(&id).copied() else {
+                    continue;
+                };
+                if d.view.lock().unwrap().since_ms.is_some() {
+                    failures.remove(&id);
+                } else if now_ms() >= next {
+                    match self.mount(&id).await {
+                        Ok(_) => {
+                            failures.remove(&id);
+                            d.rt.emit("info", "The drive was reconnected");
+                        }
+                        // The user does not want it any more.
+                        Err(TdError::Cancelled) => {
+                            failures.remove(&id);
+                        }
+                        Err(_) if tries >= 4 => {
+                            failures.remove(&id);
+                            d.rt.emit("error", "The drive disconnected and could not be reconnected");
+                        }
+                        Err(_) => {
+                            failures.insert(id, (tries + 1, now_ms() + (5_000 << tries)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Disconnects all drives in an orderly way. Unfinished uploads continue at the next start.
+    pub async fn shutdown(&self) {
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.shutdown.cancel();
+        self.cancel_login().await;
+        let drives: Vec<Arc<Drive>> = self.drives.read().await.values().cloned().collect();
+        let all = drives.iter().map(|d| async {
+            if let Some(m) = d.mount.lock().await.take() {
+                if let Err(e) = m.stop().await {
+                    tracing::warn!("Disconnecting a drive failed: {e}");
+                }
+            }
+            if !d.rt.has_pending_uploads() && d.rt.needs_backup().await && !d.rt.is_locked().await {
+                let _ = tokio::time::timeout(Duration::from_secs(15), d.rt.sync_index()).await;
+            }
+            d.rt.stop();
+        });
+        futures_util::future::join_all(all).await;
+    }
+
+    // ── Snapshot ─────────────────────────────────────────────────────────────
+
+    async fn derived(&self, d: &Drive) -> Arc<DerivedStats> {
+        let idx = d.rt.index.read().await;
+        let last = d.derived.lock().unwrap().clone();
+        if last.rev == idx.rev() && last.rev != 0 {
+            return last;
+        }
+        let mut media: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+        for n in idx.iter().filter(|n| !n.is_dir() && !is_in_trash(&n.path)) {
+            let e = media.entry(categorize_file(&n.path, None)).or_default();
+            e.0 += 1;
+            e.1 += n.size;
+        }
+        let m = idx.meta();
+        let links = m
+            .folders
+            .values()
+            .filter(|e| !e.detached)
+            .map(|e| (e.title.clone(), &e.chat))
+            .chain(m.home.iter().map(|h| ("Drive root".to_string(), h)))
+            .map(|(title, chat)| DriveChannelLink {
+                title,
+                channel_id: chat.id.clone(),
+                url: chat.web_url(),
+            })
+            .collect();
+        let fresh = Arc::new(DerivedStats {
+            rev: idx.rev(),
+            stats: idx.stats(),
+            media: media
+                .into_iter()
+                .map(|(id, (files, bytes))| MediaCategoryStat {
+                    id: id.into(),
+                    files,
+                    bytes,
+                })
+                .collect(),
+            channels: idx.channel_stats(),
+            links,
+        });
+        *d.derived.lock().unwrap() = fresh.clone();
+        fresh
+    }
+
+    async fn health(&self, d: &Drive, cfg: &AppConfig) -> (DriveHealthSnapshot, Vec<QueueItem>, TelemetrySnapshot) {
+        let drive = d.rt.profile();
+        let derived = self.derived(d).await;
+        let s = &derived.stats;
+        let mut queue = d.rt.queue_items(QUEUE_ITEMS).await;
+        let conflicts = d.rt.conflict_items();
+        let conflict_count = conflicts.len() as u32;
+        let locked = d.rt.is_locked().await;
+        let (pending_uploads, pending_bytes) = d.rt.pending_uploads();
+        let active_uploads = queue.iter().filter(|q| q.status == QueueItemStatus::Uploading).count() as u32;
+        let blocked = queue.iter().any(|q| q.status == QueueItemStatus::Blocked);
+        queue.extend(conflicts);
+        let signed_in = match &drive.account_id {
+            Some(a) => cfg.accounts.iter().any(|x| x.id == *a && x.connected),
+            None => cfg.accounts.iter().any(|x| x.connected),
+        };
+        let (tel, online, reliability_pct, probes) = {
+            let t = d.rt.telemetry.lock().unwrap();
+            (t.snapshot(), t.online(), t.reliability_pct(), t.probes())
+        };
+        let view = d.view.lock().unwrap();
+        let problem = if !signed_in {
+            Some("Sign in to this drive's Telegram account again".to_string())
+        } else if locked {
+            Some("Enter the passphrase to use this encrypted drive".into())
+        } else if let Some(p) = &view.problem {
+            Some(p.clone())
+        } else if blocked {
+            Some("An upload needs your attention".into())
+        } else {
+            None
+        };
+        let status = if !signed_in || online == Some(false) {
+            DriveStatus::Offline
+        } else if problem.is_some() || d.rt.storage.flood_wait().remaining_seconds() > 0 {
+            DriveStatus::Degraded
+        } else if active_uploads > 0 {
+            DriveStatus::Syncing
+        } else if view.since_ms.is_some() {
+            DriveStatus::Healthy
+        } else {
+            DriveStatus::Idle
+        };
+        let health = DriveHealthSnapshot {
+            mounted: view.since_ms.is_some(),
+            mounting: view.busy,
+            mounted_since_ms: view.since_ms,
+            status,
+            latency_ms: tel.latency_ms,
+            reliability_pct,
+            files: s.files,
+            folders: s.folders,
+            bytes: s.bytes,
+            parts: s.total_parts,
+            channels: s.active_channels,
+            trash_files: s.trash_files,
+            trash_bytes: s.trash_bytes,
+            active_uploads,
+            pending_uploads,
+            pending_bytes,
+            conflicts: conflict_count,
+            upload_bps: tel.upload_bps,
+            download_bps: tel.download_bps,
+            probes,
+            mode: view.mode.clone(),
+            telegram_url: derived.links.first().map(|l| l.url.clone()),
+            channel_links: derived.links.clone(),
+            last_backup_ms: d.rt.last_backup_ms(),
+            locked,
+            problem,
+            drive,
+        };
+        (health, queue, tel)
+    }
+
+    pub async fn snapshot(&self) -> EngineSnapshot {
+        let config = self.config().redacted();
+        let signed_in = config.accounts.iter().any(|a| a.connected);
+        let mut snap = EngineSnapshot {
+            signed_in,
+            login: self.login_state(),
+            tools: self.tools.read().unwrap().clone(),
+            used_letters: used_letters(),
+            drives: Vec::new(),
+            active_drive_id: self.active_drive_id(),
+            index_rev: 0,
+            stats: Default::default(),
+            media: Vec::new(),
+            channels: Vec::new(),
+            sync_chats: Vec::new(),
+            queue: Vec::new(),
+            telemetry: Default::default(),
+            flood_wait_seconds: 0,
+            reduced_motion: should_reduce_motion(),
+            data_dir: self.data_dir.display().to_string(),
+            sandbox: self.sandbox.is_some(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            config,
+        };
+        // Drives are shown only to someone who is signed in.
+        if !signed_in {
+            return snap;
+        }
+        let drives = self.drives.read().await.clone();
+        let mut flood = FloodWaitState::default();
+        for p in &snap.config.drives.clone() {
+            let Some(d) = drives.get(&p.id) else { continue };
+            let (health, queue, tel) = self.health(d, &snap.config).await;
+            let f = d.rt.storage.flood_wait();
+            if f.active_until_ms > flood.active_until_ms {
+                flood = f;
+            }
+            snap.telemetry.merge(tel);
+            snap.queue.extend(queue);
+            if snap.active_drive_id.as_deref() == Some(&p.id) {
+                let derived = self.derived(d).await;
+                snap.index_rev = derived.rev;
+                snap.stats = derived.stats.clone();
+                snap.media = derived.media.clone();
+                snap.channels = derived.channels.clone();
+                snap.sync_chats = d.rt.index.read().await.meta().sync_chats.values().cloned().collect();
+            }
+            snap.drives.push(health);
+        }
+        snap.queue.truncate(QUEUE_ITEMS);
+        snap.flood_wait_seconds = flood.remaining_seconds();
+        snap
+    }
+
+    /// Files that would be lost if this PC's data were deleted now.
+    pub async fn pending_uploads(&self) -> (u32, u64) {
+        let drives = self.drives.read().await;
+        drives
+            .values()
+            .map(|d| d.rt.pending_uploads())
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
+    /// Where Windows sees `path` of a mounted drive.
+    pub async fn explorer_path(&self, drive: &str, path: &str) -> TdResult<String> {
+        let letter = self
+            .mounted_letter(drive)
+            .await
+            .ok_or_else(|| TdError::Mount("Connect the drive first".into()))?;
+        if path.trim_matches('/').is_empty() {
+            return Ok(format!("{letter}:\\"));
+        }
+        let rt = self.runtime(Some(drive)).await?;
+        let idx = rt.index.read().await;
+        let node = idx.get(path).ok_or_else(|| TdError::NotFound(path.into()))?;
+        Ok(format!("{letter}:{}", node.path.replace('/', "\\")))
+    }
 }

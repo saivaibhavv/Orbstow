@@ -1,0 +1,39 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for reporting! Please never attach `session.dat` or a whole data folder: they give access to your Telegram account."
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Shown under Settings, About
+    validations:
+      required: true
+  - type: dropdown
+    id: download
+    attributes:
+      label: Download type
+      options: [Installer x64, Installer ARM64, Portable, From source]
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 25H2
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Relevant lines from the `logs` folder. Check them for file names you don't want to share.
+      render: text

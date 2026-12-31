@@ -1,22 +1,13 @@
 <!doctype html>
-<html lang="en" class="dark" data-kn-style="ink">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TelegramDrive</title>
-    <script>
-      (function () {
-        try {
-          var t = localStorage.getItem("td-theme");
-          var sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-          var dark = t === "light" ? false : t === "system" ? sysDark : true;
-          document.documentElement.classList.toggle("dark", dark);
-          document.documentElement.style.colorScheme = dark ? "dark" : "light";
-        } catch (e) {}
-      })();
-    </script>
+    <link rel="icon" href="data:," />
+    <title>Orbstow</title>
+    <script src="/theme.js"></script>
   </head>
-  <body class="bg-background text-foreground antialiased selection:bg-primary/20">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

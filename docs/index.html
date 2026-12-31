@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Orbstow | Use your Telegram account as a drive in Windows</title>
+<meta name="description" content="Free, open-source Windows app that gives your Telegram account a drive letter. Save, open and move files in Explorer; they are kept in your own private channels.">
+<meta name="author" content="Vaibhav Dewangan, PiCode Development">
+<link rel="canonical" href="https://saivaibhavv.github.io/Orbstow/">
+<link rel="icon" href="icon.png">
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<link rel="preload" href="assets/fonts/geist-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/site.css?v=0.3.0">
+<script>
+  document.documentElement.classList.add("js");
+  { const m = new URLSearchParams(location.search).get("motion"); if (m === "on" || m === "off") document.documentElement.classList.add("motion-" + m); }
+</script>
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Orbstow">
+<meta property="og:title" content="Orbstow: your Telegram account as a drive in Windows">
+<meta property="og:description" content="Free, open-source Windows app that gives your Telegram account a drive letter. Save, open and move files in Explorer; they are kept in your own private channels.">
+<meta property="og:url" content="https://saivaibhavv.github.io/Orbstow/">
+<meta property="og:image" content="https://saivaibhavv.github.io/Orbstow/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Orbstow",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
+  "description": "Free, open-source Windows app that gives your Telegram account a drive letter. Save, open and move files in Explorer; they are kept in your own private channels.",
+  "softwareVersion": "0.3.0",
+  "license": "https://opensource.org/licenses/MIT",
+  "downloadUrl": "https://github.com/saivaibhavv/Orbstow/releases/latest",
+  "screenshot": "https://saivaibhavv.github.io/Orbstow/assets/app-dark.png",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  },
+  "author": {
+    "@type": "Person",
+    "name": "Vaibhav Dewangan"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "PiCode Development",
+    "url": "https://saivaibhavv.github.io/picode-apps/"
+  }
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "What is Orbstow?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "A free Windows app that shows your Telegram account as a drive, for example P:. You save, open and move files with any program, and Orbstow keeps them in private channels on your own account."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is it made by Telegram?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No. Orbstow is an independent, unofficial app that uses the Telegram API. It isn't made or endorsed by Telegram."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can other people see my files?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No. The channels are private and only you are in them. Telegram stores the files on its servers and could technically read them. Turn on encryption for a drive if you don't want that."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is my Telegram account safe?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "The app signs in directly with Telegram, like any other Telegram app. The sign-in is encrypted on your PC and never leaves it, and you can end it at any time in Telegram under Settings, Devices. Use the drive for your own files and follow Telegram's rules: accounts that send masses of data or forbidden content can be restricted."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How much can I store, and how large can files be?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Orbstow sets no limit. Telegram currently sets no total limit either, but that can change. It accepts up to 2 GB per message, so larger files are split automatically and shown as one file."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I use it as my only backup?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No. Keep a second copy of everything that matters. Telegram makes no promise to keep your files, can change its limits, and can close an account."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How fast is it?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Copies land on your disk first, so saving feels like saving to a normal folder. The upload then runs in the background, as fast as your connection and Telegram allow. When Telegram asks for a pause, Orbstow waits and continues."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I use the same drive on two PCs?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. Sign in on the second PC and choose Restore a drive. Changes from both PCs are merged. If both changed the same file, you choose which version to keep."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What gets installed?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Orbstow itself, plus two free programs it needs: WinFsp, which lets Windows show the drive, and rclone, which opens and saves its files. Both come with the download. Windows asks for permission once, for WinFsp."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What happens to my files if I uninstall it?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "They stay in Telegram. Install Orbstow again, sign in and choose Restore a drive. Before uninstalling, look at the Activity page to make sure that all uploads are done."
+      }
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="#" aria-label="Orbstow home"><img src="icon.png" alt="" width="28" height="28">Orbstow</a>
+    <button type="button" class="btn btn-secondary menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="nav-links"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#list"/></svg></button>
+    <nav class="nav-links" id="nav-links" aria-label="Primary">
+      <a href="#features">Features</a>
+      <a href="#app">The app</a>
+      <a href="#how">How it works</a>
+      <a href="#download">Download</a>
+      <a href="#faq">FAQ</a>
+      <a href="https://github.com/saivaibhavv/Orbstow">GitHub</a>
+    </nav>
+    <div class="nav-cta"><a class="btn btn-primary btn-sm" href="#download"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#download"/></svg>Download</a></div>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="container hero-grid">
+      <div class="hero-copy">
+        <a class="pill" href="https://github.com/saivaibhavv/Orbstow/releases/latest"><span class="badge badge-info">New</span>The first public release <svg class="i" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></a>
+        <h1>Your Telegram,<br><span>as a drive in Windows.</span></h1>
+        <p class="lead">Orbstow gives your Telegram account a drive letter. Save, open and move files in any program. They are kept in private channels on your own account.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-xl" href="#download"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#windows-logo"/></svg>Download for Windows</a>
+          <a class="btn btn-secondary btn-xl" href="https://github.com/saivaibhavv/Orbstow"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#github-logo"/></svg>View source</a>
+        </div>
+        <div class="hero-meta"><span><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg>Free and open source</span><span><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg>Windows 10 and 11</span><span><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg>Unofficial, uses the Telegram API</span></div>
+      </div>
+
+      <div class="demo" role="group" aria-label="Interactive preview of a drive">
+        <div class="card drive">
+          <div class="drive-top"><span class="badge badge-ok"><span class="dot"></span>Connected</span><small>Interactive preview</small></div>
+          <div class="drive-id"><span class="letter">P:</span><div><strong>Personal</strong><small id="demo-count">3 files</small></div></div>
+          <ul class="files" id="demo-files"></ul>
+          <button type="button" class="btn btn-primary" id="demo-add"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#plus"/></svg>Save a file to P:</button>
+          <p class="sr-only" role="status" id="demo-status"></p>
+        </div>
+        <p class="demo-note">A preview with sample files. Nothing is sent from this page.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="container">
+    <div class="card stats reveal">
+      <div class="stat"><b>Any size</b><span>large files are split for you</span></div>
+      <div class="stat"><b>AES-256</b><span>encryption, if you want it</span></div>
+      <div class="stat"><b>x64 + ARM64</b><span>native builds</span></div>
+      <div class="stat"><b>0</b><span>servers of ours, or tracking</span></div>
+    </div>
+  </div>
+
+  <section class="band" id="features">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="badge">Features</span>
+        <h2>Works like a drive, because it is one.</h2>
+        <p>No upload page and no special folder. Windows sees a drive, and so does every program on it.</p>
+      </div>
+      <div class="bento">
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#hard-drive"/></svg></div><h3>A real drive letter</h3><p>It shows up in Explorer and in every program. Copy, rename, open and edit, just as on any other drive.</p></article>
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#arrow-up-to-line"/></svg></div><h3>Uploads that finish</h3><p>Files land on your disk first and go to Telegram in the background, also after a restart or a lost connection.</p></article>
+        <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#scissors"/></svg></div><h3>Files of any size</h3><p>Large files are split into parts and shown as one file. Skip through a video without downloading all of it.</p></article>
+        <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#layers"/></svg></div><h3>Folders are channels</h3><p>Each folder at the top of a drive has its own private channel, grouped in one Telegram folder.</p></article>
+        <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#lock"/></svg></div><h3>Optional encryption</h3><p>AES-256 on your PC, before anything is sent. Only your passphrase opens the drive.</p></article>
+        <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#monitor-smartphone"/></svg></div><h3>Several PCs and accounts</h3><p>Use a drive on more than one PC, and spread it over several accounts. Changes are merged.</p></article>
+        <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#trash-2"/></svg></div><h3>Trash and restore</h3><p>Deleted files go to a Trash first. A whole drive can be brought back from Telegram alone.</p></article>
+        <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#messages-square"/></svg></div><h3>Chats as folders</h3><p>Files from your chats can appear on a drive, without being copied.</p></article>
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#shield-check"/></svg></div><h3>Private by design</h3><p>No Orbstow account, no server of ours, no telemetry. The app talks to Telegram, and to GitHub to look for updates. You can turn that off.</p></article>
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#refresh-cw"/></svg></div><h3>Quiet and up to date</h3><p>It stays next to the clock, can start with Windows, and tells you about new versions. Updates are signed.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="app">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="badge">The app</span>
+        <h2>One quiet window.</h2>
+        <p>You need it to set up a drive, and after that only when you're curious.</p>
+      </div>
+      <div class="card panel reveal">
+        <div class="tabs" role="tablist" aria-label="Pages of the app"><button type="button" role="tab" id="tab-drives" aria-controls="panel-drives" aria-selected="true" tabindex="0">Drives</button><button type="button" role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Files</button><button type="button" role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button><button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button><span class="indicator" aria-hidden="true"></span></div>
+        <div role="tabpanel" class="tabpanel" id="panel-drives" aria-labelledby="tab-drives">
+          <p class="hint">What each drive is doing right now, and the one switch that matters.</p>
+          <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/drives-light.webp"><img src="assets/drives-dark.webp" width="1240" height="800" alt="The Drives page of Orbstow" loading="lazy" decoding="async"></picture></div>
+        </div>
+        <div role="tabpanel" class="tabpanel" id="panel-files" aria-labelledby="tab-files" hidden>
+          <p class="hint">Browse, search, rename, move and add files without opening Explorer.</p>
+          <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/files-light.webp"><img src="assets/files-dark.webp" width="1240" height="800" alt="The Files page of Orbstow" loading="lazy" decoding="async"></picture></div>
+        </div>
+        <div role="tabpanel" class="tabpanel" id="panel-activity" aria-labelledby="tab-activity" hidden>
+          <p class="hint">Every upload, how far it is, and what still waits.</p>
+          <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/activity-light.webp"><img src="assets/activity-dark.webp" width="1240" height="800" alt="The Activity page of Orbstow" loading="lazy" decoding="async"></picture></div>
+        </div>
+        <div role="tabpanel" class="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden>
+          <p class="hint">Start with Windows, look, limits and updates. Changes apply at once.</p>
+          <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/settings-light.webp"><img src="assets/settings-dark.webp" width="1240" height="800" alt="The Settings page of Orbstow" loading="lazy" decoding="async"></picture></div>
+        </div>
+      </div>
+      <p class="demo-note">The app itself with demo files, in light or dark like your system.</p>
+    </div>
+  </section>
+
+  <section class="band" id="how">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="badge">How it works</span>
+        <h2>Three steps to your first drive.</h2>
+        <p>After that, it's just another letter in Explorer.</p>
+      </div>
+      <div class="steps">
+        <div class="card step reveal"><h3>Sign in</h3><p>Scan the QR code with Telegram on your phone, or use your phone number.</p></div>
+        <div class="card step reveal"><h3>Create a drive</h3><p>Give it a name and choose a letter. Nothing is created until you ask for it.</p></div>
+        <div class="card step reveal"><h3>Use it</h3><p>Save to it from any program. Your files are uploaded while you go on.</p></div>
+      </div>
+      <div class="card pipeline reveal">
+        <div class="stage"><small>01 SAVE</small><h4>On your disk</h4><p>The copy is done at the speed of your own disk.</p></div>
+        <div class="stage"><small>02 SPLIT</small><h4>Up to 1.9 GB each</h4><p>Only large files need more than one part.</p></div>
+        <div class="stage"><small>03 PROTECT</small><h4>AES-256-GCM</h4><p>If you turned on encryption for the drive.</p></div>
+        <div class="stage"><small>04 SEND</small><h4>Private channel</h4><p>One for each folder at the top of the drive.</p></div>
+        <div class="stage"><small>05 OPEN</small><h4>Only what's needed</h4><p>Videos start before the whole file is here.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="compare">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="badge">Compare</span>
+        <h2>Why not just Saved Messages?</h2>
+        <p>Sending yourself a file works well for one file. A drive is for the rest of them.</p>
+      </div>
+      <div class="card table-wrap reveal" tabindex="0" role="region" aria-label="Comparison with Saved Messages in Telegram">
+        <table>
+          <thead><tr><th scope="col"><span class="sr-only">Feature</span></th><th scope="col">Saved Messages</th><th scope="col" class="us">Orbstow</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Open files directly from any program</th><td class="no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td><td class="us yes"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg><span class="sr-only">Yes</span></td></tr>
+            <tr><th scope="row">Folders inside folders</th><td class="no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td><td class="us yes"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg><span class="sr-only">Yes</span></td></tr>
+            <tr><th scope="row">Files over 4 GB</th><td class="no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td><td class="us yes"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg><span class="sr-only">Yes</span></td></tr>
+            <tr><th scope="row">Trash for deleted files</th><td class="no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td><td class="us yes"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg><span class="sr-only">Yes</span></td></tr>
+            <tr><th scope="row">Encrypt files before they are sent</th><td class="no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td><td class="us yes"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg><span class="sr-only">Yes</span></td></tr>
+            <tr><th scope="row">A guaranteed backup</th><td class="no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td><td class="us no"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#x"/></svg><span class="sr-only">No</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="alert reveal">
+        <svg class="i" aria-hidden="true"><use href="assets/icons.svg#triangle-alert"/></svg>
+        <div><b>Keep a second copy of important files</b><span>Telegram's storage is generous, but nobody guarantees it. Telegram can change its limits or restrict an account at any time.</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="download">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="badge">Download</span>
+        <h2>Get Orbstow.</h2>
+        <p><span data-picked hidden>The build for your PC is selected. </span>Unsure? Settings &rsaquo; System &rsaquo; About &rsaquo; System type.</p>
+      </div>
+      <div class="dl-grid">
+        <div class="card dl reveal" data-arch="x64">
+          <span class="badge">Recommended for this PC</span><span class="tick" aria-hidden="true"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg></span>
+          <div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#windows-logo"/></svg></div>
+          <h3>Windows x64</h3>
+          <p>Intel and AMD processors.</p>
+          <div class="dl-actions">
+            <a class="btn btn-primary" href="https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-x64-setup.exe" aria-label="Download the installer for Windows x64"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#download"/></svg>Installer</a>
+            <a class="btn btn-secondary" href="https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-x64-portable.zip" aria-label="Download the portable version for Windows x64">Portable</a>
+          </div>
+        </div>
+        <div class="card dl reveal" data-arch="arm64">
+          <span class="badge">Recommended for this PC</span><span class="tick" aria-hidden="true"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#check"/></svg></span>
+          <div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#cpu"/></svg></div>
+          <h3>Windows on ARM</h3>
+          <p>Snapdragon and Copilot+ PCs.</p>
+          <div class="dl-actions">
+            <a class="btn btn-primary" href="https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-arm64-setup.exe" aria-label="Download the installer for Windows on ARM"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#download"/></svg>Installer</a>
+            <a class="btn btn-secondary" href="https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-arm64-portable.zip" aria-label="Download the portable version for Windows on ARM">Portable</a>
+          </div>
+        </div>
+      </div>
+      <div class="alert reveal">
+        <svg class="i" aria-hidden="true"><use href="assets/icons.svg#triangle-alert"/></svg>
+        <div><b>Windows SmartScreen may warn you</b><span>The app isn't code-signed yet: choose <em>More info</em>, then <em>Run anyway</em>. Every release is built from the public source by GitHub Actions, with SHA-256 checksums.</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="faq">
+    <div class="container">
+      <div class="section-head reveal">
+        <span class="badge">FAQ</span>
+        <h2>Questions, answered.</h2>
+      </div>
+      <div class="faq">
+        <details class="acc reveal"><summary>What is Orbstow?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>A free Windows app that shows your Telegram account as a drive, for example <strong>P:</strong>. You save, open and move files with any program, and Orbstow keeps them in private channels on your own account.</div></div></details>
+        <details class="acc reveal"><summary>Is it made by Telegram?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>No. Orbstow is an independent, unofficial app that uses the Telegram API. It isn't made or endorsed by Telegram.</div></div></details>
+        <details class="acc reveal"><summary>Can other people see my files?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>No. The channels are private and only you are in them. Telegram stores the files on its servers and could technically read them. Turn on encryption for a drive if you don't want that.</div></div></details>
+        <details class="acc reveal"><summary>Is my Telegram account safe?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>The app signs in directly with Telegram, like any other Telegram app. The sign-in is encrypted on your PC and never leaves it, and you can end it at any time in Telegram under Settings, Devices. Use the drive for your own files and follow Telegram's rules: accounts that send masses of data or forbidden content can be restricted.</div></div></details>
+        <details class="acc reveal"><summary>How much can I store, and how large can files be?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Orbstow sets no limit. Telegram currently sets no total limit either, but that can change. It accepts up to 2 GB per message, so larger files are split automatically and shown as one file.</div></div></details>
+        <details class="acc reveal"><summary>Can I use it as my only backup?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>No. Keep a second copy of everything that matters. Telegram makes no promise to keep your files, can change its limits, and can close an account.</div></div></details>
+        <details class="acc reveal"><summary>How fast is it?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Copies land on your disk first, so saving feels like saving to a normal folder. The upload then runs in the background, as fast as your connection and Telegram allow. When Telegram asks for a pause, Orbstow waits and continues.</div></div></details>
+        <details class="acc reveal"><summary>Can I use the same drive on two PCs?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Yes. Sign in on the second PC and choose <strong>Restore a drive</strong>. Changes from both PCs are merged. If both changed the same file, you choose which version to keep.</div></div></details>
+        <details class="acc reveal"><summary>What gets installed?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Orbstow itself, plus two free programs it needs: <a href="https://winfsp.dev">WinFsp</a>, which lets Windows show the drive, and <a href="https://rclone.org">rclone</a>, which opens and saves its files. Both come with the download. Windows asks for permission once, for WinFsp.</div></div></details>
+        <details class="acc reveal"><summary>What happens to my files if I uninstall it?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>They stay in Telegram. Install Orbstow again, sign in and choose <strong>Restore a drive</strong>. Before uninstalling, look at the Activity page to make sure that all uploads are done.</div></div></details>
+      </div>
+    </div>
+  </section>
+
+  <div class="container">
+    <div class="card cta reveal">
+      <h2>Give Telegram a drive letter.</h2>
+      <p>Free, open source, and set up in a few minutes.</p>
+      <a class="btn btn-primary btn-xl" href="#download"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#download"/></svg>Download for Windows</a>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="container">
+    <div class="foot">
+      <a class="made" href="https://saivaibhavv.github.io/picode-apps/"><img src="assets/picode-logo.png" alt="" width="18" height="18">Made by PiCode Development &middot; see our other apps</a>
+      <div class="foot-links">
+        <a href="https://github.com/saivaibhavv/Orbstow">Source</a>
+        <a href="https://github.com/saivaibhavv/Orbstow/releases">Releases</a>
+        <a href="https://github.com/saivaibhavv/Orbstow/issues">Support</a>
+        <a href="https://github.com/saivaibhavv/Orbstow/blob/main/LICENSE">MIT License</a>
+      </div>
+    </div>
+    <p class="legal">&copy; <span data-year>2027</span> PiCode Development &middot; Vaibhav Dewangan. Orbstow is an independent, unofficial app that uses the Telegram API. Telegram is a trademark of its owner, who does not endorse this project.</p>
+  </div>
+</footer>
+<script src="assets/site.js?v=0.3.0" defer></script>
+</body>
+</html>

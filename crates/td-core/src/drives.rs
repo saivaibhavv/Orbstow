@@ -1,45 +1,46 @@
+//! Drive and account records, and the shapes the UI receives for them.
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::MountEngineMode;
+use crate::index::ChatRef;
 use crate::util::now_ms;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const COLORS: [&str; 5] = ["emerald", "sky", "amber", "violet", "rose"];
+
+/// Largest part a free Telegram account can store is 2000 MiB; stay below it.
+pub const MAX_PART_MIB: u64 = 1900;
+pub const MIN_PART_MIB: u64 = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramAccount {
+    /// `tg-<user id>`, the same on every PC.
     pub id: String,
     pub label: String,
     pub phone: String,
-    pub api_id: i32,
-    pub has_api_hash: bool,
+    #[serde(default)]
+    pub user_id: i64,
+    /// False once Telegram has ended the session. Being offline does not change this.
     pub connected: bool,
     pub color: String,
     pub created_at_ms: i64,
 }
 
-impl TelegramAccount {
-    pub fn new_default() -> Self {
-        Self {
-            id: "acc-personal".to_string(),
-            label: "Personal Telegram".to_string(),
-            phone: "+91 ••••• •••42".to_string(),
-            api_id: 0,
-            has_api_hash: false,
-            connected: true,
-            color: "emerald".to_string(),
-            created_at_ms: now_ms(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveProfile {
     pub id: String,
     pub letter: String,
     pub label: String,
+    /// Unique tag written into the description of every channel of this drive.
     pub marker_tag: String,
-    pub color: String, // "emerald" | "sky" | "amber" | "violet" | "rose"
-    /// Linked Telegram account ID (`None` = pooled across all connected accounts).
+    pub color: String,
+    /// `None` spreads new folders across all signed-in accounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Written by earlier builds. Folder ids now live in the drive's own database.
+    #[serde(default, skip_serializing)]
+    pub tg_folder_id: Option<i32>,
+    #[serde(default)]
     pub mount_engine: MountEngineMode,
     pub cache_enabled: bool,
     pub cache_size_gb: u32,
@@ -49,59 +50,74 @@ pub struct DriveProfile {
     pub created_at_ms: i64,
 }
 
-impl DriveProfile {
-    pub fn default_primary() -> Self {
-        Self {
-            id: "drive-personal".to_string(),
-            letter: "T".to_string(),
-            label: "Personal".to_string(),
-            marker_tag: "#td-personal".to_string(),
-            color: "emerald".to_string(),
-            account_id: Some("acc-personal".to_string()),
-            mount_engine: MountEngineMode::Auto,
-            cache_enabled: false,
-            cache_size_gb: 10,
-            part_size_mib: 1900,
-            encryption_enabled: false,
-            auto_mount: true,
-            created_at_ms: now_ms(),
+fn slug(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
         }
     }
+    out.truncate(24);
+    out.trim_matches('-').to_string()
+}
 
-    pub fn new_custom(
-        id: String,
-        letter: String,
-        label: String,
-        color: String,
-        account_id: Option<String>,
-    ) -> Self {
-        let slug: String = label
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string();
-        let tag = if slug.is_empty() {
-            format!("#td-{}", &id[..id.len().min(8)])
-        } else {
-            format!("#td-{slug}")
-        };
+impl DriveProfile {
+    pub fn new(letter: &str, label: &str, color: &str, account_id: Option<String>) -> Self {
+        let uid = uuid::Uuid::new_v4().simple().to_string();
+        let slug = slug(label);
+        let name = if slug.is_empty() { "drive" } else { &slug };
         Self {
-            id,
-            letter: letter.to_ascii_uppercase(),
-            label,
-            marker_tag: tag,
-            color,
+            id: format!("drive-{uid}"),
+            letter: letter.to_string(),
+            label: label.to_string(),
+            // The random suffix keeps two drives called "Personal" apart, including one that was
+            // deleted and created again.
+            marker_tag: format!("#td-{name}-{}", &uid[..8]),
+            color: if COLORS.contains(&color) { color } else { COLORS[0] }.to_string(),
             account_id,
+            tg_folder_id: None,
             mount_engine: MountEngineMode::Auto,
-            cache_enabled: false,
+            cache_enabled: true,
             cache_size_gb: 10,
-            part_size_mib: 1900,
+            part_size_mib: 1000,
             encryption_enabled: false,
             auto_mount: false,
             created_at_ms: now_ms(),
         }
+    }
+
+    pub fn part_size_bytes(&self) -> u64 {
+        self.part_size_mib.clamp(MIN_PART_MIB, MAX_PART_MIB) * 1024 * 1024
+    }
+
+    pub fn home_tag(&self) -> String {
+        format!("{}-index", self.marker_tag)
+    }
+}
+
+/// Finds our tag in a channel description and tells whether it marks the drive's home channel.
+pub fn parse_tag(about: &str) -> Option<(String, bool)> {
+    let tag = about.split_whitespace().rev().find(|w| w.starts_with("#td-"))?;
+    Some(match tag.strip_suffix("-index") {
+        Some(base) if base.len() > 4 => (base.to_string(), true),
+        _ => (tag.to_string(), false),
+    })
+}
+
+/// `#td-my-files-1a2b3c4d` -> `my files`
+pub fn label_from_tag(tag: &str) -> String {
+    let body = tag.trim_start_matches("#td-");
+    let name = match body.rsplit_once('-') {
+        Some((n, suffix)) if suffix.len() == 8 && suffix.chars().all(|c| c.is_ascii_hexdigit()) => n,
+        _ => body,
+    };
+    let name = name.replace('-', " ");
+    if name.trim().is_empty() {
+        "Restored drive".into()
+    } else {
+        name.trim().into()
     }
 }
 
@@ -109,47 +125,124 @@ impl DriveProfile {
 #[serde(rename_all = "lowercase")]
 pub enum QueueItemStatus {
     Uploading,
-    Verifying,
-    Conflict,
     Queued,
+    /// Waiting before the next automatic attempt.
     RetryWait,
-    Merged,
+    /// Needs the user (signed out, local copy missing).
+    Blocked,
+    /// Edited on two PCs; both versions were kept.
+    Conflict,
+    Done,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MergeQueueItem {
+pub struct QueueItem {
     pub id: String,
     pub drive_id: String,
     pub drive_letter: String,
     pub file_name: String,
     pub path: String,
-    pub channel: String,
+    pub folder: String,
     pub status: QueueItemStatus,
     pub done_bytes: u64,
     pub total_bytes: u64,
     pub current_part: u32,
     pub total_parts: u32,
     pub speed_bps: u64,
-    pub conflict_reason: Option<String>,
+    /// Error text, or the path of the conflicting copy.
+    pub detail: Option<String>,
+    pub retry_at_ms: Option<i64>,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveChannelLink {
+    pub title: String,
+    pub channel_id: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredDrive {
+    pub tag: String,
+    pub suggested_label: String,
+    pub channels: Vec<ChatRef>,
+    pub home: Option<ChatRef>,
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveStatus {
+    Healthy,
+    Syncing,
+    /// Works, but something needs attention.
+    Degraded,
+    Offline,
+    /// Not mounted.
+    Idle,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveHealthSnapshot {
     pub drive: DriveProfile,
     pub mounted: bool,
-    pub status: String, // "healthy" | "syncing" | "degraded" | "idle" | "error"
-    pub latency_ms: u64,
-    pub uptime_pct: f64,
+    pub mounting: bool,
+    pub mounted_since_ms: Option<i64>,
+    pub status: DriveStatus,
+    /// Last measured round trip to Telegram, if any.
+    pub latency_ms: Option<u64>,
+    /// Share of recent connection checks that succeeded; `None` before the first check.
+    pub reliability_pct: Option<f64>,
     pub files: u64,
     pub folders: u64,
     pub bytes: u64,
     pub parts: u64,
     pub channels: u64,
+    pub trash_files: u64,
+    pub trash_bytes: u64,
     pub active_uploads: u32,
+    pub pending_uploads: u32,
+    pub pending_bytes: u64,
     pub conflicts: u32,
     pub upload_bps: u64,
     pub download_bps: u64,
-    pub sparkline: Vec<u64>,
-    pub mode: String,
+    /// Recent connection checks: round trip in milliseconds, or `None` when Telegram did not answer.
+    pub probes: Vec<Option<u64>>,
+    pub mode: Option<String>,
+    pub telegram_url: Option<String>,
+    pub channel_links: Vec<DriveChannelLink>,
+    pub last_backup_ms: Option<i64>,
+    /// The drive is encrypted and this PC does not have its passphrase yet.
+    pub locked: bool,
+    pub problem: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drives_with_the_same_name_get_different_tags() {
+        let a = DriveProfile::new("T", "My Files!", "sky", None);
+        let b = DriveProfile::new("U", "My Files!", "nope", None);
+        assert!(a.marker_tag.starts_with("#td-my-files-"));
+        assert_ne!(a.marker_tag, b.marker_tag);
+        assert_eq!(b.color, "emerald");
+        assert_eq!(label_from_tag(&a.marker_tag), "my files");
+    }
+
+    #[test]
+    fn reads_tags_from_channel_descriptions() {
+        assert_eq!(
+            parse_tag("Orbstow private storage #td-testt"),
+            Some(("#td-testt".into(), false))
+        );
+        assert_eq!(
+            parse_tag("Orbstow master index backup #td-testt-index"),
+            Some(("#td-testt".into(), true))
+        );
+        assert_eq!(parse_tag("My holiday channel"), None);
+        assert_eq!(label_from_tag("#td-testt"), "testt");
+    }
 }

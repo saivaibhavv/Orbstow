@@ -1,728 +1,451 @@
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+//! WebDAV server on localhost. It is what the mounted drive letter talks to.
+//!
+//! Only protocol details live here; every file operation goes through [`DriveRuntime`].
 
-use axum::{
-    body::{Body, Bytes},
-    extract::{Request, State},
-    http::{header, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
-    Router,
-};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
 use futures_util::StreamExt;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, RwLock};
-use uuid::Uuid;
+use tokio_util::sync::CancellationToken;
 
-use crate::crypto::ChunkCipher;
+use crate::drive::DriveRuntime;
 use crate::error::{TdError, TdResult};
-use crate::folders::FolderCoordinator;
-use crate::index::{FilePart, IndexStore, Node};
-use crate::storage::StorageBackend;
-use crate::telemetry::{ActiveTransfer, TelemetryStore, TransferKind};
-use crate::util::{
-    base_of, encode_href, norm_path, now_ms, FAKE_DRIVE_TOTAL_BYTES,
-};
+use crate::index::Node;
+use crate::util::{encode_href, http_date, is_in_trash, is_system_path, norm_path, now_ms, FAKE_DRIVE_TOTAL_BYTES};
 
-const CANCEL_GRACE_MS: i64 = 20_000;
+/// Largest accepted XML request. Real ones are below 1 KiB.
+const MAX_XML: usize = 64 * 1024;
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+pub struct WebDavServer {
+    pub addr: SocketAddr,
+    pub token: String,
+    stop: CancellationToken,
 }
 
-fn parse_range_header(hdr: &str, total: u64) -> Option<(u64, u64)> {
-    let spec = hdr.strip_prefix("bytes=")?;
-    let (start_s, end_s) = spec.split_once('-')?;
-    if total == 0 {
+struct Shared {
+    drive: Arc<DriveRuntime>,
+    token: String,
+}
+
+impl WebDavServer {
+    /// Serves one drive on a free localhost port, protected by a random token.
+    pub async fn start(drive: Arc<DriveRuntime>) -> TdResult<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let stop = CancellationToken::new();
+        let app = Router::new().fallback(handle).with_state(Arc::new(Shared {
+            drive,
+            token: token.clone(),
+        }));
+        let stopped = stop.clone();
+        tokio::spawn(async move {
+            let serve = axum::serve(listener, app).with_graceful_shutdown(stopped.cancelled_owned());
+            if let Err(e) = serve.await {
+                tracing::error!("The local drive server stopped: {e}");
+            }
+        });
+        Ok(Self { addr, token, stop })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Address for clients that cannot send a token header, such as Windows' own WebDAV client.
+    pub fn url_with_token(&self) -> String {
+        format!("http://{}/{}", self.addr, self.token)
+    }
+}
+
+impl Drop for WebDavServer {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Checks the token and splits the request path into (href prefix, drive path).
+fn authorize(token: &str, headers: &HeaderMap, raw_path: &str) -> Option<(String, String)> {
+    let decode = |p: &str| urlencoding::decode(p).map(|s| norm_path(&s)).ok();
+    let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    if bearer.and_then(|b| b.strip_prefix("Bearer ")) == Some(token) {
+        return Some((String::new(), decode(raw_path)?));
+    }
+    let rest = raw_path.strip_prefix('/')?.strip_prefix(token)?;
+    if !rest.is_empty() && !rest.starts_with('/') {
         return None;
     }
-    if start_s.is_empty() {
-        let suffix: u64 = end_s.parse().ok()?;
-        let start = total.saturating_sub(suffix);
-        Some((start, total - 1))
-    } else {
-        let start: u64 = start_s.parse().ok()?;
-        let end: u64 = if end_s.is_empty() {
-            total - 1
-        } else {
-            end_s.parse().ok()?
-        };
-        if start > end || start >= total {
-            return None;
-        }
-        Some((start, end.min(total - 1)))
-    }
+    Some((format!("/{token}"), decode(rest)?))
 }
 
-fn prop_xml(node: &Node, used_bytes: u64, drive_label: &str) -> String {
-    let is_dir = node.is_dir();
-    let mtime = chrono::DateTime::from_timestamp_millis(node.mtime)
-        .unwrap_or_else(chrono::Utc::now);
-    let ctime = chrono::DateTime::from_timestamp_millis(node.ctime)
-        .unwrap_or_else(chrono::Utc::now);
-    let display = if node.path == "/" {
-        drive_label.to_string()
-    } else {
-        base_of(&node.path)
+async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
+    let Some((prefix, path)) = authorize(&s.token, req.headers(), req.uri().path()) else {
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
     };
-    let mut props = format!(
-        "<D:displayname>{}</D:displayname><D:getlastmodified>{}</D:getlastmodified><D:creationdate>{}</D:creationdate>",
-        xml_escape(&display),
-        mtime.to_rfc2822().replace("+0000", "GMT"),
-        ctime.to_rfc3339(),
-    );
-    if is_dir {
-        props.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
-        if node.path == "/" {
-            let avail = FAKE_DRIVE_TOTAL_BYTES.saturating_sub(used_bytes);
-            props.push_str(&format!(
-                "<D:quota-used-bytes>{used_bytes}</D:quota-used-bytes><D:quota-available-bytes>{avail}</D:quota-available-bytes>"
-            ));
-        }
-    } else {
-        let mime = mime_guess::from_path(&node.path)
-            .first_or_octet_stream()
-            .to_string();
-        let etag = node
-            .parts
-            .iter()
-            .map(|p| p.tag())
-            .collect::<Vec<_>>()
-            .join("-");
-        props.push_str(&format!(
-            "<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getcontenttype>{}</D:getcontenttype><D:getetag>\"{}-{}\"</D:getetag>",
-            node.size,
-            xml_escape(&mime),
-            xml_escape(&etag),
-            node.size
-        ));
-    }
-    props.push_str("<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>");
-    format!(
-        "<D:response><D:href>{}</D:href><D:propstat><D:prop>{props}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-        xml_escape(&encode_href(&node.path, is_dir))
-    )
-}
-
-pub struct DriveServerState {
-    pub index: Arc<RwLock<IndexStore>>,
-    pub storage: Arc<dyn StorageBackend>,
-    pub folders: Arc<FolderCoordinator>,
-    pub telemetry: Arc<Mutex<TelemetryStore>>,
-    pub token: Option<String>,
-    pub drive_label: String,
-    pub part_size: Arc<RwLock<u64>>,
-    pub cipher: Arc<RwLock<Option<ChunkCipher>>>,
-    /// Transfer ID -> cancel sender
-    pub cancel_tokens: Mutex<HashMap<String, watch::Sender<bool>>>,
-    /// Virtual path -> expiry ms (prevents rclone from silently retrying a cancelled PUT)
-    pub cancelled_paths: Mutex<HashMap<String, i64>>,
-}
-
-impl DriveServerState {
-    pub fn cancel_transfer(&self, id: &str) -> bool {
-        let tx = self.cancel_tokens.lock().unwrap().remove(id);
-        if let Some(tx) = tx {
-            let _ = tx.send(true);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn is_path_cancelled(&self, path: &str) -> bool {
-        let now = now_ms();
-        let mut g = self.cancelled_paths.lock().unwrap();
-        g.retain(|_, exp| *exp > now);
-        g.contains_key(&path.to_lowercase())
-    }
-
-    fn mark_path_cancelled(&self, path: &str) {
-        let mut g = self.cancelled_paths.lock().unwrap();
-        g.insert(path.to_lowercase(), now_ms() + CANCEL_GRACE_MS);
-    }
-}
-
-pub struct RunningWebDav {
-    pub port: u16,
-    pub addr: SocketAddr,
-    shutdown: Option<watch::Sender<bool>>,
-    pub state: Arc<DriveServerState>,
-}
-
-impl RunningWebDav {
-    pub async fn start(bind_port: u16, state: Arc<DriveServerState>) -> TdResult<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", bind_port)).await?;
-        let addr = listener.local_addr()?;
-        let port = addr.port();
-        let (tx, mut rx) = watch::channel(false);
-
-        let app = Router::new().fallback(handle_request).with_state(state.clone());
-
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.changed().await;
-                })
-                .await;
-        });
-
-        Ok(Self {
-            port,
-            addr,
-            shutdown: Some(tx),
-            state,
-        })
-    }
-
-    pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(true);
-        }
-    }
-}
-
-impl Drop for RunningWebDav {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-async fn handle_request(State(state): State<Arc<DriveServerState>>, req: Request) -> Response {
-    // Authenticate Bearer token when configured
-    if let Some(ref expected) = state.token {
-        let ok = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s == format!("Bearer {expected}"))
-            .unwrap_or(false);
-        if !ok {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::UNAUTHORIZED;
-            resp.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer"),
-            );
-            return resp;
-        }
-    }
-
-    let raw_path = req.uri().path();
-    let decoded = urlencoding::decode(raw_path)
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| raw_path.to_string());
-    let path = norm_path(&decoded);
     let method = req.method().clone();
-
     let headers = req.headers().clone();
+    let d = &s.drive;
     let result = match method.as_str() {
-        "OPTIONS" => Ok(options_response()),
-        "PROPFIND" => handle_propfind(&state, &headers, &path).await,
-        "PROPPATCH" => Ok(status_with_dav(StatusCode::NO_CONTENT)),
-        "MKCOL" => handle_mkcol(&state, &path).await,
-        "GET" | "HEAD" => handle_get_head(&state, &headers, &path, method == Method::HEAD).await,
-        "PUT" => handle_put(&state, req, &path).await,
-        "DELETE" => handle_delete(&state, &path).await,
-        "MOVE" => handle_move_copy(&state, &headers, &path, false).await,
-        "COPY" => handle_move_copy(&state, &headers, &path, true).await,
-        "LOCK" => Ok(handle_lock(&path)),
-        "UNLOCK" => Ok(status_with_dav(StatusCode::NO_CONTENT)),
-        _ => Ok(status_with_dav(StatusCode::METHOD_NOT_ALLOWED)),
+        "OPTIONS" => Ok((
+            StatusCode::OK,
+            [(
+                header::ALLOW,
+                "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, COPY, LOCK, UNLOCK",
+            )],
+        )
+            .into_response()),
+        // The Trash belongs to the app window, and Windows' own folders are never stored.
+        _ if is_in_trash(&path) || is_system_path(&path) => match method.as_str() {
+            "PUT" | "MKCOL" | "MOVE" | "COPY" => Ok(StatusCode::FORBIDDEN.into_response()),
+            _ => Err(TdError::NotFound(path.clone())),
+        },
+        "PROPFIND" => propfind(d, &headers, &prefix, &path).await,
+        "PROPPATCH" => proppatch(d, req, &prefix, &path).await,
+        "MKCOL" => match d.create_folder(&path).await {
+            Ok(_) => Ok(StatusCode::CREATED.into_response()),
+            Err(TdError::AlreadyExists(_)) => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
+            Err(e) => Err(e),
+        },
+        "GET" | "HEAD" => get(d, &headers, &path, method == Method::HEAD).await,
+        "PUT" => put(d, req, &headers, &path).await,
+        "DELETE" => d.delete(&path).await.map(|_| StatusCode::NO_CONTENT.into_response()),
+        "MOVE" | "COPY" => transfer(d, &headers, &prefix, &path, method.as_str() == "COPY").await,
+        "LOCK" => Ok(lock(&prefix, &path)),
+        "UNLOCK" => Ok(StatusCode::NO_CONTENT.into_response()),
+        _ => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
     };
-
-    match result {
-        Ok(mut resp) => {
-            attach_dav_headers(&mut resp);
-            resp
+    let mut resp = result.unwrap_or_else(|e| {
+        let status = e.http_status();
+        if status.is_server_error() {
+            tracing::warn!(drive = %d.id, %method, "{e}");
         }
-        Err(err) => {
-            let mut resp = (err.http_status(), err.to_string()).into_response();
-            attach_dav_headers(&mut resp);
-            resp
-        }
-    }
-}
-
-fn attach_dav_headers(resp: &mut Response) {
+        (status, e.to_string()).into_response()
+    });
     let h = resp.headers_mut();
     h.insert("DAV", HeaderValue::from_static("1,2"));
     h.insert("MS-Author-Via", HeaderValue::from_static("DAV"));
-}
-
-fn status_with_dav(status: StatusCode) -> Response {
-    let mut resp = Response::new(Body::empty());
-    *resp.status_mut() = status;
     resp
 }
 
-fn options_response() -> Response {
-    let mut resp = status_with_dav(StatusCode::OK);
-    resp.headers_mut().insert(
-        header::ALLOW,
-        HeaderValue::from_static(
-            "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, COPY, LOCK, UNLOCK",
-        ),
-    );
-    resp
+fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
 }
 
-fn handle_lock(path: &str) -> Response {
-    let token = format!("urn:uuid:{}", Uuid::new_v4());
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:owner><D:href>{}</D:href></D:owner><D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{token}</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>"#,
-        xml_escape(path)
-    );
-    let mut resp = (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-        xml,
-    )
-        .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&format!("<{token}>")) {
-        resp.headers_mut().insert("Lock-Token", hv);
-    }
-    resp
+// ── Reading ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    Full,
+    /// Half-open.
+    Part(u64, u64),
+    Unsatisfiable,
 }
 
-async fn handle_propfind(
-    state: &Arc<DriveServerState>,
-    headers: &http::HeaderMap,
-    path: &str,
-) -> TdResult<Response> {
-    let depth = headers
-        .get("depth")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false);
-
-    let (node, children, used_bytes) = {
-        let idx = state.index.read().await;
-        let node = idx
-            .get(path)
-            .cloned()
-            .ok_or_else(|| TdError::NotFound(path.to_string()))?;
-        let children = if !depth && node.is_dir() {
-            idx.list(path)
-        } else {
-            Vec::new()
-        };
-        let used = idx.stats().bytes;
-        (node, children, used)
+fn parse_range(value: Option<&str>, total: u64) -> ByteRange {
+    // Malformed and multiple ranges may be ignored (RFC 9110); the client then gets the whole file.
+    let Some((a, b)) = value
+        .and_then(|v| v.strip_prefix("bytes="))
+        .filter(|v| !v.contains(','))
+        .and_then(|v| v.trim().split_once('-'))
+    else {
+        return ByteRange::Full;
     };
-
-    let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#);
-    xml.push_str(&prop_xml(&node, used_bytes, &state.drive_label));
-    for child in &children {
-        xml.push_str(&prop_xml(child, used_bytes, &state.drive_label));
+    match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+        (Err(_), Ok(0)) => ByteRange::Unsatisfiable,
+        (Err(_), Ok(last)) if a.trim().is_empty() && total > 0 => ByteRange::Part(total.saturating_sub(last), total),
+        (Ok(from), _) if from >= total => ByteRange::Unsatisfiable,
+        (Ok(from), Ok(to)) if to >= from => ByteRange::Part(from, to.saturating_add(1).min(total)),
+        (Ok(from), Err(_)) if b.trim().is_empty() => ByteRange::Part(from, total),
+        _ => ByteRange::Full,
     }
-    xml.push_str("</D:multistatus>");
+}
 
-    Ok((
+fn mime_of(node: &Node) -> String {
+    mime_guess::from_path(&node.path).first_or_octet_stream().to_string()
+}
+
+async fn get(d: &Arc<DriveRuntime>, headers: &HeaderMap, path: &str, head: bool) -> TdResult<Response> {
+    let node = d
+        .index
+        .read()
+        .await
+        .get(path)
+        .cloned()
+        .ok_or_else(|| TdError::NotFound(path.into()))?;
+    if node.is_dir() {
+        return Err(TdError::IsDirectory(path.into()));
+    }
+    let total = node.size;
+    let mut resp = Response::builder()
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_TYPE, mime_of(&node))
+        .header(header::LAST_MODIFIED, http_date(node.mtime))
+        .header(header::ETAG, format!("\"{}\"", node.etag()));
+    let (from, to) = match parse_range(header_str(headers, "range"), total) {
+        ByteRange::Full => (0, total),
+        ByteRange::Part(a, b) => {
+            resp = resp
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_RANGE, format!("bytes {a}-{}/{total}", b - 1));
+            (a, b)
+        }
+        ByteRange::Unsatisfiable => {
+            let r = [(header::CONTENT_RANGE, format!("bytes */{total}"))];
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, r).into_response());
+        }
+    };
+    let body = if head || from == to {
+        Body::empty()
+    } else {
+        let id = d.id.clone();
+        // An error inside the stream aborts the connection, so the client sees a failed read
+        // instead of a truncated file.
+        Body::from_stream(d.read(&node, from, to).await?.inspect(move |r| {
+            if let Err(e) = r {
+                tracing::warn!(drive = %id, "Reading failed: {e}");
+            }
+        }))
+    };
+    resp.header(header::CONTENT_LENGTH, to - from)
+        .body(body)
+        .map_err(|e| TdError::Storage(e.to_string()))
+}
+
+// ── Writing ──────────────────────────────────────────────────────────────────
+
+async fn put(d: &Arc<DriveRuntime>, req: Request, headers: &HeaderMap, path: &str) -> TdResult<Response> {
+    if headers.contains_key(header::CONTENT_RANGE) {
+        // Accepting it would replace the whole file with one fragment (RFC 9110 §14.4).
+        return Err(TdError::InvalidInput("Partial writes are not supported".into()));
+    }
+    let expected = header_str(headers, "content-length").and_then(|s| s.parse().ok());
+    let mtime = header_str(headers, "x-oc-mtime")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|s| (s * 1000.0) as i64);
+    let w = d
+        .write_file(path, req.into_body().into_data_stream(), expected, mtime)
+        .await?;
+    let status = if w.replaced {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::CREATED
+    };
+    let mut resp = (status, [(header::ETAG, format!("\"{}\"", w.etag))]).into_response();
+    if mtime.is_some() {
+        resp.headers_mut()
+            .insert("X-OC-Mtime", HeaderValue::from_static("accepted"));
+    }
+    Ok(resp)
+}
+
+async fn transfer(d: &DriveRuntime, headers: &HeaderMap, prefix: &str, from: &str, copy: bool) -> TdResult<Response> {
+    let bad = || TdError::InvalidInput("Missing or invalid Destination header".into());
+    let dest = header_str(headers, "destination").ok_or_else(bad)?;
+    let dest = match dest.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+        None => dest,
+    };
+    let dest = dest.strip_prefix(prefix).ok_or_else(bad)?;
+    let to = norm_path(&urlencoding::decode(dest).map_err(|_| bad())?);
+    let overwrite = !header_str(headers, "overwrite").is_some_and(|s| s.eq_ignore_ascii_case("F"));
+    let replaced = d.move_or_copy(from, &to, overwrite, copy).await?;
+    Ok(if replaced {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::CREATED
+    }
+    .into_response())
+}
+
+// ── Properties ───────────────────────────────────────────────────────────────
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            // Not allowed in XML at all; one such name would break the whole folder listing.
+            c if c < ' ' && !matches!(c, '\t' | '\n' | '\r') => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn multistatus(body: &str) -> Response {
+    let xml = format!(r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">{body}</D:multistatus>"#);
+    (
         StatusCode::MULTI_STATUS,
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
         xml,
     )
-        .into_response())
+        .into_response()
 }
 
-async fn handle_mkcol(state: &Arc<DriveServerState>, path: &str) -> TdResult<Response> {
-    {
-        let mut idx = state.index.write().await;
-        idx.mkdir(path)?;
-        let _ = idx.save_now();
-    }
-    // Automatically provision private Telegram channel for top-level folder
-    if let Some(top) = crate::util::top_channel_folder(path) {
-        if norm_path(path) == top {
-            let _ = state.folders.ensure_channel_for_top(&top).await?;
-        }
-    }
-    Ok(status_with_dav(StatusCode::CREATED))
-}
-
-async fn handle_get_head(
-    state: &Arc<DriveServerState>,
-    headers: &http::HeaderMap,
-    path: &str,
-    head_only: bool,
-) -> TdResult<Response> {
-    let node = {
-        let idx = state.index.read().await;
-        idx.get(path)
-            .cloned()
-            .ok_or_else(|| TdError::NotFound(path.to_string()))?
-    };
+fn props(node: &Node, prefix: &str, root: Option<(&str, u64)>) -> String {
+    use std::fmt::Write;
+    let mut x = String::with_capacity(512);
+    let href = xml_escape(&encode_href(&node.path, node.is_dir()));
+    let name = root.map_or_else(|| node.name(), |(label, _)| label.to_string());
+    let created = chrono::DateTime::from_timestamp_millis(node.ctime).unwrap_or_default();
+    // Writing to a String cannot fail.
+    let _ = write!(
+        x,
+        "<D:response><D:href>{prefix}{href}</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname>\
+         <D:getlastmodified>{}</D:getlastmodified><D:creationdate>{}</D:creationdate>",
+        xml_escape(&name),
+        http_date(node.mtime),
+        created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    );
     if node.is_dir() {
-        return Err(TdError::IsDirectory(path.to_string()));
+        x.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
+    } else {
+        let _ = write!(
+            x,
+            "<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength><D:getcontenttype>{}</D:getcontenttype>\
+             <D:getetag>\"{}\"</D:getetag>",
+            node.size,
+            xml_escape(&mime_of(node)),
+            xml_escape(&node.etag()),
+        );
     }
-
-    let total = node.size;
-    let range = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_range_header(s, total));
-
-    let (start, end, status) = match range {
-        Some((s, e)) => (s, e, StatusCode::PARTIAL_CONTENT),
-        None => (0, total.saturating_sub(1), StatusCode::OK),
-    };
-    let content_len = if total == 0 { 0 } else { end - start + 1 };
-    let mime = mime_guess::from_path(&node.path)
-        .first_or_octet_stream()
-        .to_string();
-
-    let mut resp = Response::new(Body::empty());
-    *resp.status_mut() = status;
-    let h = resp.headers_mut();
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(hv) = HeaderValue::from_str(&mime) {
-        h.insert(header::CONTENT_TYPE, hv);
+    if let Some((_, used)) = root {
+        let _ = write!(
+            x,
+            "<D:quota-used-bytes>{used}</D:quota-used-bytes><D:quota-available-bytes>{}</D:quota-available-bytes>",
+            FAKE_DRIVE_TOTAL_BYTES.saturating_sub(used)
+        );
     }
-    if let Ok(hv) = HeaderValue::from_str(&content_len.to_string()) {
-        h.insert(header::CONTENT_LENGTH, hv);
-    }
-    if status == StatusCode::PARTIAL_CONTENT {
-        if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
-            h.insert(header::CONTENT_RANGE, hv);
-        }
-    }
-
-    if head_only || total == 0 {
-        return Ok(resp);
-    }
-
-    let tid = Uuid::new_v4().to_string();
-    let started = now_ms();
-    {
-        let mut tel = state.telemetry.lock().unwrap();
-        tel.start_transfer(ActiveTransfer {
-            id: tid.clone(),
-            kind: TransferKind::Download,
-            name: base_of(&node.path),
-            path: node.path.clone(),
-            done_bytes: 0,
-            total_bytes: content_len,
-            current_part: 1,
-            total_parts: node.parts.len().max(1) as u32,
-            speed_bps: 0,
-            started_at_ms: started,
-            channel: node.parts.first().and_then(|p| p.chat.as_ref().and_then(|c| c.title.clone())),
-        });
-    }
-
-    let cipher = state.cipher.read().await.clone();
-    let mut assembled = Vec::with_capacity(content_len.min(16 * 1024 * 1024) as usize);
-    let mut cursor = 0u64;
-    let mut done_bytes = 0u64;
-
-    for (idx, part) in node.parts.iter().enumerate() {
-        let part_start = cursor;
-        let part_end = cursor + part.size;
-        cursor = part_end;
-        if part_end <= start {
-            continue;
-        }
-        if part_start > end {
-            break;
-        }
-
-        let local_s = start.saturating_sub(part_start);
-        let local_e = (end + 1).min(part_end) - part_start;
-
-        let slice = if part.encrypted {
-            let c = cipher
-                .as_ref()
-                .ok_or_else(|| TdError::Crypto("Encrypted file requires passphrase".into()))?;
-            let raw = state.storage.read_part_range(part, 0, u64::MAX).await?;
-            let dec = c.decrypt(&raw)?;
-            let s = (local_s as usize).min(dec.len());
-            let e = (local_e as usize).min(dec.len());
-            Bytes::copy_from_slice(&dec[s..e])
-        } else {
-            state.storage.read_part_range(part, local_s, local_e).await?
-        };
-
-        let n = slice.len() as u64;
-        done_bytes += n;
-        assembled.extend_from_slice(&slice);
-
-        let elapsed = (now_ms() - started).max(1) as f64;
-        let speed = ((done_bytes as f64) * 1000.0 / elapsed) as u64;
-        {
-            let mut tel = state.telemetry.lock().unwrap();
-            tel.record_download_bytes(n);
-            tel.update_transfer(&tid, done_bytes, (idx + 1) as u32, speed);
-        }
-    }
-
-    {
-        let mut tel = state.telemetry.lock().unwrap();
-        tel.finish_transfer(&tid, node.parts.len().max(1) as u32);
-    }
-
-    *resp.body_mut() = Body::from(assembled);
-    Ok(resp)
+    x.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+    x
 }
 
-async fn handle_put(
-    state: &Arc<DriveServerState>,
-    req: Request,
-    path: &str,
-) -> TdResult<Response> {
-    if state.is_path_cancelled(path) {
-        return Err(TdError::PermissionDenied("Upload recently cancelled".into()));
-    }
-
-    let expected_total = req
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let part_size = (*state.part_size.read().await).max(1);
-    let cipher = state.cipher.read().await.clone();
-    let target_chat = state.folders.ensure_channel_for_file(path).await?;
-    let file_name = base_of(path);
-    let tid = Uuid::new_v4().to_string();
-    let started = now_ms();
-    let est_parts = if expected_total > 0 {
-        expected_total.div_ceil(part_size) as u32
-    } else {
-        1
-    };
-
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    state.cancel_tokens.lock().unwrap().insert(tid.clone(), cancel_tx);
-
-    {
-        let mut tel = state.telemetry.lock().unwrap();
-        tel.start_transfer(ActiveTransfer {
-            id: tid.clone(),
-            kind: TransferKind::Upload,
-            name: file_name.clone(),
-            path: path.to_string(),
-            done_bytes: 0,
-            total_bytes: expected_total,
-            current_part: 1,
-            total_parts: est_parts.max(1),
-            speed_bps: 0,
-            started_at_ms: started,
-            channel: target_chat.as_ref().and_then(|c| c.title.clone()),
-        });
-    }
-
-    let mut body_stream = req.into_body().into_data_stream();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut uploaded_parts: Vec<FilePart> = Vec::new();
-    let mut total_written: u64 = 0;
-
-    let res: TdResult<()> = async {
-        while let Some(chunk_res) = body_stream.next().await {
-            let cancelled = { *cancel_rx.borrow() };
-            if cancelled {
-                state.mark_path_cancelled(path);
-                return Err(TdError::Cancelled);
-            }
-            let chunk = chunk_res.map_err(|e| TdError::Storage(format!("Stream error: {e}")))?;
-            let chunk_len = chunk.len() as u64;
-            buf.extend_from_slice(&chunk);
-            total_written += chunk_len;
-
-            {
-                let elapsed = (now_ms() - started).max(1) as f64;
-                let speed = ((total_written as f64) * 1000.0 / elapsed) as u64;
-                let mut tel = state.telemetry.lock().unwrap();
-                tel.record_upload_bytes(chunk_len);
-                tel.update_transfer(
-                    &tid,
-                    total_written,
-                    (uploaded_parts.len() + 1) as u32,
-                    speed,
-                );
-            }
-
-            // Flush full chunks immediately into Telegram parts
-            while buf.len() as u64 >= part_size {
-                let split_bytes = buf.drain(..part_size as usize).collect::<Vec<u8>>();
-                let part_num = uploaded_parts.len() + 1;
-                let part_name = format!("{file_name}.part{part_num:03}");
-                let (payload, encrypted) = match &cipher {
-                    Some(c) => (Bytes::from(c.encrypt(&split_bytes)?), true),
-                    None => (Bytes::from(split_bytes), false),
-                };
-                let up = state
-                    .storage
-                    .upload_part(target_chat.as_ref(), &part_name, payload)
-                    .await?;
-                uploaded_parts.push(FilePart {
-                    msg_id: up.msg_id,
-                    size: part_size, // Logical plaintext size for range reads
-                    chat: up.chat,
-                    owned: true,
-                    encrypted,
-                });
-            }
+async fn propfind(d: &DriveRuntime, headers: &HeaderMap, prefix: &str, path: &str) -> TdResult<Response> {
+    // "infinity" is answered like "1", which RFC 4918 allows servers to do.
+    let children = header_str(headers, "depth") != Some("0");
+    let label = d.profile().label;
+    let idx = d.index.read().await;
+    let node = idx.get(path).ok_or_else(|| TdError::NotFound(path.into()))?;
+    let root = (node.path == "/").then(|| (label.as_str(), idx.stats().bytes));
+    let mut xml = props(node, prefix, root);
+    if children && node.is_dir() {
+        for c in idx.list(path).iter().filter(|c| !is_in_trash(&c.path)) {
+            xml.push_str(&props(c, prefix, None));
         }
-
-        // Flush remaining bytes (or upload empty file placeholder if size == 0)
-        if !buf.is_empty() || uploaded_parts.is_empty() {
-            let logical_len = buf.len() as u64;
-            let part_name = if uploaded_parts.is_empty() {
-                file_name.clone()
-            } else {
-                format!("{file_name}.part{:03}", uploaded_parts.len() + 1)
-            };
-            let (payload, encrypted) = match &cipher {
-                Some(c) => (Bytes::from(c.encrypt(&buf)?), true),
-                None => (Bytes::from(buf), false),
-            };
-            let up = state
-                .storage
-                .upload_part(target_chat.as_ref(), &part_name, payload)
-                .await?;
-            uploaded_parts.push(FilePart {
-                msg_id: up.msg_id,
-                size: logical_len,
-                chat: up.chat,
-                owned: true,
-                encrypted,
-            });
-        }
-        Ok(())
     }
-    .await;
-
-    state.cancel_tokens.lock().unwrap().remove(&tid);
-
-    if let Err(err) = res {
-        // Clean up partially uploaded parts
-        if !uploaded_parts.is_empty() {
-            let _ = state.storage.delete_parts(&uploaded_parts).await;
-        }
-        state.telemetry.lock().unwrap().fail_transfer(&tid, err.to_string());
-        return Err(err);
-    }
-
-    let part_count = uploaded_parts.len() as u32;
-    let old_parts = {
-        let mut idx = state.index.write().await;
-        let old = idx.put_file(path, total_written, uploaded_parts, None)?;
-        let _ = idx.save_now();
-        old
-    };
-
-    // Delay orphan deletion slightly for replaced files
-    if !old_parts.is_empty() {
-        let storage = state.storage.clone();
-        let index = state.index.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            let still_unused: Vec<FilePart> = {
-                let idx = index.read().await;
-                old_parts
-                    .into_iter()
-                    .filter(|p| p.owned && !idx.is_part_referenced(&p.tag()))
-                    .collect()
-            };
-            if !still_unused.is_empty() {
-                let _ = storage.delete_parts(&still_unused).await;
-            }
-        });
-    }
-
-    state.telemetry.lock().unwrap().finish_transfer(&tid, part_count);
-    Ok(status_with_dav(StatusCode::CREATED))
+    drop(idx);
+    Ok(multistatus(&xml))
 }
 
-async fn handle_delete(state: &Arc<DriveServerState>, path: &str) -> TdResult<Response> {
-    // Protect top-level channel folders from wiping Telegram messages
-    let detached_channel = state.folders.before_delete(path).await;
-    let removed_parts = {
-        let mut idx = state.index.write().await;
-        let parts = idx.remove(path)?;
-        let _ = idx.save_now();
-        parts
-    };
-
-    if !detached_channel && !removed_parts.is_empty() {
-        let to_delete: Vec<FilePart> = {
-            let idx = state.index.read().await;
-            removed_parts
-                .into_iter()
-                .filter(|p| p.owned && !idx.is_part_referenced(&p.tag()))
-                .collect()
-        };
-        if !to_delete.is_empty() {
-            let _ = state.storage.delete_parts(&to_delete).await;
+/// Text of the first element with one of these local names, whatever its namespace.
+fn xml_value(xml: &[u8], names: &[&str]) -> Option<String> {
+    use quick_xml::events::Event;
+    let mut r = quick_xml::Reader::from_reader(xml);
+    let (mut buf, mut inside) = (Vec::new(), false);
+    loop {
+        match r.read_event_into(&mut buf).ok()? {
+            Event::Start(e) => inside = names.iter().any(|n| n.as_bytes() == e.local_name().as_ref()),
+            Event::Text(t) if inside => return t.unescape().ok().map(|s| s.trim().to_string()),
+            Event::End(_) => inside = false,
+            Event::Eof => return None,
+            _ => {}
         }
+        buf.clear();
     }
-    Ok(status_with_dav(StatusCode::NO_CONTENT))
 }
 
-async fn handle_move_copy(
-    state: &Arc<DriveServerState>,
-    headers: &http::HeaderMap,
-    from: &str,
-    is_copy: bool,
-) -> TdResult<Response> {
-    let dest_hdr = headers
-        .get("destination")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| TdError::InvalidInput("Missing Destination header".into()))?;
-    let dest_path = if let Some(idx) = dest_hdr.find("://") {
-        let rest = &dest_hdr[idx + 3..];
-        rest.find('/').map(|i| &rest[i..]).unwrap_or("/")
-    } else {
-        dest_hdr
+/// Supports changing the modification time; other properties are accepted and ignored, because
+/// Explorer reports an error for a copied file when they are refused.
+async fn proppatch(d: &DriveRuntime, req: Request, prefix: &str, path: &str) -> TdResult<Response> {
+    let body: Bytes = axum::body::to_bytes(req.into_body(), MAX_XML)
+        .await
+        .map_err(|e| TdError::InvalidInput(e.to_string()))?;
+    let time = xml_value(&body, &["lastmodified", "getlastmodified", "Win32LastModifiedTime"]).and_then(|v| {
+        let secs = v.parse::<f64>().ok().map(|s| (s * 1000.0) as i64);
+        secs.or_else(|| {
+            chrono::DateTime::parse_from_rfc2822(&v)
+                .ok()
+                .map(|t| t.timestamp_millis())
+        })
+    });
+    let is_dir = match d.index.read().await.get(path) {
+        Some(n) => n.is_dir(),
+        None => return Err(TdError::NotFound(path.into())),
     };
-    let decoded = urlencoding::decode(dest_path)
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| dest_path.to_string());
-    let to = norm_path(&decoded);
+    if let Some(t) = time.filter(|t| *t > 0 && *t < now_ms() + 366 * 86_400_000) {
+        d.set_mtime(path, t).await?;
+    }
+    Ok(multistatus(&format!(
+        "<D:response><D:href>{prefix}{}</D:href><D:propstat><D:prop><D:lastmodified/></D:prop>\
+         <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+        xml_escape(&encode_href(path, is_dir))
+    )))
+}
 
-    let overwrite = headers
-        .get("overwrite")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() != "F")
-        .unwrap_or(true);
+/// Windows' WebDAV client insists on locks before writing. One PC uses this server, so a lock
+/// has nobody to exclude.
+fn lock(prefix: &str, path: &str) -> Response {
+    let token = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let href = xml_escape(&encode_href(path, false));
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth><D:timeout>Second-3600</D:timeout><D:locktoken><D:href>{token}</D:href></D:locktoken><D:lockroot><D:href>{prefix}{href}</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>"#
+    );
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/xml; charset=utf-8".to_string()),
+            ("lock-token", format!("<{token}>")),
+        ],
+        xml,
+    )
+        .into_response()
+}
 
-    let removed_parts = {
-        let mut idx = state.index.write().await;
-        let existed = idx.get(&to).is_some();
-        let parts = if is_copy {
-            idx.copy_node(from, &to, overwrite)?
-        } else {
-            idx.move_node(from, &to, overwrite)?
-        };
-        let _ = idx.save_now();
-        (existed, parts)
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if !removed_parts.1.is_empty() {
-        let to_del: Vec<FilePart> = {
-            let idx = state.index.read().await;
-            removed_parts
-                .1
-                .into_iter()
-                .filter(|p| p.owned && !idx.is_part_referenced(&p.tag()))
-                .collect()
-        };
-        if !to_del.is_empty() {
-            let _ = state.storage.delete_parts(&to_del).await;
-        }
+    #[test]
+    fn ranges() {
+        use ByteRange::*;
+        let r = |s| parse_range(Some(s), 100);
+        assert_eq!(parse_range(None, 100), Full);
+        assert_eq!(r("bytes=0-9"), Part(0, 10));
+        assert_eq!(r("bytes=90-"), Part(90, 100));
+        assert_eq!(r("bytes=90-500"), Part(90, 100));
+        assert_eq!(r("bytes=-10"), Part(90, 100));
+        assert_eq!(r("bytes=-500"), Part(0, 100));
+        assert_eq!(r("bytes=100-"), Unsatisfiable);
+        assert_eq!(r("bytes=-0"), Unsatisfiable);
+        assert_eq!(r("bytes=5-2"), Full);
+        assert_eq!(r("bytes=0-1,5-6"), Full);
+        assert_eq!(r("lines=0-1"), Full);
+        assert_eq!(parse_range(Some("bytes=0-"), 0), Unsatisfiable);
     }
 
-    let _ = state.folders.on_moved(from, &to, is_copy).await;
-    Ok(status_with_dav(if removed_parts.0 {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::CREATED
-    }))
+    #[test]
+    fn the_token_is_required() {
+        let mut h = HeaderMap::new();
+        assert_eq!(authorize("tok", &h, "/a"), None);
+        assert_eq!(authorize("tok", &h, "/token/a"), None);
+        assert_eq!(authorize("tok", &h, "/tok/a%20b"), Some(("/tok".into(), "/a b".into())));
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        assert_eq!(authorize("tok", &h, "/a"), Some((String::new(), "/a".into())));
+    }
+
+    #[test]
+    fn modification_time_is_found_in_any_namespace() {
+        let x = br#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><lastmodified xmlns="DAV:">1700000000</lastmodified></D:prop></D:set></D:propertyupdate>"#;
+        assert_eq!(xml_value(x, &["lastmodified"]).as_deref(), Some("1700000000"));
+        assert_eq!(xml_value(b"<a>", &["lastmodified"]), None);
+    }
 }
