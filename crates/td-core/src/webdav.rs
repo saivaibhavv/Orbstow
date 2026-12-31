@@ -353,8 +353,8 @@ fn xml_value(xml: &[u8], names: &[&str]) -> Option<String> {
     let (mut buf, mut inside) = (Vec::new(), false);
     loop {
         match r.read_event_into(&mut buf).ok()? {
-            Event::Start(e) => inside = names.iter().any(|n| n.as_bytes() == e.local_name().as_ref()),
-            Event::Text(t) if inside => return t.unescape().ok().map(|s| s.trim().to_string()),
+            Event::Start(e) => inside = names.iter().any(|n| *n == e.local_name().as_ref()),
+            Event::Text(t) if inside => return Some(t.trim().to_string()),
             Event::End(_) => inside = false,
             Event::Eof => return None,
             _ => {}
