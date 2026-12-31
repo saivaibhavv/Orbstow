@@ -1,0 +1,14 @@
+node_modules/
+target/
+ui/node_modules/
+ui/dist/
+src-tauri/target/
+*.new
+*.tmp
+*.session
+data/
+.env
+.apikey.txt
+vendor/rclone.exe
+vendor/winfsp.msi
+*.log
