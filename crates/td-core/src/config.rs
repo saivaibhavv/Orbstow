@@ -88,8 +88,9 @@ impl Default for AppConfig {
             has_api_hash: false,
             api_hash_secret: None,
             cache_dir: None,
-            drives: vec![crate::drives::DriveProfile::default_primary()],
-            accounts: vec![crate::drives::TelegramAccount::new_default()],
+            // Never seed fake drives or fake accounts in production — populated only after real login / user creation.
+            drives: Vec::new(),
+            accounts: Vec::new(),
             account_mode: default_account_mode(),
         }
     }
@@ -106,12 +107,8 @@ impl AppConfig {
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        if cfg.drives.is_empty() {
-            cfg.drives.push(crate::drives::DriveProfile::default_primary());
-        }
-        if cfg.accounts.is_empty() {
-            cfg.accounts.push(crate::drives::TelegramAccount::new_default());
-        }
+        // Strip legacy fake placeholder account if ever persisted in an older build
+        cfg.accounts.retain(|a| !a.phone.contains("•••••"));
         cfg
     }
 

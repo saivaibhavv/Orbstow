@@ -167,9 +167,11 @@ export function DriveHealthCard({
       : 100;
 
   const headline =
-    conflictDrives.length > 0
-      ? `${conflictDrives[0].drive.label} needs attention`
-      : `All ${drives.length} drives healthy`;
+    drives.length === 0
+      ? "No drives created yet"
+      : conflictDrives.length > 0
+        ? `${conflictDrives[0].drive.label} needs attention`
+        : `All ${drives.length} drive${drives.length === 1 ? "" : "s"} healthy`;
 
   const hoveredNote =
     hoverIdx !== null

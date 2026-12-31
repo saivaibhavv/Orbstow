@@ -75,82 +75,39 @@ function MosaicRevealOverlay({ color, replayKey }: { color: string; replayKey: n
  * Dedicated File Types & Media Library section — 100% crash-free, ultra-lightweight,
  * with crisp staggered mosaic loading animations on load and Replay.
  */
-export function MediaTypesPanel() {
+export function MediaTypesPanel({
+  stats,
+}: {
+  stats: { id: string; label: string; files: number; bytes: number; chunks: number }[];
+}) {
   const { mode: effectsMode } = useEffectsMode();
   const [selected, setSelected] = useState<string>("all");
   const [replayKey, setReplayKey] = useState(1);
 
-  const categories: MediaCategory[] = useMemo(
-    () => [
-      {
-        id: "photos",
-        label: "Photos",
-        count: 142,
-        bytes: 1_840_000_000,
-        chunks: 142,
-        gradient: "from-sky-500 to-blue-700",
-        tileColor: "#0c4a6e",
-        subtitle: "RAW · PNG · JPG",
-        icon: ImageIcon,
-      },
-      {
-        id: "videos",
-        label: "Videos",
-        count: 18,
-        bytes: 8_420_000_000,
-        chunks: 24,
-        gradient: "from-emerald-500 to-teal-800",
-        tileColor: "#064e3b",
-        subtitle: "4K MKV · MP4",
-        icon: Film,
-      },
-      {
-        id: "music",
-        label: "Music",
-        count: 64,
-        bytes: 1_120_000_000,
-        chunks: 64,
-        gradient: "from-violet-500 to-purple-800",
-        tileColor: "#3b0764",
-        subtitle: "FLAC · WAV · MP3",
-        icon: Music,
-      },
-      {
-        id: "documents",
-        label: "Documents",
-        count: 93,
-        bytes: 280_000_000,
-        chunks: 93,
-        gradient: "from-amber-500 to-orange-700",
-        tileColor: "#78350f",
-        subtitle: "PDF · MD · JSON",
-        icon: FileText,
-      },
-      {
-        id: "archives",
-        label: "Archives",
-        count: 11,
-        bytes: 19_600_000_000,
-        chunks: 18,
-        gradient: "from-slate-500 to-slate-800",
-        tileColor: "#1e293b",
-        subtitle: "ZST · 7Z · E2EE",
-        icon: Archive,
-      },
-      {
-        id: "programs",
-        label: "Programs",
-        count: 7,
-        bytes: 940_000_000,
-        chunks: 7,
-        gradient: "from-pink-500 to-rose-800",
-        tileColor: "#831843",
-        subtitle: "EXE · MSI · SHA-256",
-        icon: Package,
-      },
-    ],
-    []
-  );
+  const categories: MediaCategory[] = useMemo(() => {
+    const meta: Record<string, { gradient: string; tileColor: string; subtitle: string; icon: typeof ImageIcon }> = {
+      photos: { gradient: "from-sky-500 to-blue-700", tileColor: "#0c4a6e", subtitle: "RAW · PNG · JPG", icon: ImageIcon },
+      videos: { gradient: "from-emerald-500 to-teal-800", tileColor: "#064e3b", subtitle: "4K MKV · MP4", icon: Film },
+      music: { gradient: "from-violet-500 to-purple-800", tileColor: "#3b0764", subtitle: "FLAC · WAV · MP3", icon: Music },
+      documents: { gradient: "from-amber-500 to-orange-700", tileColor: "#78350f", subtitle: "PDF · MD · JSON", icon: FileText },
+      archives: { gradient: "from-slate-500 to-slate-800", tileColor: "#1e293b", subtitle: "ZST · 7Z · ZIP", icon: Archive },
+      programs: { gradient: "from-pink-500 to-rose-800", tileColor: "#831843", subtitle: "EXE · MSI", icon: Package },
+    };
+    return stats.map((s) => {
+      const m = meta[s.id] ?? meta.documents;
+      return {
+        id: s.id,
+        label: s.label,
+        count: s.files,
+        bytes: s.bytes,
+        chunks: s.chunks,
+        gradient: m.gradient,
+        tileColor: m.tileColor,
+        subtitle: m.subtitle,
+        icon: m.icon,
+      };
+    });
+  }, [stats]);
 
   const visible = selected === "all" ? categories : categories.filter((c) => c.id === selected);
 

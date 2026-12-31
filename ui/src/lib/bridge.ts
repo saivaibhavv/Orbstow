@@ -215,6 +215,14 @@ const mockState: EngineSnapshot = {
     active_channels: 4,
     detached_channels: 1,
   },
+  media_stats: [
+    { id: "photos", label: "Photos", files: 1, bytes: 420_000_000, chunks: 1 },
+    { id: "videos", label: "Videos", files: 2, bytes: 4_850_000_000, chunks: 4 },
+    { id: "music", label: "Music", files: 0, bytes: 0, chunks: 0 },
+    { id: "documents", label: "Documents", files: 2, bytes: 14_218_432, chunks: 2 },
+    { id: "archives", label: "Archives", files: 3, bytes: 7_305_000_000, chunks: 5 },
+    { id: "programs", label: "Programs", files: 0, bytes: 0, chunks: 0 },
+  ],
   channels: [
     { folder: "/Backups", title: "Backups", files: 2, bytes: 6_200_000_000, parts: 4, detached: false },
     { folder: "/Videos", title: "Videos", files: 2, bytes: 4_850_000_000, parts: 4, detached: false },

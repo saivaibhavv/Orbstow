@@ -50,6 +50,15 @@ pub struct AuthState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaCategoryStat {
+    pub id: String,
+    pub label: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub chunks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub config: AppConfig,
     pub auth: AuthState,
@@ -58,6 +67,7 @@ pub struct EngineSnapshot {
     pub system_used_letters: Vec<String>,
     pub webdav_port: u16,
     pub stats: IndexStats,
+    pub media_stats: Vec<MediaCategoryStat>,
     pub channels: Vec<ChannelStorageStat>,
     pub detached_channels: Vec<ChannelEntry>,
     pub drives: Vec<DriveHealthSnapshot>,
@@ -289,8 +299,8 @@ impl DriveEngine {
                             Ok(Some(user)) => {
                                 let mut a = auth_c.write().await;
                                 a.status = AuthStatus::SignedIn;
-                                a.user_name = Some(user.name);
-                                a.phone = user.phone;
+                                a.user_name = Some(user.name.clone());
+                                a.phone = user.phone.clone();
                                 a.error = None;
                             }
                             Ok(None) => {
@@ -365,7 +375,7 @@ impl DriveEngine {
         let auth = self.auth.read().await.clone();
         let mounter_status = self.mounter.lock().unwrap().status();
         let port = self.webdav_port().await;
-        let (stats, channels, detached_channels) = {
+        let (stats, media_stats, channels, detached_channels) = {
             let idx = self.index.read().await;
             let detached = idx
                 .meta
@@ -374,7 +384,36 @@ impl DriveEngine {
                 .filter(|e| e.detached)
                 .cloned()
                 .collect::<Vec<_>>();
-            (idx.stats(), idx.channel_stats(), detached)
+            // Compute real media category counts/sizes from indexed files (zero hardcoded mock values)
+            let mut buckets: std::collections::BTreeMap<&'static str, (u64, u64, u64)> =
+                std::collections::BTreeMap::new();
+            for cat in ["Photos", "Videos", "Music", "Documents", "Archives", "Programs", "Other"] {
+                buckets.insert(cat, (0, 0, 0));
+            }
+            for node in idx.all_nodes() {
+                if node.is_dir() {
+                    continue;
+                }
+                let cat = categorize_file(&node.path, None);
+                let entry = buckets.entry(cat).or_insert((0, 0, 0));
+                entry.0 += 1;
+                entry.1 += node.size;
+                entry.2 += node.parts.len().max(1) as u64;
+            }
+            let mstats: Vec<MediaCategoryStat> = ["Photos", "Videos", "Music", "Documents", "Archives", "Programs"]
+                .iter()
+                .map(|&name| {
+                    let (files, bytes, chunks) = buckets.get(name).copied().unwrap_or((0, 0, 0));
+                    MediaCategoryStat {
+                        id: name.to_lowercase(),
+                        label: name.to_string(),
+                        files,
+                        bytes,
+                        chunks,
+                    }
+                })
+                .collect();
+            (idx.stats(), mstats, idx.channel_stats(), detached)
         };
         let tel = self.telemetry.lock().unwrap().snapshot();
         let flood_wait = self.storage.flood_wait();
@@ -412,10 +451,18 @@ impl DriveEngine {
             None
         };
 
-        let queue = self.merge_queue.lock().unwrap().clone();
+        let is_signed_in = matches!(auth.status, AuthStatus::SignedIn);
+        let queue = if is_signed_in {
+            self.merge_queue.lock().unwrap().clone()
+        } else {
+            Vec::new()
+        };
         let mounted_set = self.mounted_drives.lock().unwrap().clone();
-        let drives: Vec<DriveHealthSnapshot> = cfg
-            .drives
+        // Never expose drives before the user is actually connected to Telegram
+        let drives: Vec<DriveHealthSnapshot> = if !is_signed_in {
+            Vec::new()
+        } else {
+            cfg.drives
             .iter()
             .enumerate()
             .map(|(i, d)| {
@@ -498,7 +545,8 @@ impl DriveEngine {
                     mode: mounter_status.mode.clone().unwrap_or_else(|| "Ready".into()),
                 }
             })
-            .collect();
+            .collect()
+        };
 
         EngineSnapshot {
             config: cfg,
@@ -508,6 +556,7 @@ impl DriveEngine {
             system_used_letters: Mounter::system_used_letters(),
             webdav_port: port,
             stats,
+            media_stats,
             channels,
             detached_channels,
             drives,
@@ -759,6 +808,49 @@ impl DriveEngine {
         Ok(svg)
     }
 
+    async fn record_signed_in_account(&self, name: &str, phone: Option<&str>) {
+        let mut c = self.config.write().await;
+        let user_phone = phone.unwrap_or("").to_string();
+        let api_id = c.api_id;
+        let has_hash = c
+            .api_hash_secret
+            .as_deref()
+            .map(|s| s.len() >= 16)
+            .unwrap_or(false);
+        let acc_id = if let Some(existing) = c
+            .accounts
+            .iter_mut()
+            .find(|a| !user_phone.is_empty() && a.phone == user_phone)
+        {
+            existing.label = name.to_string();
+            existing.connected = true;
+            existing.api_id = api_id;
+            existing.has_api_hash = has_hash;
+            existing.id.clone()
+        } else {
+            let id = format!("acc-{}", uuid::Uuid::new_v4().simple());
+            c.accounts.push(TelegramAccount {
+                id: id.clone(),
+                label: name.to_string(),
+                phone: user_phone,
+                api_id,
+                has_api_hash: has_hash,
+                connected: true,
+                color: "emerald".to_string(),
+                created_at_ms: now_ms(),
+            });
+            id
+        };
+        if c.drives.is_empty() {
+            let mut d = DriveProfile::default_primary();
+            d.letter = c.drive_letter.clone();
+            d.label = name.to_string();
+            d.account_id = Some(acc_id);
+            c.drives.push(d);
+        }
+        let _ = c.save(&self.config_path);
+    }
+
     /// Starts or polls QR login. In production mode, calls Telegram MTProto `auth.exportLoginToken`.
     pub async fn start_qr_login(&self) -> TdResult<AuthState> {
         #[cfg(feature = "telegram")]
@@ -789,6 +881,8 @@ impl DriveEngine {
                     return Ok(a.clone());
                 }
                 Ok(crate::telegram::QrPollOutcome::SignedIn(user)) => {
+                    self.record_signed_in_account(&user.name, user.phone.as_deref())
+                        .await;
                     let mut a = self.auth.write().await;
                     a.status = AuthStatus::SignedIn;
                     a.user_name = Some(user.name);
@@ -851,6 +945,8 @@ impl DriveEngine {
             };
             match mgr.verify_login_code(code).await? {
                 Ok(user) => {
+                    self.record_signed_in_account(&user.name, user.phone.as_deref())
+                        .await;
                     let mut a = self.auth.write().await;
                     a.status = AuthStatus::SignedIn;
                     a.user_name = Some(user.name);
@@ -881,6 +977,8 @@ impl DriveEngine {
                 return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
             };
             let user = mgr.verify_2fa_password(password).await?;
+            self.record_signed_in_account(&user.name, user.phone.as_deref())
+                .await;
             let mut a = self.auth.write().await;
             a.status = AuthStatus::SignedIn;
             a.user_name = Some(user.name);

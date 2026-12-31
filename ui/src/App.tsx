@@ -241,6 +241,7 @@ export function App() {
           </Alert>
         )}
 
+        {snapshot.auth.status === "signedin" && (
         <HeroDriveCapsule
           snapshot={snapshot}
           isDark={isDark}
@@ -254,7 +255,31 @@ export function App() {
           }}
           onConnect={() => setAuthOpen(true)}
         />
+        )}
 
+        {snapshot.auth.status !== "signedin" && tab !== "settings" ? (
+          <div className="kn-page-enter rounded-[18px] border border-border bg-card p-8 text-center shadow-xs sm:p-12">
+            <div className="mx-auto flex size-14 items-center justify-center rounded-[16px] border border-border bg-field text-foreground">
+              <HardDrive className="size-6" />
+            </div>
+            <h1 className="mt-5 text-[22px] font-semibold tracking-tight text-foreground">
+              Connect your Telegram to get started
+            </h1>
+            <p className="mx-auto mt-2 max-w-md text-[13.5px] leading-relaxed text-muted-foreground">
+              TelegramDrive uses your own private Telegram chats and channels as encrypted virtual
+              drives in Windows Explorer. Nothing is loaded or mounted until you sign in.
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              <Button variant="primary" size="lg" onClick={() => setAuthOpen(true)}>
+                Connect Telegram
+              </Button>
+              <Button variant="secondary" size="lg" onClick={() => setTourOpen(true)}>
+                View walkthrough
+              </Button>
+            </div>
+          </div>
+        ) : (
+        <>
         {tab === "drive" && (
           <div key="drive" className="kn-page-enter space-y-6">
             <DriveHealthCard
@@ -286,7 +311,7 @@ export function App() {
 
         {tab === "media" && (
           <div key="media" className="kn-page-enter">
-            <MediaTypesPanel />
+            <MediaTypesPanel stats={snapshot.media_stats} />
           </div>
         )}
 
@@ -309,6 +334,8 @@ export function App() {
             />
           </div>
         )}
+        </>
+        )}
 
         {tab === "settings" && (
           <div key="settings" className="kn-page-enter">
@@ -330,6 +357,7 @@ export function App() {
         )}
       </main>
 
+      {snapshot.auth.status === "signedin" && (
       <GooeyQuickActions
         isDark={isDark}
         onNewDrive={() => {
@@ -342,6 +370,7 @@ export function App() {
         }}
         onSync={() => setTab("sync")}
       />
+      )}
 
       <footer className="mx-auto max-w-5xl px-5 pt-2 pb-24 text-center text-[11.5px] text-muted-foreground sm:px-6">
         TelegramDrive · Unlimited encrypted cloud storage on your own Telegram

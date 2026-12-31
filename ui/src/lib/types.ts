@@ -240,6 +240,14 @@ export interface DriveHealthSnapshot {
   mode: string;
 }
 
+export interface MediaCategoryStat {
+  id: string;
+  label: string;
+  files: number;
+  bytes: number;
+  chunks: number;
+}
+
 export interface EngineSnapshot {
   config: AppConfig;
   auth: AuthState;
@@ -248,6 +256,7 @@ export interface EngineSnapshot {
   system_used_letters: string[];
   webdav_port: number;
   stats: IndexStats;
+  media_stats: MediaCategoryStat[];
   channels: ChannelStorageStat[];
   detached_channels: ChannelEntry[];
   drives: DriveHealthSnapshot[];
