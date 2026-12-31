@@ -1,14 +1,23 @@
 node_modules/
 target/
-ui/node_modules/
-ui/dist/
-src-tauri/target/
-*.new
-*.tmp
+dist/
+
+# Sign-ins, keys and drive data must never be committed.
 *.session
+*.session.json
+session.dat
+accounts/
 data/
+*.db
+*.db-wal
+*.db-shm
 .env
 .apikey.txt
-vendor/rclone.exe
-vendor/winfsp.msi
+
+*.new
+*.tmp
 *.log
+*.tsbuildinfo
+
+# Downloaded installers
+vendor/

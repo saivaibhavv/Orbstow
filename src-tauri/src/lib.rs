@@ -1,481 +1,283 @@
+//! The desktop shell: window, tray, start with Windows and the commands the window calls.
+
+mod commands;
+mod tools;
+mod tray;
+mod updates;
+
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{
-    menu::{MenuBuilder, MenuItemBuilder},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
-};
-use td_core::{
-    config::resolve_data_dir,
-    engine::{AuthState, DriveEngine, EngineSnapshot},
-    index::Node,
-    mount::CleanupReport,
-    storage::DialogSummary,
-    AppConfig,
-};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_notification::NotificationExt;
+use td_core::config::{resolve_data_dir, ThemeMode};
+use td_core::engine::DriveEngine;
 
 pub struct AppState {
     pub engine: Arc<DriveEngine>,
+    /// Started with Windows: stay in the tray until the user opens the window.
+    minimized: bool,
+    /// The normal installation, not a sandbox or a separate data folder.
+    pub primary: bool,
+    quitting: AtomicBool,
 }
 
-fn parse_cli_args() -> (Option<PathBuf>, bool) {
-    let args: Vec<String> = std::env::args().collect();
-    let mut data_dir: Option<PathBuf> = None;
-    let mut sandbox = std::env::var("TELEGRAMDRIVE_SANDBOX")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    data_dir: Option<PathBuf>,
+    sandbox: bool,
+    minimized: bool,
+}
 
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--sandbox" => sandbox = true,
-            "--data-dir" => {
-                if let Some(val) = args.get(i + 1) {
-                    data_dir = Some(PathBuf::from(val));
-                    i += 1;
+fn parse_args(args: impl Iterator<Item = String>) -> Args {
+    let mut out = Args::default();
+    let mut args = args;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--sandbox" => out.sandbox = true,
+            "--minimized" => out.minimized = true,
+            "--data-dir" => out.data_dir = args.next().map(PathBuf::from),
+            other => {
+                if let Some(v) = other.strip_prefix("--data-dir=") {
+                    out.data_dir = Some(v.into());
                 }
             }
-            s if s.starts_with("--data-dir=") => {
-                data_dir = Some(PathBuf::from(&s["--data-dir=".len()..]));
-            }
-            _ => {}
         }
-        i += 1;
     }
-    (data_dir, sandbox)
+    out
 }
 
-#[tauri::command]
-async fn get_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, String> {
-    Ok(state.engine.snapshot().await)
+fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("main")
 }
 
-#[tauri::command]
-async fn mount_drive(state: State<'_, AppState>) -> Result<String, String> {
-    state.engine.mount_drive().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn unmount_drive(state: State<'_, AppState>) -> Result<(), String> {
-    state.engine.unmount_drive().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn open_in_explorer(state: State<'_, AppState>) -> Result<(), String> {
-    let snap = state.engine.snapshot().await;
-    if snap.mounter.sandbox_mode {
-        return Ok(()); // Safe no-op in sandbox preview
+pub fn show_window(app: &AppHandle) {
+    if let Some(w) = main_window(app) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
     }
-    let Some(letter) = snap.mounter.letter else {
-        return Err("Drive is not mounted yet.".into());
+}
+
+/// Finishes saves, disconnects the drives and ends the app. Uploads continue at the next start.
+pub fn quit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(w) = main_window(app) {
+        let _ = w.hide();
+    }
+    let (app, engine) = (app.clone(), state.engine.clone());
+    tauri::async_runtime::spawn(async move {
+        engine.shutdown().await;
+        app.exit(0);
+    });
+}
+
+pub fn apply_theme(app: &AppHandle, theme: ThemeMode) {
+    let theme = match theme {
+        ThemeMode::Dark => Some(tauri::Theme::Dark),
+        ThemeMode::Light => Some(tauri::Theme::Light),
+        ThemeMode::System => None,
     };
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("{letter}:\\"))
-            .spawn()
-            .map_err(|e| e.to_string())?;
+    if let Some(w) = main_window(app) {
+        let _ = w.set_theme(theme);
     }
-    Ok(())
 }
 
-#[tauri::command]
-async fn update_config(
-    state: State<'_, AppState>,
-    patch: serde_json::Value,
-) -> Result<AppConfig, String> {
-    state.engine.update_config(patch).await.map_err(|e| e.to_string())
+/// Registers or removes the app from the programs Windows starts at sign-in.
+pub fn apply_autostart(app: &AppHandle, on: bool) -> Result<(), String> {
+    // A test copy must never replace the entry of the installed app.
+    if !app.state::<AppState>().primary || cfg!(debug_assertions) {
+        return Ok(());
+    }
+    let a = app.autolaunch();
+    let r = match on {
+        true => a.enable(), // also corrects the path after the app was moved
+        false if a.is_enabled().unwrap_or(false) => a.disable(),
+        false => Ok(()),
+    };
+    r.map_err(|e| format!("Windows did not accept the start setting: {e}"))
 }
 
-#[tauri::command]
-async fn list_folder(state: State<'_, AppState>, path: String) -> Result<Vec<Node>, String> {
-    Ok(state.engine.list_folder(&path).await)
+fn log_to_file(dir: &std::path::Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+    let file = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("orbstow")
+        .filename_suffix("log")
+        .max_log_files(7)
+        .build(dir.join("logs"))
+        .ok()?;
+    let (writer, guard) = tracing_appender::non_blocking(file);
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,td_core=info,orbstow_lib=info"));
+    let to_file = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer);
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(to_file)
+        .try_init()
+        .ok()?;
+    std::panic::set_hook(Box::new(|info| tracing::error!("panic: {info}")));
+    Some(guard)
 }
 
-#[tauri::command]
-async fn search_files(state: State<'_, AppState>, query: String) -> Result<Vec<Node>, String> {
-    Ok(state.engine.search_files(&query).await)
-}
-
-#[tauri::command]
-async fn create_folder(state: State<'_, AppState>, path: String) -> Result<Node, String> {
-    state.engine.create_folder(&path).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn delete_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    state.engine.delete_path(&path).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn restore_channel(state: State<'_, AppState>, folder_path: String) -> Result<(), String> {
-    state
-        .engine
-        .restore_channel(&folder_path)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn list_dialogs(state: State<'_, AppState>) -> Result<Vec<DialogSummary>, String> {
-    state.engine.list_dialogs().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn sync_dialog(state: State<'_, AppState>, chat_id: String) -> Result<u64, String> {
-    state.engine.sync_dialog(&chat_id).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn cancel_transfer(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    Ok(state.engine.cancel_transfer(&id).await)
-}
-
-#[tauri::command]
-async fn dismiss_failure(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    Ok(state.engine.dismiss_failure(&id))
-}
-
-#[tauri::command]
-async fn cleanup_cache(state: State<'_, AppState>) -> Result<CleanupReport, String> {
-    Ok(state.engine.cleanup_cache())
-}
-
-#[tauri::command]
-async fn start_qr_login(state: State<'_, AppState>) -> Result<AuthState, String> {
-    state.engine.start_qr_login().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn send_login_code(state: State<'_, AppState>, phone: String) -> Result<AuthState, String> {
-    state
-        .engine
-        .send_login_code(&phone)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn verify_login_code(state: State<'_, AppState>, code: String) -> Result<AuthState, String> {
-    state
-        .engine
-        .verify_login_code(&code)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn verify_2fa_password(
-    state: State<'_, AppState>,
-    password: String,
-) -> Result<AuthState, String> {
-    state
-        .engine
-        .verify_2fa_password(&password)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn save_api_credentials(
-    state: State<'_, AppState>,
-    api_id: i32,
-    api_hash: String,
-) -> Result<AuthState, String> {
-    state
-        .engine
-        .save_api_credentials(api_id, &api_hash)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn complete_sandbox_login(
-    state: State<'_, AppState>,
-    user_name: String,
-) -> Result<AuthState, String> {
-    state
-        .engine
-        .complete_sandbox_login(&user_name)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn sign_out(state: State<'_, AppState>) -> Result<AuthState, String> {
-    state.engine.sign_out().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn trigger_sandbox_flood_wait(
-    state: State<'_, AppState>,
-    seconds: u64,
-) -> Result<(), String> {
-    state.engine.set_sandbox_flood_wait(seconds);
-    Ok(())
-}
-
-#[tauri::command]
-async fn install_mount_deps(state: State<'_, AppState>) -> Result<String, String> {
+/// The window does not exist yet when this is needed.
+fn fatal(message: &str) -> ! {
+    tracing::error!("{message}");
     #[cfg(windows)]
     {
-        let rclone_ok = td_core::Mounter::new(
-            state.engine.data_dir.join("cache"),
-            state.engine.is_sandbox(),
-        )
-        .rclone_available();
-        let winfsp_ok = td_core::Mounter::winfsp_installed();
-
-        let mut actions = Vec::new();
-        if !rclone_ok {
-            let status = std::process::Command::new("winget")
-                .args([
-                    "install",
-                    "--id",
-                    "Rclone.Rclone",
-                    "--exact",
-                    "--accept-source-agreements",
-                    "--accept-package-agreements",
-                    "--silent",
-                ])
-                .status()
-                .map_err(|e| format!("Failed to start winget for rclone: {e}"))?;
-            if status.success() {
-                actions.push("rclone installed");
-            } else {
-                actions.push("rclone install failed (try manually)");
-            }
-        }
-        if !winfsp_ok {
-            let status = std::process::Command::new("winget")
-                .args([
-                    "install",
-                    "--id",
-                    "WinFsp.WinFsp",
-                    "--exact",
-                    "--accept-source-agreements",
-                    "--accept-package-agreements",
-                    "--silent",
-                ])
-                .status()
-                .map_err(|e| format!("Failed to start winget for WinFsp: {e}"))?;
-            if status.success() {
-                actions.push("WinFsp installed");
-            } else {
-                actions.push("WinFsp needs admin approval (run installer manually)");
-            }
-        }
-        if actions.is_empty() {
-            return Ok("WinFsp and rclone are already installed.".into());
-        }
-        return Ok(actions.join(" · "));
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(message), wide("Orbstow"));
+        // SAFETY: both strings end with a zero and live until the call returns.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
     }
     #[cfg(not(windows))]
-    {
-        let _ = state;
-        Ok("Automatic driver install is Windows-only.".into())
+    eprintln!("{message}");
+    std::process::exit(1)
+}
+
+/// Sends the state to the window once per second, but only while someone can see it.
+async fn push_snapshots(app: AppHandle, engine: Arc<DriveEngine>) {
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        tray::refresh(&app, &engine).await;
+        let Some(w) = main_window(&app) else { continue };
+        if w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false) {
+            let _ = w.emit("engine-snapshot", engine.snapshot().await);
+        }
     }
 }
 
-#[tauri::command]
-async fn create_drive(
-    state: State<'_, AppState>,
-    label: String,
-    letter: String,
-    color: String,
-    account_id: Option<String>,
-) -> Result<td_core::DriveProfile, String> {
-    state
-        .engine
-        .create_drive(label, letter, color, account_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn add_account(
-    state: State<'_, AppState>,
-    label: String,
-    phone: String,
-    api_id: i32,
-    color: String,
-) -> Result<td_core::TelegramAccount, String> {
-    state
-        .engine
-        .add_account(label, phone, api_id, color)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn remove_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
-    state
-        .engine
-        .remove_account(&account_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn set_account_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
-    state
-        .engine
-        .set_account_mode(mode)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn toggle_drive_mount(state: State<'_, AppState>, drive_id: String) -> Result<bool, String> {
-    state
-        .engine
-        .toggle_drive_mount(&drive_id)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn resolve_queue_item(
-    state: State<'_, AppState>,
-    id: String,
-    resolution: String,
-) -> Result<bool, String> {
-    Ok(state.engine.resolve_queue_item(&id, &resolution))
-}
-
-fn setup_tray(app: &AppHandle, engine: Arc<DriveEngine>) -> tauri::Result<()> {
-    let show = MenuItemBuilder::with_id("show", "Show TelegramDrive").build(app)?;
-    let toggle_mount = MenuItemBuilder::with_id("mount", "Mount / Unmount Drive").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
-    let menu = MenuBuilder::new(app)
-        .item(&show)
-        .item(&toggle_mount)
-        .separator()
-        .item(&quit)
-        .build()?;
-
-    let mut builder = TrayIconBuilder::new()
-        .menu(&menu)
-        .tooltip("TelegramDrive")
-        .on_menu_event(move |app, event| match event.id().as_ref() {
-            "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+/// Shows events in the window, or as a Windows notification when it is closed.
+async fn push_events(app: AppHandle, engine: Arc<DriveEngine>) {
+    let mut events = engine.subscribe();
+    loop {
+        match events.recv().await {
+            Ok(e) => {
+                let hidden = main_window(&app).is_none_or(|w| !w.is_visible().unwrap_or(false));
+                if hidden && matches!(e.level.as_str(), "error" | "warning") {
+                    let _ = app.notification().builder().title("Orbstow").body(&e.message).show();
                 }
+                let _ = app.emit("engine-event", e);
             }
-            "mount" => {
-                let eng = engine.clone();
-                let handle = app.clone();
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+pub fn run() {
+    let args = parse_args(std::env::args().skip(1));
+    let primary = args.data_dir.is_none() && !args.sandbox;
+    let data_dir = resolve_data_dir(match (&args.data_dir, args.sandbox) {
+        // The sandbox must never see the real drives.
+        (None, true) => Some(resolve_data_dir(None).with_file_name("sandbox")),
+        (dir, _) => dir.clone(),
+    });
+    let _log = log_to_file(&data_dir);
+
+    let mut builder = tauri::Builder::default();
+    if primary {
+        // Must be the first plugin, so a second start ends before it touches anything.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)));
+    }
+    let app = builder
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .build(),
+        )
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let opened = tauri::async_runtime::block_on(DriveEngine::open(data_dir, args.sandbox));
+            let engine = opened.unwrap_or_else(|e| fatal(&format!("Orbstow cannot start. {}", e.user_message())));
+            app.manage(AppState {
+                engine: engine.clone(),
+                minimized: args.minimized,
+                primary,
+                quitting: AtomicBool::new(false),
+            });
+            let config = engine.config();
+            apply_theme(&handle, config.theme);
+            if let Err(e) = apply_autostart(&handle, config.start_on_login) {
+                tracing::warn!("{e}");
+            }
+            tray::create(&handle)?;
+            app.manage(updates::Updates::default());
+            tauri::async_runtime::spawn(updates::watch(handle.clone()));
+            tauri::async_runtime::spawn(push_events(handle.clone(), engine.clone()));
+            tauri::async_runtime::spawn(push_snapshots(handle.clone(), engine.clone()));
+            tauri::async_runtime::spawn(async move { engine.start() });
+            if !args.minimized {
+                // Normally the window shows itself once it is drawn, see `window_ready`.
                 tauri::async_runtime::spawn(async move {
-                    if eng.snapshot().await.mounter.mounted {
-                        let _ = eng.unmount_drive().await;
-                    } else {
-                        let _ = eng.mount_drive().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    if main_window(&handle).is_some_and(|w| !w.is_visible().unwrap_or(true)) {
+                        show_window(&handle);
                     }
-                    let snap = eng.snapshot().await;
-                    let _ = handle.emit("engine-snapshot", snap);
                 });
             }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-        });
-
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    let _ = builder.build(app)?;
-    Ok(())
-}
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    let _ = tracing_subscriber::fmt::try_init();
-    let (explicit_dir, sandbox) = parse_cli_args();
-    let data_dir = resolve_data_dir(explicit_dir);
-
-    let engine = tauri::async_runtime::block_on(async {
-        DriveEngine::new(data_dir, sandbox)
-            .await
-            .expect("failed to initialize TelegramDrive engine")
-    });
-    let engine = Arc::new(engine);
-    let tray_engine = engine.clone();
-    let tick_engine = engine.clone();
-
-    tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
-        .manage(AppState { engine })
-        .setup(move |app| {
-            let _ = setup_tray(app.handle(), tray_engine);
-
-            // Push live telemetry snapshot once per second
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    interval.tick().await;
-                    tick_engine.tick_telemetry().await;
-                    let snap = tick_engine.snapshot().await;
-                    let _ = handle.emit("engine-snapshot", snap);
-                }
-            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep running in tray on close unless explicitly quit
-                let _ = window.hide();
+                // The drives stay connected; "Quit" in the tray ends the app.
                 api.prevent_close();
+                let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            get_snapshot,
-            mount_drive,
-            unmount_drive,
-            open_in_explorer,
-            update_config,
-            list_folder,
-            search_files,
-            create_folder,
-            delete_path,
-            restore_channel,
-            list_dialogs,
-            sync_dialog,
-            cancel_transfer,
-            dismiss_failure,
-            cleanup_cache,
-            start_qr_login,
-            send_login_code,
-            verify_login_code,
-            verify_2fa_password,
-            save_api_credentials,
-            complete_sandbox_login,
-            sign_out,
-            trigger_sandbox_flood_wait,
-            install_mount_deps,
-            create_drive,
-            add_account,
-            remove_account,
-            set_account_mode,
-            toggle_drive_mount,
-            resolve_queue_item,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running TelegramDrive");
+        .invoke_handler(commands::handler())
+        .build(tauri::generate_context!())
+        .unwrap_or_else(|e| fatal(&format!("Orbstow cannot open its window: {e}")));
+
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            // Does nothing after `quit`. Otherwise, for example when Windows shuts down, be quick.
+            let engine = app.state::<AppState>().engine.clone();
+            tauri::async_runtime::block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(4), engine.shutdown()).await;
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_command_line() {
+        let parse = |s: &str| parse_args(s.split_whitespace().map(String::from));
+        assert_eq!(parse(""), Args::default());
+        let all = parse("--minimized --sandbox --data-dir C:/x");
+        assert!(all.minimized && all.sandbox && all.data_dir == Some("C:/x".into()));
+        assert_eq!(parse("--data-dir=D:/y").data_dir, Some("D:/y".into()));
+    }
 }

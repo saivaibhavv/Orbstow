@@ -1,0 +1,147 @@
+# Builds every download for x64 and ARM64:
+#   Orbstow-<arch>-setup.exe      installer with rclone and WinFsp, updates itself
+#   Orbstow-<arch>-portable.zip   no install needed
+#
+# Push a tag that matches the version in Cargo.toml to publish:   git tag v0.3.0 && git push origin v0.3.0
+# "Run workflow" (manual) builds the same files as a downloadable artifact.
+#
+# Needs the repository secret TAURI_SIGNING_PRIVATE_KEY. Installed copies only accept updates signed with it.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check that all versions match
+        shell: pwsh
+        run: |
+          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          $ui = (Get-Content ui/package.json -Raw | ConvertFrom-Json).version
+          if ($v -ne $ui) { throw "Cargo.toml says $v, ui/package.json says $ui" }
+          if ("${{ github.ref_type }}" -eq "tag" -and "v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match version $v" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+
+      - name: Test
+        shell: pwsh
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Get rclone and WinFsp
+        shell: pwsh
+        run: ./scripts/fetch-tools.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Build
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          npx --yes "@tauri-apps/cli@2" build --config src-tauri/tauri.release.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist, portable | Out-Null
+          $setup = (Get-Item target/release/bundle/nsis/*-setup.exe).FullName
+          Copy-Item $setup "dist/Orbstow-${{ matrix.arch }}-setup.exe"
+          Copy-Item "$setup.sig" "dist/Orbstow-${{ matrix.arch }}-setup.exe.sig"
+          Copy-Item target/release/Orbstow.exe, LICENSE portable/
+          Copy-Item src-tauri/vendor portable/vendor -Recurse
+          Compress-Archive portable/* "dist/Orbstow-${{ matrix.arch }}-portable.zip"
+
+      # A build can succeed and still not start: the installed app has to run before it is published.
+      - name: Install and start it
+        shell: pwsh
+        run: |
+          $dir = "${{ runner.temp }}\Orbstow"; $data = "${{ runner.temp }}\data"
+          $p = Start-Process "dist/Orbstow-${{ matrix.arch }}-setup.exe" "/S", "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "The installer ended with $($p.ExitCode)" }
+          foreach ($f in "Orbstow.exe", "vendor\rclone.exe", "vendor\winfsp.msi") {
+            if (-not (Test-Path "$dir\$f")) { throw "$f is missing" }
+          }
+          $app = Start-Process "$dir\Orbstow.exe" "--sandbox", "--data-dir", $data -PassThru
+          if ($app.WaitForExit(20000)) { throw "The app ended by itself with $($app.ExitCode)" }
+          taskkill /F /T /PID $app.Id | Out-Null
+          $log = Get-ChildItem "$data\logs" -File | Get-Content
+          $log
+          if ($log -match "panic|ERROR") { throw "Errors in the log" }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Update file, checksums and notes
+        env:
+          TAG: ${{ github.ref_name }}
+          URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          entry() { jq -n --rawfile s "dist/Orbstow-$1-setup.exe.sig" --arg u "$URL/Orbstow-$1-setup.exe" '{signature: $s, url: $u}'; }
+          jq -n --arg v "${TAG#v}" --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson x "$(entry x64)" --argjson a "$(entry arm64)" \
+            '{version: $v, pub_date: $d, platforms: {"windows-x86_64": $x, "windows-aarch64": $a}}' > dist/latest.json
+          rm dist/*.sig
+          (cd dist && sha256sum Orbstow-* > SHA256SUMS.txt)
+          {
+            echo "## Download"
+            echo
+            echo "| Your PC | Installer (recommended) | Portable (no install) |"
+            echo "|---|---|---|"
+            echo "| **Windows x64** (Intel / AMD) | [Orbstow-x64-setup.exe]($URL/Orbstow-x64-setup.exe) | [Orbstow-x64-portable.zip]($URL/Orbstow-x64-portable.zip) |"
+            echo "| **Windows on ARM** (Snapdragon / Copilot+) | [Orbstow-arm64-setup.exe]($URL/Orbstow-arm64-setup.exe) | [Orbstow-arm64-portable.zip]($URL/Orbstow-arm64-portable.zip) |"
+            echo
+            echo "Not sure which one? Settings › System › About › *System type*. Verify downloads with \`SHA256SUMS.txt\`."
+            echo
+            echo "## What's new"
+            awk -v v="## ${TAG#v}" 'index($0, v) == 1 {on = 1; next} /^## / {on = 0} on' CHANGELOG.md
+          } > notes.md
+          cat notes.md dist/latest.json; ls -l dist
+
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1 (pinned: it may write releases)
+        with:
+          files: dist/*
+          body_path: notes.md
+          fail_on_unmatched_files: true

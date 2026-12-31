@@ -1,39 +1,126 @@
-# TelegramDrive
+<div align="center">
 
-A native Windows desktop app built in **Rust + Tauri v2** that mounts your Telegram account(s) as real virtual drive letters in Windows Explorer.
+<img src="src-tauri/icons/icon.png" width="96" alt="Orbstow icon">
+
+# Orbstow
+
+**Your Telegram account as a drive in Windows Explorer. Free and open source.**
+
+[![Latest release](https://img.shields.io/github/v/release/saivaibhavv/Orbstow?label=download&color=2563eb)](https://github.com/saivaibhavv/Orbstow/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/saivaibhavv/Orbstow/total?color=34c759)](https://github.com/saivaibhavv/Orbstow/releases)
+[![CI](https://github.com/saivaibhavv/Orbstow/actions/workflows/ci.yml/badge.svg)](https://github.com/saivaibhavv/Orbstow/actions/workflows/ci.yml)
+[![Windows 10 | 11 · x64 | ARM64](https://img.shields.io/badge/Windows%2010%20%7C%2011-x64%20%7C%20ARM64-0078d4?logo=windows)](#download)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/app-light.png">
+  <img src="docs/assets/app-dark.png" width="760" alt="Orbstow: a connected drive with its speed, files and response time">
+</picture>
+
+</div>
+
+Orbstow gives your Telegram account a drive letter. Save, open and move files with any program; they are kept in
+private channels that only you can see, on your own account. There is no Orbstow server and no Orbstow account.
+
+> Orbstow is an independent, unofficial app that uses the Telegram API. It is not made or endorsed by Telegram.
+
+## Download
+
+| Your PC | Installer (recommended) | Portable (no install) |
+|---|---|---|
+| **Windows x64** (Intel / AMD) | [Installer](https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-x64-setup.exe) | [Portable](https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-x64-portable.zip) |
+| **Windows on ARM** (Snapdragon / Copilot+ PCs) | [Installer](https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-arm64-setup.exe) | [Portable](https://github.com/saivaibhavv/Orbstow/releases/latest/download/Orbstow-arm64-portable.zip) |
+
+Not sure which one you need? Open **Settings → System → About** and look at *System type*.
+Checksums are in `SHA256SUMS.txt` on each release.
+
+> **"Windows protected your PC"?** The app isn't code-signed yet, so SmartScreen may warn about a new download.
+> Click **More info → Run anyway**. Every release is built from this source code by
+> [GitHub Actions](https://github.com/saivaibhavv/Orbstow/actions/workflows/release.yml).
+
+## How to use
+
+1. Install and open **Orbstow**, and sign in with the QR code or your phone number.
+2. Click **Install** once, so that Windows can show the drive. The two programs it needs come with Orbstow.
+3. **Create a drive**, choose its letter, and use it like any other drive.
+
+Closing the window keeps the app next to the clock and your drives connected. Right-click the icon there to quit.
 
 ## Features
 
-- **Multiple drives & accounts** — Mount multiple independent drive letters (`D:`–`Z:` or any free custom letter; Windows-occupied letters are automatically blocked). Add multiple Telegram accounts and choose whether to **segregate them per drive** or **pool them together**.
-- **Folders as private channels** — Every root folder you create maps to a private Telegram channel. Renaming a folder renames the channel; deleting a folder safely detaches it while keeping the Telegram channel and files intact.
-- **Large file splitting & streaming** — Oversized files split automatically into sequential Telegram chunks on upload and compile seamlessly on read (with HTTP `Range` support for media seeking).
-- **Optional AES-256-GCM encryption** — Encrypt file chunks locally before uploading.
-- **Drive health & upload queue** — Monitor uptime, DC latency, chunk progress, and resolve sync conflicts across every drive from one view.
-- **Media library** — Browse uploaded files grouped into Photos, Videos, Music, Documents, Archives, and Programs.
-- **First-run walkthrough & login** — Guided setup tour with **QR code scan** and **Phone number + 5-digit OTP** (+ optional 2FA password) login flows.
-- **Visual effects control** — Choose **Full**, **Minimal** (default), or **None** in **Settings → Appearance**.
+- **Real drive letters.** Works in Explorer and in every program. Copies land on your disk first and are uploaded in
+  the background, also after a restart or a lost connection.
+- **Files of any size.** Large files are split into parts and shown as one file. You can skip through videos without
+  downloading them first.
+- **Folders are channels.** Each folder at the top of a drive has its own private channel, and all channels of a drive
+  are grouped in one Telegram folder.
+- **Several drives, accounts and PCs.** A drive can use one account or spread its folders over all of them. Changes
+  from two PCs are merged. If both changed the same file, you choose which version to keep.
+- **Trash and restore.** Deleted files go to a Trash. A drive can be brought back on a new PC from Telegram alone.
+- **Optional encryption.** AES-256-GCM on your PC, before anything is sent.
+- **Chats as folders.** Files from your chats can appear on a drive without being copied.
+- **Updates.** The app tells you about new versions and installs them when you say so.
+- **Private.** No telemetry. The app only talks to Telegram, and to GitHub to look for updates (you can turn that off).
 
-## Development
+## Please read this first
 
-```powershell
-# Run Rust core unit & WebDAV integration tests
-cargo test -p td-core
+- **Keep a second copy of important files.** Telegram's storage is generous, but not a guaranteed backup. Telegram can
+  change its limits or restrict an account at any time.
+- **Speed and pauses.** Telegram decides how fast you can upload and may ask for pauses. Orbstow waits and continues.
+- **Encrypted drives need their passphrase** on every new PC. Nobody can reset it.
+- **Don't delete the drive's channels in Telegram.** They hold your files.
 
-# Build frontend UI
-cd ui; npm install; npm run build
+## FAQ
 
-# Run desktop app in isolated sandbox mode
-cargo run -p telegram-drive -- --sandbox --data-dir .\.sandbox-data
+<details><summary><b>Can other people see my files?</b></summary>
 
-# Build Windows release executable
-cargo build --release -p telegram-drive
-```
+No. The channels are private and only you are in them. Telegram itself stores the files on its servers and could
+technically read them. Turn on encryption for a drive if you don't want that.
+</details>
 
-## Requirements for Live Mounting
+<details><summary><b>Is my Telegram account safe?</b></summary>
 
-- Install [WinFsp](https://winfsp.dev/) and ensure `rclone.exe` is available on `PATH` (or in `vendor/rclone.exe`) for unlimited file sizes above 50 MB. Without WinFsp, the app falls back to native Windows WebDAV (50 MB per-file limit).
-- Provide your Telegram `api_id` and `api_hash` in **Settings → Telegram** for live account connections.
+The app signs in like any other Telegram app, directly with Telegram. The sign-in is encrypted with Windows data
+protection and never leaves your PC. You can end it at any time in Telegram under Settings → Devices. Use the drive for
+your own files and follow Telegram's rules; accounts that send masses of data or forbidden content can be restricted.
+</details>
+
+<details><summary><b>How large can files be?</b></summary>
+
+There is no limit in Orbstow. Telegram accepts up to 2 GB per message, so larger files are split automatically.
+</details>
+
+<details><summary><b>What happens when I uninstall it?</b></summary>
+
+Your files stay in Telegram. Install Orbstow again, sign in and choose **Restore a drive**. Before uninstalling, look
+at the **Activity** page to make sure that all uploads are done.
+</details>
+
+<details><summary><b>What are WinFsp and rclone?</b></summary>
+
+[WinFsp](https://winfsp.dev) lets Windows show a drive that isn't a disk, and [rclone](https://rclone.org) opens and saves its files.
+Both are free, widely used and included in the installer.
+</details>
+
+## Build from source
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). `crates/td-core` is the engine (Rust), `src-tauri` the window and the tray icon
+([Tauri](https://tauri.app)), and `ui` the interface (React).
+
+## More from PiCode Development
+
+Orbstow is one of a growing set of free, privacy-respecting apps by PiCode Development, like
+[Chromecast Audio for Windows](https://saivaibhavv.github.io/Chrome-Cast-For-Windows/) and [UtiloKit](https://utilokit.com).
+See them all at **[saivaibhavv.github.io/picode-apps](https://saivaibhavv.github.io/picode-apps/)**.
+
+## Contributing
+
+Bug reports and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security issues
+privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 **PiCode Development** · created by **Vaibhav Dewangan**. Other software used is listed in
+[THIRD-PARTY.md](THIRD-PARTY.md).
+
+*Telegram is a trademark of its owner. Orbstow is not affiliated with Telegram.*

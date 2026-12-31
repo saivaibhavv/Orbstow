@@ -1,37 +1,42 @@
-use std::path::Path;
 use crate::error::TdResult;
+use std::path::Path;
 
 /// Root folder reserved for imported Telegram chats (never mapped to its own created channel).
 pub const TELEGRAM_ROOT_FOLDER: &str = "/Telegram";
 
-/// Default chunk size just under Telegram's 2 GiB non-premium single-file limit (1900 MiB).
-pub const DEFAULT_PART_SIZE_BYTES: u64 = 1900 * 1024 * 1024;
+/// Hidden in-drive folder that holds deleted items until the user empties it.
+pub const TRASH_ROOT: &str = "/.Trash";
 
 /// Fake total capacity exposed to Windows Explorer so the drive behaves like unlimited cloud storage (1 PiB).
 pub const FAKE_DRIVE_TOTAL_BYTES: u64 = 1024_u64.pow(5);
 
 /// Writes UTF-8 bytes atomically: creates a `.new` sibling file, flushes & syncs, then renames over target.
 pub fn write_atomic_utf8(path: &Path, content: &str) -> TdResult<()> {
+    write_atomic_bytes(path, content.as_bytes())
+}
+
+/// Writes bytes atomically through a uniquely named sibling file, so two writers never share a
+/// half-written temporary and a crash leaves either the old or the new content.
+pub fn write_atomic_bytes(path: &Path, content: &[u8]) -> TdResult<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let tmp_name = format!(
-        "{}.new",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-    );
-    let tmp = path.with_file_name(tmp_name);
-    {
-        use std::io::Write;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!("{name}.{}.new", uuid::Uuid::new_v4().simple()));
+    let written = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    Ok(written?)
 }
 
 /// Normalizes a virtual drive path to Unix forward slashes with a leading `/` and no trailing slash (except `/`).
@@ -94,6 +99,83 @@ pub fn top_channel_folder(p: &str) -> Option<String> {
     Some(top)
 }
 
+/// True for `/.Trash` itself and everything inside it.
+pub fn is_in_trash(p: &str) -> bool {
+    let k = key_of(p);
+    k == "/.trash" || k.starts_with("/.trash/")
+}
+
+/// Joins a folder path and a child name.
+pub fn join_path(dir: &str, name: &str) -> String {
+    let d = norm_path(dir);
+    if d == "/" {
+        format!("/{name}")
+    } else {
+        format!("{d}/{name}")
+    }
+}
+
+/// Folders Windows creates on every volume. They must never become Telegram channels.
+pub fn is_system_path(p: &str) -> bool {
+    let k = key_of(p);
+    let first = k.trim_start_matches('/').split('/').next().unwrap_or("");
+    matches!(
+        first,
+        "$recycle.bin" | "system volume information" | "recycler" | "$extend" | "found.000"
+    )
+}
+
+/// Short-lived files that applications write and then rename or delete within seconds.
+/// Uploading them immediately wastes bandwidth, and they do not belong in the Trash.
+pub fn is_temp_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with("~$")
+        || n.starts_with("~wrl")
+        || n.starts_with("~wrd")
+        || n.starts_with(".~lock.")
+        || [".tmp", ".temp", ".crdownload", ".partial", ".opdownload", ".swp"]
+            .iter()
+            .any(|e| n.ends_with(e))
+}
+
+/// RFC 9110 HTTP date, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap_or_default()
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+/// Bytes available to the current user on the volume that holds `path`.
+pub fn free_disk_space(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Last change of a file on this PC.
+pub fn mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
+    let t = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(t.as_millis()).ok()
+}
+
 /// Sanitizes a string for use as a Windows file or folder name.
 pub fn safe_windows_name(raw: &str, fallback: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
@@ -107,28 +189,49 @@ pub fn safe_windows_name(raw: &str, fallback: &str) -> String {
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut trimmed = collapsed.trim_end_matches(['.', ' ']).to_string();
 
-    let stem_upper = trimmed
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let stem_upper = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
     let is_reserved = matches!(
         stem_upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT0" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     );
     if is_reserved {
         trimmed.insert(0, '_');
     }
     if trimmed.is_empty() {
-        return if fallback.is_empty() { "unnamed".to_string() } else { fallback.to_string() };
+        return if fallback.is_empty() {
+            "unnamed".to_string()
+        } else {
+            fallback.to_string()
+        };
     }
     if trimmed.chars().count() > 150 {
         let ext = Path::new(&trimmed)
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| format!(".{}", &e[..e.len().min(11)]))
+            .map(|e| format!(".{}", e.chars().take(11).collect::<String>()))
             .unwrap_or_default();
         let keep = 150usize.saturating_sub(ext.chars().count());
         let prefix: String = trimmed.chars().take(keep).collect();
@@ -146,21 +249,22 @@ pub fn categorize_file(name: &str, mime: Option<&str>) -> &'static str {
         .unwrap_or_default();
 
     match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tif" | "tiff" | "svg"
-        | "ico" | "raw" | "cr2" | "nef" | "dng" | "psd" => return "Photos",
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" | "ts" | "mts"
-        | "m2ts" | "mpg" | "mpeg" | "vob" => return "Videos",
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "oga" | "opus" | "m4a" | "wma" | "aif" | "aiff"
-        | "mid" | "midi" => return "Music",
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "txt" | "rtf" | "odt"
-        | "ods" | "odp" | "csv" | "epub" | "mobi" | "azw" | "azw3" | "md" | "json" | "xml"
-        | "htm" | "html" | "srt" | "ass" => return "Documents",
-        "exe" | "msi" | "msix" | "appx" | "apk" | "apks" | "xapk" | "apkm" | "aab" | "dmg"
-        | "pkg" | "deb" | "rpm" | "appimage" | "bat" | "cmd" | "ps1" | "jar" | "sh" | "reg" => {
-            return "Programs"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tif" | "tiff" | "svg" | "ico" | "raw"
+        | "cr2" | "nef" | "dng" | "psd" => return "Photos",
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" | "ts" | "mts" | "m2ts" | "mpg"
+        | "mpeg" | "vob" => return "Videos",
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "oga" | "opus" | "m4a" | "wma" | "aif" | "aiff" | "mid" | "midi" => {
+            return "Music"
         }
-        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "img"
-        | "cab" => return "Archives",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "txt" | "rtf" | "odt" | "ods" | "odp"
+        | "csv" | "epub" | "mobi" | "azw" | "azw3" | "md" | "json" | "xml" | "htm" | "html" | "srt" | "ass" => {
+            return "Documents"
+        }
+        "exe" | "msi" | "msix" | "appx" | "apk" | "apks" | "xapk" | "apkm" | "aab" | "dmg" | "pkg" | "deb" | "rpm"
+        | "appimage" | "bat" | "cmd" | "ps1" | "jar" | "sh" | "reg" => return "Programs",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "img" | "cab" => {
+            return "Archives"
+        }
         _ => {}
     }
 
@@ -247,6 +351,25 @@ mod tests {
         assert_eq!(top_channel_folder("/Photos/2026/a.png"), Some("/Photos".into()));
         assert_eq!(top_channel_folder("/Telegram/Saved/Photos/a.png"), None);
         assert_eq!(top_channel_folder("/"), None);
+    }
+
+    #[test]
+    fn recognises_system_temp_and_trash_paths() {
+        assert!(is_system_path("/$RECYCLE.BIN/S-1-5"));
+        assert!(is_system_path("/System Volume Information"));
+        assert!(!is_system_path("/Photos/System Volume Information.txt"));
+        assert!(is_temp_name("~$report.docx"));
+        assert!(is_temp_name("download.crdownload"));
+        assert!(!is_temp_name("report.docx"));
+        assert!(is_in_trash("/.trash/a.txt"));
+        assert!(!is_in_trash("/.trashcan"));
+        assert_eq!(http_date(784_111_777_000), "Sun, 06 Nov 1994 08:49:37 GMT");
+    }
+
+    #[test]
+    fn long_names_with_multibyte_extensions_do_not_panic() {
+        let name = format!("{}.{}", "a".repeat(200), "é".repeat(30));
+        assert!(safe_windows_name(&name, "x").chars().count() <= 150);
     }
 
     #[test]

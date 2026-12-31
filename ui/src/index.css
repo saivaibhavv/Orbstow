@@ -1,63 +1,33 @@
 @import "tailwindcss";
+@import "./knowns/knowns.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/*
- * Knowns UI neutral dark & light tokens (ported directly from knowns-dev/knowns-ui, MIT).
- * Dark theme: background #0A0A0A, card #131313, field #1A1A1A, line #2B2B2B,
- * text #FAFAFA, muted #A1A1A1, accent #E5E5E5 with #171717 ink.
- * Light theme: white #FFFFFF background, line #E5E5E5, accent #171717.
- */
 :root {
   color-scheme: light;
   --background: #ffffff;
-  --foreground: #0a0a0a;
+  --foreground: #171717;
   --card: #ffffff;
-  --card-foreground: #0a0a0a;
-  --field: #f5f5f5;
-  --muted: #f2f2f2;
+  --card-foreground: #171717;
+  --popover: #ffffff;
+  --popover-foreground: #171717;
+  --field: #fafafa;
+  --muted: #f5f5f5;
   --muted-foreground: #666666;
   --border: #e5e5e5;
+  --input: #e5e5e5;
   --primary: #171717;
   --primary-foreground: #fafafa;
+  --ring: #737373;
   --kn-accent: #171717;
   --kn-accent-foreground: #fafafa;
-  --ring: #737373;
-
-  /* Radii */
-  --radius-card: 16px;
-  --radius-btn: 10px;
-  --radius-ctrl: 9px;
-
-  /* Knowns UI motion tokens: never use ease-in; exits are faster than enters. */
-  --kn-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --kn-ease-inout: cubic-bezier(0.65, 0, 0.35, 1);
-  --kn-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-
-  --kn-dur-fast: 120ms;
-  --kn-dur: 180ms;
-  --kn-dur-slow: 280ms;
-  --kn-dur-travel: 420ms;
-  --kn-dur-celebrate: 760ms;
-
-  /* CSS springs sampled via linear() — always pair curve + settle duration. */
-  --kn-ease-glide: linear(
-    0, 0.024, 0.084, 0.165, 0.257, 0.351, 0.443, 0.529, 0.607, 0.677,
-    0.738, 0.79, 0.834, 0.871, 0.901, 0.926, 0.945, 0.961, 0.973, 0.982,
-    0.989, 0.994, 0.998, 1, 1.002, 1.003, 1.003, 1.004, 1.004, 1.003,
-    1.003, 1.003, 1.003, 1.002, 1
-  );
-  --kn-dur-glide: 410ms;
-
-  --kn-ease-pop: linear(
-    0, 0.033, 0.122, 0.249, 0.4, 0.56, 0.718, 0.863, 0.988, 1.09, 1.167,
-    1.218, 1.245, 1.251, 1.24, 1.216, 1.182, 1.144, 1.104, 1.064, 1.029,
-    0.998, 0.974, 0.955, 0.944, 0.938, 0.937, 0.941, 0.947, 0.956, 0.966,
-    0.976, 0.985, 0.994, 1.002, 1.008, 1.012, 1.014, 1.016, 1.016, 1.015,
-    1.013, 1.011, 1.008, 1.006, 1.003, 1.001, 0.999, 0.998, 0.997, 0.996,
-    0.996, 0.996, 0.996, 0.997, 0.997, 1
-  );
-  --kn-dur-pop: 670ms;
+  --upload: #0284c7;
+  --download: #059669;
+  --chart-1: #171717;
+  --chart-2: #0284c7;
+  --chart-3: #059669;
+  --chart-4: #d97706;
+  --chart-5: #7c3aed;
 }
 
 .dark {
@@ -66,15 +36,25 @@
   --foreground: #fafafa;
   --card: #131313;
   --card-foreground: #fafafa;
+  --popover: #1a1a1a;
+  --popover-foreground: #fafafa;
   --field: #1a1a1a;
-  --muted: #1a1a1a;
+  --muted: #1f1f1f;
   --muted-foreground: #a1a1a1;
   --border: #2b2b2b;
+  --input: #2b2b2b;
   --primary: #e5e5e5;
   --primary-foreground: #171717;
+  --ring: #a1a1a1;
   --kn-accent: #e5e5e5;
   --kn-accent-foreground: #171717;
-  --ring: #a1a1a1;
+  --upload: #38bdf8;
+  --download: #34d399;
+  --chart-1: #e5e5e5;
+  --chart-2: #38bdf8;
+  --chart-3: #34d399;
+  --chart-4: #fbbf24;
+  --chart-5: #a78bfa;
 }
 
 @theme inline {
@@ -82,315 +62,132 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
   --color-field: var(--field);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
+  --color-input: var(--input);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-ring: var(--ring);
-  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+  --color-upload: var(--upload);
+  --color-download: var(--download);
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
 }
 
-* {
-  border-color: var(--border);
-}
-
-html,
-body {
-  background-color: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-sans);
-  overflow-x: hidden;
-}
-
-/* Transition-free guard for single-frame theme swaps (no flash storms). */
-.kn-theme-switching *,
-.kn-theme-switching *::before,
-.kn-theme-switching *::after {
-  transition: none !important;
-  animation: none !important;
-}
-
-/* Explicit reduced-motion toggle driven by OS setting or TELEGRAMDRIVE_REDUCED_MOTION */
-html[data-reduced-motion="true"] *,
-html[data-reduced-motion="true"] *::before,
-html[data-reduced-motion="true"] *::after {
-  transition-duration: 0.01ms !important;
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
+@layer base {
   *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
+  ::before,
+  ::after,
+  ::backdrop {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    -webkit-font-smoothing: antialiased;
+    /* An app, not a document: only fields and paths can be selected. */
+    user-select: none;
+    cursor: default;
+  }
+
+  input,
+  textarea,
+  [data-selectable] {
+    user-select: text;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--foreground) 22%, transparent) transparent;
+  }
+
+  /* The wave draws a picture of the card. Browsers report a width even for borders that are not
+     drawn, which would show up as boxes in that picture. */
+  .td-wave *,
+  .td-wave *::before,
+  .td-wave *::after {
+    border-style: none;
+  }
+
+  /* The fields have their own button for this. */
+  input::-ms-reveal {
+    display: none;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--foreground) 20%, transparent);
   }
 }
 
-@keyframes kn-shimmer {
-  0% { transform: translateX(0%); }
-  100% { transform: translateX(400%); }
+/* The light along a border stays where it is, still visible (see `useRest`). */
+.td-rest,
+.td-rest::before,
+.td-rest::after,
+.td-rest > [data-beam-bloom] {
+  animation-play-state: paused !important;
 }
 
-@keyframes kn-fade-in {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes kn-pulse-dot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.55; transform: scale(0.88); }
-}
-
-@keyframes kn-bar-breathe {
-  0%, 100% { transform: scaleY(0.32); }
-  50% { transform: scaleY(1); }
-}
-
-.kn-page-enter {
-  animation: kn-fade-in var(--kn-dur) var(--kn-ease-out) both;
-}
-
-.kn-hero-glow {
-  transition: opacity var(--kn-dur-glide) var(--kn-ease-glide),
-    background-color var(--kn-dur-glide) var(--kn-ease-glide);
-}
-
-/* Libraries.dev Border Beam inspired rotating conic rim glow (GPU-friendly CSS @property) */
-@property --td-beam-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
-@keyframes td-beam-spin {
-  to {
-    --td-beam-angle: 360deg;
-  }
-}
-
-.td-beam-wrap {
-  position: relative;
-  border-radius: 18px;
-  padding: 1px;
-  background: var(--border);
-}
-
-.td-beam-wrap::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 1px;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--kn-dur-glide) var(--kn-ease-glide);
-  background: conic-gradient(
-    from var(--td-beam-angle),
-    transparent 0deg,
-    transparent 245deg,
-    var(--td-beam-a, #0ea5e9) 305deg,
-    var(--td-beam-b, #10b981) 340deg,
-    transparent 360deg
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-}
-
-.td-beam-wrap[data-active="true"]::before {
-  opacity: 0.95;
-  animation: td-beam-spin 2.8s linear infinite;
-}
-
-/* Pure GPU-composited wave sweep across the Hero Drive Capsule (zero WebGL, zero text ghosting) */
-@keyframes td-hero-wave-sweep {
-  0% {
+/* A new page fades in and settles; the old one is gone at once, so switching feels immediate. */
+@keyframes td-page {
+  from {
     opacity: 0;
-    transform: scale(0.15);
+    transform: translateY(6px);
   }
-  20% {
+}
+.td-page {
+  animation: td-page var(--kn-dur-slow) var(--kn-ease-out) both;
+}
+
+/* One cell of the mosaic behind the icon of a file kind that is being transferred. */
+@keyframes td-cell {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
     opacity: 0.42;
   }
-  100% {
-    opacity: 0;
-    transform: scale(2.6);
-  }
+}
+.td-cell {
+  opacity: 0;
+  animation: td-cell 1.76s ease-in-out infinite;
 }
 
-.td-hero-wave {
-  position: absolute;
-  top: 50%;
-  right: 88px;
-  width: 280px;
-  height: 280px;
-  margin-top: -140px;
-  margin-right: -140px;
-  border-radius: 9999px;
-  pointer-events: none;
-  z-index: 1;
-  background: radial-gradient(
-    circle,
-    transparent 24%,
-    var(--td-wave-color, rgba(16, 185, 129, 0.35)) 52%,
-    transparent 74%
-  );
-  animation: td-hero-wave-sweep 760ms var(--kn-ease-out) forwards;
-}
-
-/* Lightweight GPU-composited wave reward ring for buttons (starts cleanly at outer edge — zero inner edge artifacts) */
-@keyframes td-wave-expand {
-  0% {
-    opacity: 0.72;
-    transform: scale(1);
-    box-shadow: 0 0 0 0 var(--td-wave-color, rgba(14, 165, 233, 0.5));
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1);
-    box-shadow: 0 0 0 11px transparent;
+/* Data on its way to Telegram in the upload graph. */
+@keyframes td-flow {
+  to {
+    stroke-dashoffset: -16;
   }
 }
-
-.td-wave-ring {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  animation: td-wave-expand 460ms var(--kn-ease-out) forwards;
+.td-flow {
+  stroke-dasharray: 4 4;
+  animation: td-flow 0.9s linear infinite;
 }
 
-/* Zero-WebGL pixel-mosaic dissolve animation for Media file-type previews */
-@keyframes td-mosaic-tile {
-  0% {
-    opacity: 1;
-    transform: scale(1.02);
-  }
-  45% {
-    opacity: 0.82;
-    transform: scale(0.96);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(0.85);
-  }
-}
-
-.td-mosaic-tile {
-  animation: td-mosaic-tile 820ms var(--kn-ease-out) both;
-}
-
-html[data-reduced-motion="true"] .td-wave-ring,
-html[data-reduced-motion="true"] .td-hero-wave,
-html[data-reduced-motion="true"] .td-mosaic-tile,
-html[data-effects="none"] *,
-html[data-effects="none"] *::before,
-html[data-effects="none"] *::after {
-  animation: none !important;
+/* One switch for all motion: the OS setting, ORBSTOW_REDUCED_MOTION or "None" in Settings. */
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after,
+html[data-motion="off"] *::backdrop,
+html[data-switching] *,
+html[data-switching] *::before,
+html[data-switching] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
-}
-
-html[data-effects="none"] .td-wave-ring,
-html[data-effects="none"] .td-hero-wave,
-html[data-effects="none"] .td-mosaic-tile {
-  display: none !important;
-}
-
-/* Libraries.dev / affectUI Thinking Shimmer text sweep for active transfer/connecting states */
-@keyframes td-text-shimmer {
-  0% { background-position: 180% 50%; }
-  100% { background-position: -80% 50%; }
-}
-
-.td-shimmer-text {
-  background: linear-gradient(
-    90deg,
-    var(--muted-foreground) 0%,
-    var(--muted-foreground) 35%,
-    var(--foreground) 50%,
-    var(--muted-foreground) 65%,
-    var(--muted-foreground) 100%
-  );
-  background-size: 240% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: td-text-shimmer 2.2s linear infinite;
-}
-
-/* affectUI synchronized shimmer skeleton loader */
-@keyframes td-skel-sweep {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(100%); }
-}
-
-.td-skeleton {
-  position: relative;
-  overflow: hidden;
-  background: var(--field);
-}
-
-.td-skeleton::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    color-mix(in srgb, var(--foreground) 6%, transparent) 50%,
-    transparent 100%
-  );
-  animation: td-skel-sweep 1.4s ease-in-out infinite;
-}
-
-/* Knowns UI 9-dot morph status pulse */
-@keyframes td-dot-wave {
-  0%, 100% { opacity: 0.25; transform: scale(0.75); }
-  50% { opacity: 1; transform: scale(1.1); }
-}
-
-html[data-reduced-motion="true"] .td-beam-wrap[data-active="true"]::before,
-html[data-reduced-motion="true"] .td-shimmer-text,
-html[data-reduced-motion="true"] .td-skeleton::after {
-  animation: none !important;
-}
-
-html[data-reduced-motion="true"] .td-shimmer-text {
-  background: none;
-  color: var(--muted-foreground);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .td-beam-wrap[data-active="true"]::before,
-  .td-shimmer-text,
-  .td-skeleton::after {
-    animation: none !important;
-  }
-  .td-shimmer-text {
-    background: none;
-    color: var(--muted-foreground);
-  }
-}
-
-/* Subtle custom scrollbar matching dark/light tokens */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--foreground) 18%, transparent);
-  border-radius: 999px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--foreground) 28%, transparent);
+  transition-delay: 0ms !important;
 }

@@ -1,35 +1,69 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TelegramDrive",
-  "version": "0.1.0",
-  "identifier": "com.telegramdrive.desktop",
+  "productName": "Orbstow",
+  "mainBinaryName": "Orbstow",
+  "identifier": "dev.picode.orbstow",
   "build": {
-    "beforeDevCommand": "npm --prefix ui run dev",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../ui"
+    },
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --prefix ui run build",
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../ui"
+    },
     "frontendDist": "../ui/dist"
   },
   "app": {
     "windows": [
       {
-        "title": "TelegramDrive",
+        "title": "Orbstow",
         "width": 1020,
         "height": 740,
         "minWidth": 380,
         "minHeight": 560,
         "resizable": true,
-        "center": true
+        "center": true,
+        "visible": false,
+        "backgroundColor": "#0A0A0A",
+        "label": "main"
       }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/icon.ico"
-    ]
+    ],
+    "publisher": "PiCode Development",
+    "category": "Utility",
+    "shortDescription": "Your Telegram account as a drive in Windows",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "homepage": "https://saivaibhavv.github.io/Orbstow/",
+    "copyright": "© 2026 PiCode Development. MIT License.",
+    "license": "MIT",
+    "longDescription": "Orbstow shows private Telegram channels as a drive letter in Windows Explorer. Unofficial, uses the Telegram API."
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQyNTFDMURFRUIyOTVERTQKUldUa1hTbnIzc0ZSUXI2aTdwZ1FyUTl3ZXNiRVUyeVVPUXY0OXNzOEc0Yk5KVStZMDZSN25TSnAK",
+      "endpoints": [
+        "https://github.com/saivaibhavv/Orbstow/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

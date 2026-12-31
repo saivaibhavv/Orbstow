@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint & test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the interface
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - name: Lint
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # Mounts drives with the same rclone and WinFsp that the installer brings along.
+      - name: Test with real drive letters
+        shell: pwsh
+        run: |
+          ./scripts/fetch-tools.ps1 -Arch ${{ matrix.arch }}
+          $msi = (Resolve-Path src-tauri/vendor/winfsp.msi).Path
+          $p = Start-Process msiexec "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -notin 0, 3010) { throw "WinFsp: $($p.ExitCode)" }
+          $env:PATH = "$((Resolve-Path src-tauri/vendor).Path);$env:PATH"
+          cargo test -p td-core --locked --test explorer -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

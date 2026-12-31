@@ -1,119 +1,96 @@
-export type ThemeMode = "dark" | "light" | "system";
-export type MountEngineMode = "auto" | "rclone-winfsp" | "native-webdav";
+// Shapes sent by the Rust side (crates/td-core and src-tauri/src/commands.rs).
 
-export interface TelegramAccount {
+export type ThemeMode = "dark" | "light" | "system";
+export type MountEngine = "auto" | "rclone-winfsp" | "native-webdav";
+export type DriveStatus = "healthy" | "syncing" | "degraded" | "offline" | "idle";
+export type QueueStatus = "uploading" | "queued" | "retrywait" | "blocked" | "conflict" | "done";
+
+export interface Account {
   id: string;
   label: string;
   phone: string;
-  api_id: number;
-  has_api_hash: boolean;
+  user_id: number;
   connected: boolean;
-  color: "emerald" | "sky" | "amber" | "violet" | "rose";
-  created_at_ms: number;
+  color: string;
 }
 
-export interface AppConfig {
-  theme: ThemeMode;
-  drive_letter: string;
-  drive_label: string;
-  mount_engine: MountEngineMode;
+export interface DriveProfile {
+  id: string;
+  letter: string;
+  label: string;
+  marker_tag: string;
+  color: string;
+  account_id?: string;
+  mount_engine: MountEngine;
   cache_enabled: boolean;
   cache_size_gb: number;
   part_size_mib: number;
   encryption_enabled: boolean;
   auto_mount: boolean;
+  created_at_ms: number;
+}
+
+export interface AppConfig {
+  theme: ThemeMode;
   start_on_login: boolean;
+  check_updates: boolean;
   auto_sync_interval_min: number;
-  webdav_port: number;
-  auto_retry_flood_wait: boolean;
   max_concurrent_uploads: number;
-  api_id: number;
-  has_api_hash: boolean;
-  cache_dir?: string | null;
-  accounts: TelegramAccount[];
-  account_mode: "segregated" | "pooled";
+  drives: DriveProfile[];
+  accounts: Account[];
 }
 
-export type AuthStatus =
-  | "signedout"
-  | "connecting"
-  | "qrpending"
-  | "codepending"
-  | "passwordpending"
-  | "signedin"
-  | "error";
-
-export interface AuthState {
-  status: AuthStatus;
-  user_name?: string | null;
-  phone?: string | null;
-  qr_svg?: string | null;
-  password_hint?: string | null;
-  error?: string | null;
-  backend: string;
-  has_api_credentials: boolean;
+export interface ChannelLink {
+  title: string;
+  channel_id: string;
+  url: string;
 }
 
-export interface MounterStatus {
+export interface DriveHealth {
+  drive: DriveProfile;
   mounted: boolean;
-  letter?: string | null;
-  mode?: string | null;
-  winfsp_installed: boolean;
-  rclone_available: boolean;
-  sandbox_mode: boolean;
-  warning?: string | null;
-}
-
-export interface IndexStats {
+  mounting: boolean;
+  mounted_since_ms: number | null;
+  status: DriveStatus;
+  latency_ms: number | null;
+  reliability_pct: number | null;
   files: number;
   folders: number;
   bytes: number;
-  multipart_files: number;
-  total_parts: number;
-  active_channels: number;
-  detached_channels: number;
-}
-
-export interface ChannelStorageStat {
-  folder: string;
-  title: string;
-  files: number;
-  bytes: number;
   parts: number;
-  detached: boolean;
+  channels: number;
+  trash_files: number;
+  trash_bytes: number;
+  active_uploads: number;
+  pending_uploads: number;
+  pending_bytes: number;
+  conflicts: number;
+  upload_bps: number;
+  download_bps: number;
+  probes: (number | null)[];
+  mode: string | null;
+  telegram_url: string | null;
+  channel_links: ChannelLink[];
+  last_backup_ms: number | null;
+  locked: boolean;
+  problem: string | null;
 }
 
-export interface ChatRef {
-  type: "selfchat" | "channel" | "chat" | "user";
+export interface QueueItem {
   id: string;
-  access_hash?: number | null;
-  title?: string | null;
-}
-
-export interface ChannelEntry {
+  drive_id: string;
+  drive_letter: string;
+  file_name: string;
   path: string;
-  title: string;
-  chat: ChatRef;
-  last_msg_id: number;
-  detached: boolean;
-  updated_at: number;
-}
-
-export interface FilePart {
-  msg_id: number;
-  size: number;
-  chat?: ChatRef | null;
-  owned: boolean;
-  encrypted: boolean;
-}
-
-export interface DriveNode {
-  path: string;
-  type: "dir" | "file";
-  size: number;
-  parts: FilePart[];
-  mtime: number;
-  ctime: number;
+  folder: string;
+  status: QueueStatus;
+  done_bytes: number;
+  total_bytes: number;
+  current_part: number;
+  total_parts: number;
+  speed_bps: number;
+  detail: string | null;
+  retry_at_ms: number | null;
 }
 
 export interface SpeedPoint {
@@ -123,163 +100,181 @@ export interface SpeedPoint {
   latency_ms: number;
 }
 
-export interface ActiveTransfer {
+export interface Transfer {
   id: string;
-  kind: "upload" | "download" | "forward";
+  drive_id: string;
+  kind: "upload" | "download";
   name: string;
   path: string;
   done_bytes: number;
   total_bytes: number;
-  current_part: number;
-  total_parts: number;
   speed_bps: number;
-  started_at_ms: number;
-  channel?: string | null;
-}
-
-export interface FailedTransfer {
-  id: string;
-  name: string;
-  path: string;
-  done_bytes: number;
-  total_bytes: number;
-  error: string;
-  at_ms: number;
 }
 
 export interface CompletedTransfer {
   id: string;
-  kind: "upload" | "download" | "forward";
+  drive_id: string;
+  kind: "upload" | "download";
   name: string;
+  path: string;
   total_bytes: number;
   parts: number;
   duration_ms: number;
   finished_at_ms: number;
-  channel?: string | null;
 }
 
-export interface TelemetrySnapshot {
+export interface Telemetry {
   upload_bps: number;
   download_bps: number;
-  latency_ms: number;
+  latency_ms: number | null;
   history: SpeedPoint[];
-  active: ActiveTransfer[];
-  failed: FailedTransfer[];
+  active: Transfer[];
   completed: CompletedTransfer[];
 }
 
-export interface FloodWaitState {
-  active_until_ms: number;
-  last_wait_seconds: number;
-  total_events: number;
-}
-
-export interface BannerNotice {
-  tone: "info" | "success" | "warning" | "danger";
-  title: string;
-  message: string;
-}
-
-export interface DriveProfile {
-  id: string;
-  letter: string;
-  label: string;
-  marker_tag: string;
-  color: "emerald" | "sky" | "amber" | "violet" | "rose";
-  account_id?: string | null;
-  mount_engine: MountEngineMode;
-  cache_enabled: boolean;
-  cache_size_gb: number;
-  part_size_mib: number;
-  encryption_enabled: boolean;
-  auto_mount: boolean;
-  created_at_ms: number;
-}
-
-export type QueueItemStatus =
-  | "uploading"
-  | "verifying"
-  | "conflict"
-  | "queued"
-  | "retrywait"
-  | "merged";
-
-export interface MergeQueueItem {
-  id: string;
-  drive_id: string;
-  drive_letter: string;
-  file_name: string;
-  path: string;
-  channel: string;
-  status: QueueItemStatus;
-  done_bytes: number;
-  total_bytes: number;
-  current_part: number;
-  total_parts: number;
-  speed_bps: number;
-  conflict_reason?: string | null;
-  updated_at_ms: number;
-}
-
-export interface DriveHealthSnapshot {
-  drive: DriveProfile;
-  mounted: boolean;
-  status: "healthy" | "syncing" | "degraded" | "idle" | "error";
-  latency_ms: number;
-  uptime_pct: number;
+export interface IndexStats {
   files: number;
   folders: number;
   bytes: number;
-  parts: number;
-  channels: number;
-  active_uploads: number;
-  conflicts: number;
-  upload_bps: number;
-  download_bps: number;
-  sparkline: number[];
-  mode: string;
+  total_parts: number;
+  active_channels: number;
+  trash_files: number;
+  trash_bytes: number;
 }
 
-export interface MediaCategoryStat {
+export interface MediaStat {
   id: string;
-  label: string;
   files: number;
   bytes: number;
-  chunks: number;
 }
 
-export interface EngineSnapshot {
-  config: AppConfig;
-  auth: AuthState;
-  mounter: MounterStatus;
-  free_letters: string[];
-  system_used_letters: string[];
-  webdav_port: number;
-  stats: IndexStats;
-  media_stats: MediaCategoryStat[];
-  channels: ChannelStorageStat[];
-  detached_channels: ChannelEntry[];
-  drives: DriveHealthSnapshot[];
-  merge_queue: MergeQueueItem[];
-  telemetry: TelemetrySnapshot;
-  flood_wait: FloodWaitState;
-  uptime_seconds: number;
-  reduced_motion: boolean;
-  data_dir: string;
-  last_sync_at_ms: number;
-  banner?: BannerNotice | null;
+export interface ChannelStat {
+  folder: string;
+  title: string;
+  files: number;
+  bytes: number;
+  parts: number;
+  detached: boolean;
+  url: string;
 }
 
-export interface DialogSummary {
+export interface ChatRef {
+  type: "selfchat" | "channel" | "chat" | "user";
+  id: string;
+  access_hash?: number;
+  title?: string;
+  account?: string;
+}
+
+export interface SyncChat {
   chat: ChatRef;
   title: string;
-  media_count_hint: number;
+  enabled: boolean;
+  synced_at: number;
+  imported_count: number;
+}
+
+export interface MountTools {
+  winfsp_installed: boolean;
+  rclone_available: boolean;
+}
+
+export interface LoginState {
+  step: "idle" | "qr" | "code" | "password";
+  qr_svg: string | null;
+  phone: string | null;
+  password_hint: string | null;
+  error: string | null;
+}
+
+export interface Snapshot {
+  config: AppConfig;
+  signed_in: boolean;
+  login: LoginState;
+  tools: MountTools;
+  used_letters: string[];
+  drives: DriveHealth[];
+  active_drive_id: string | null;
+  index_rev: number;
+  stats: IndexStats;
+  media: MediaStat[];
+  channels: ChannelStat[];
+  sync_chats: SyncChat[];
+  queue: QueueItem[];
+  telemetry: Telemetry;
+  flood_wait_seconds: number;
+  reduced_motion: boolean;
+  data_dir: string;
+  sandbox: boolean;
+  app_version: string;
+}
+
+export interface FileNode {
+  path: string;
+  type: "dir" | "file";
+  size: number;
+  mtime: number;
+  parts?: unknown[];
+  pending?: string;
+  trashed_from?: string;
+}
+
+export interface Dialog {
+  chat: ChatRef;
+  title: string;
   last_message_at: number;
+}
+
+export interface DiscoveredDrive {
+  tag: string;
+  suggested_label: string;
+  channels: ChatRef[];
+  account_id: string | null;
 }
 
 export interface CleanupReport {
   removed_namespaces: number;
   freed_bytes: number;
   kept_dirty: number;
-  skipped_uncertain: number;
+}
+
+export interface EngineEvent {
+  level: "info" | "success" | "warning" | "error";
+  message: string;
+  drive_id: string | null;
+}
+
+export interface NewDrive {
+  label: string;
+  letter: string;
+  color: string;
+  account_id?: string;
+  passphrase?: string;
+  mount_now: boolean;
+}
+
+export type DrivePatch = Partial<
+  Pick<
+    DriveProfile,
+    | "label"
+    | "letter"
+    | "color"
+    | "cache_enabled"
+    | "cache_size_gb"
+    | "part_size_mib"
+    | "mount_engine"
+    | "auto_mount"
+    | "encryption_enabled"
+  >
+> & { passphrase?: string };
+
+export type SettingsPatch = Partial<
+  Pick<AppConfig, "theme" | "start_on_login" | "check_updates" | "auto_sync_interval_min" | "max_concurrent_uploads">
+>;
+
+export interface UpdateInfo {
+  version: string;
+  /** False for the portable version, which the user replaces by hand. */
+  can_install: boolean;
+  url: string;
 }
