@@ -331,6 +331,8 @@ export function App() {
 
       <OnboardingWalkthrough
         open={tourOpen}
+        hasApiCredentials={snapshot.auth.has_api_credentials}
+        isSandbox={snapshot.mounter.sandbox_mode}
         onClose={() => setTourOpen(false)}
         onComplete={() => {
           void refresh();
@@ -339,6 +341,8 @@ export function App() {
 
       <AuthDialog
         open={authOpen}
+        hasApiCredentials={snapshot.auth.has_api_credentials}
+        isSandbox={snapshot.mounter.sandbox_mode}
         onClose={() => setAuthOpen(false)}
         onSignedIn={() => {
           notify("Connected to Telegram.");

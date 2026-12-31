@@ -51,6 +51,8 @@ optional = true
 
 [dependencies.grammers-session]
 version = "0.12"
+default-features = false
+features = ["serde"]
 optional = true
 
 [dependencies.grammers-mtsender]

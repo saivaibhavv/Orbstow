@@ -43,8 +43,10 @@ pub struct AuthState {
     pub user_name: Option<String>,
     pub phone: Option<String>,
     pub qr_svg: Option<String>,
+    pub password_hint: Option<String>,
     pub error: Option<String>,
     pub backend: String,
+    pub has_api_credentials: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +92,8 @@ pub struct DriveEngine {
     pub index: Arc<RwLock<IndexStore>>,
     pub storage: Arc<dyn StorageBackend>,
     memory_handle: Option<MemoryStorage>,
+    #[cfg(feature = "telegram")]
+    telegram_mgr: Option<Arc<crate::telegram::TelegramManager>>,
     pub folders: Arc<FolderCoordinator>,
     pub telemetry: Arc<Mutex<TelemetryStore>>,
     mounter: Arc<Mutex<Mounter>>,
@@ -150,15 +154,39 @@ impl DriveEngine {
         let loaded = idx.load();
         let _ = had_existing;
 
-        let mem = MemoryStorage::new();
-        if sandbox_mode {
+        #[cfg(feature = "telegram")]
+        let (storage, memory_handle, telegram_mgr): (
+            Arc<dyn StorageBackend>,
+            Option<MemoryStorage>,
+            Option<Arc<crate::telegram::TelegramManager>>,
+        ) = if sandbox_mode {
+            let mem = MemoryStorage::new();
             mem.seed_sandbox_dialogs();
             if !loaded {
                 seed_sandbox_index(&mut idx, &mem);
                 let _ = idx.save_now();
             }
-        }
-        let storage: Arc<dyn StorageBackend> = Arc::new(mem.clone());
+            (Arc::new(mem.clone()), Some(mem), None)
+        } else {
+            let mgr = Arc::new(crate::telegram::TelegramManager::new(
+                data_dir.join("telegram.session.json"),
+            ));
+            let real_storage = Arc::new(crate::telegram::TelegramStorage::new(Arc::clone(&mgr)));
+            (real_storage, None, Some(mgr))
+        };
+
+        #[cfg(not(feature = "telegram"))]
+        let (storage, memory_handle): (Arc<dyn StorageBackend>, Option<MemoryStorage>) = {
+            let mem = MemoryStorage::new();
+            if sandbox_mode {
+                mem.seed_sandbox_dialogs();
+                if !loaded {
+                    seed_sandbox_index(&mut idx, &mem);
+                    let _ = idx.save_now();
+                }
+            }
+            (Arc::new(mem.clone()), Some(mem))
+        };
 
         let index_arc = Arc::new(RwLock::new(idx));
         let folders = Arc::new(FolderCoordinator::new(index_arc.clone(), storage.clone()));
@@ -194,8 +222,16 @@ impl DriveEngine {
                 None
             },
             qr_svg: None,
+            password_hint: None,
             error: None,
             backend: storage.backend_name().to_string(),
+            has_api_credentials: sandbox_mode
+                || (cfg.api_id > 0
+                    && cfg
+                        .api_hash_secret
+                        .as_deref()
+                        .map(|s| s.len() >= 16)
+                        .unwrap_or(false)),
         };
 
         let mut initial_mounted = std::collections::HashSet::new();
@@ -216,7 +252,9 @@ impl DriveEngine {
             config: Arc::new(RwLock::new(cfg)),
             index: index_arc,
             storage,
-            memory_handle: Some(mem),
+            memory_handle,
+            #[cfg(feature = "telegram")]
+            telegram_mgr,
             folders,
             telemetry,
             mounter: Arc::new(Mutex::new(mounter)),
@@ -234,6 +272,42 @@ impl DriveEngine {
         };
 
         engine.start_webdav().await?;
+
+        // Attempt non-blocking session restore on launch in production mode
+        #[cfg(feature = "telegram")]
+        if !sandbox_mode {
+            if let Some(ref mgr) = engine.telegram_mgr {
+                let (api_id, api_hash) = {
+                    let c = engine.config.read().await;
+                    (c.api_id, c.api_hash_secret.clone().unwrap_or_default())
+                };
+                if api_id > 0 && api_hash.len() >= 16 && mgr.session_exists() {
+                    let mgr_c = Arc::clone(mgr);
+                    let auth_c = Arc::clone(&engine.auth);
+                    tokio::spawn(async move {
+                        match mgr_c.check_authorized(api_id, &api_hash).await {
+                            Ok(Some(user)) => {
+                                let mut a = auth_c.write().await;
+                                a.status = AuthStatus::SignedIn;
+                                a.user_name = Some(user.name);
+                                a.phone = user.phone;
+                                a.error = None;
+                            }
+                            Ok(None) => {
+                                let mut a = auth_c.write().await;
+                                a.status = AuthStatus::SignedOut;
+                            }
+                            Err(e) => {
+                                let mut a = auth_c.write().await;
+                                a.status = AuthStatus::Error;
+                                a.error = Some(e.to_string());
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
         Ok(engine)
     }
 
@@ -267,7 +341,11 @@ impl DriveEngine {
             cancel_tokens: Mutex::new(Default::default()),
             cancelled_paths: Mutex::new(Default::default()),
         });
-        let srv = RunningWebDav::start(cfg.webdav_port, state).await?;
+        let srv = match RunningWebDav::start(cfg.webdav_port, state.clone()).await {
+            Ok(s) => s,
+            Err(_) if cfg.webdav_port != 0 => RunningWebDav::start(0, state).await?,
+            Err(e) => return Err(e),
+        };
         let port = srv.port;
         *guard = Some(srv);
         self.emit("webdav", format!("Local WebDAV server ready on 127.0.0.1:{port}"));
@@ -363,18 +441,60 @@ impl DriveEngine {
                     drive: d.clone(),
                     mounted: is_mounted,
                     status: status.to_string(),
-                    latency_ms: tel.latency_ms.saturating_add((i as u64) * 7),
-                    uptime_pct: if conflicts > 0 { 96.8 } else if i == 1 { 99.6 } else { 99.9 },
-                    files: if i == 0 { stats.files } else if i == 1 { 24 } else { 11 },
-                    folders: if i == 0 { stats.folders } else if i == 1 { 6 } else { 3 },
-                    bytes: if i == 0 { stats.bytes } else if i == 1 { 8_420_000_000 } else { 19_600_000_000 },
-                    parts: if i == 0 { stats.total_parts } else if i == 1 { 19 } else { 14 },
-                    channels: if i == 0 { stats.active_channels } else if i == 1 { 3 } else { 2 },
+                    latency_ms: if self.sandbox_mode {
+                        tel.latency_ms.saturating_add((i as u64) * 7)
+                    } else {
+                        tel.latency_ms
+                    },
+                    uptime_pct: if self.sandbox_mode {
+                        if conflicts > 0 { 96.8 } else if i == 1 { 99.6 } else { 99.9 }
+                    } else if conflicts > 0 {
+                        95.0
+                    } else if is_mounted {
+                        100.0
+                    } else {
+                        0.0
+                    },
+                    files: if i == 0 {
+                        stats.files
+                    } else if self.sandbox_mode {
+                        if i == 1 { 24 } else { 11 }
+                    } else {
+                        0
+                    },
+                    folders: if i == 0 {
+                        stats.folders
+                    } else if self.sandbox_mode {
+                        if i == 1 { 6 } else { 3 }
+                    } else {
+                        0
+                    },
+                    bytes: if i == 0 {
+                        stats.bytes
+                    } else if self.sandbox_mode {
+                        if i == 1 { 8_420_000_000 } else { 19_600_000_000 }
+                    } else {
+                        0
+                    },
+                    parts: if i == 0 {
+                        stats.total_parts
+                    } else if self.sandbox_mode {
+                        if i == 1 { 19 } else { 14 }
+                    } else {
+                        0
+                    },
+                    channels: if i == 0 {
+                        stats.active_channels
+                    } else if self.sandbox_mode {
+                        if i == 1 { 3 } else { 2 }
+                    } else {
+                        0
+                    },
                     active_uploads,
                     conflicts,
-                    upload_bps: if is_mounted && active_uploads > 0 { tel.upload_bps / (i as u64 + 1) } else { 0 },
-                    download_bps: if is_mounted { tel.download_bps / (i as u64 + 2) } else { 0 },
-                    sparkline: tel.history.iter().map(|h| h.latency_ms.saturating_add((i as u64) * 5)).collect(),
+                    upload_bps: if is_mounted && active_uploads > 0 { tel.upload_bps } else { 0 },
+                    download_bps: if is_mounted { tel.download_bps } else { 0 },
+                    sparkline: tel.history.iter().map(|h| h.latency_ms).collect(),
                     mode: mounter_status.mode.clone().unwrap_or_else(|| "Ready".into()),
                 }
             })
@@ -639,13 +759,162 @@ impl DriveEngine {
         Ok(svg)
     }
 
-    /// Starts simulated or real login flow. In sandbox mode this never touches the network.
+    /// Starts or polls QR login. In production mode, calls Telegram MTProto `auth.exportLoginToken`.
     pub async fn start_qr_login(&self) -> TdResult<AuthState> {
-        let svg = self.generate_qr_svg("tg://login?token=telegramdrive-demo-qr")?;
+        #[cfg(feature = "telegram")]
+        if !self.sandbox_mode {
+            let Some(ref mgr) = self.telegram_mgr else {
+                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
+            };
+            let (api_id, api_hash) = {
+                let c = self.config.read().await;
+                (c.api_id, c.api_hash_secret.clone().unwrap_or_default())
+            };
+            if api_id <= 0 || api_hash.len() < 16 {
+                let msg = "Enter your Telegram api_id and api_hash (from my.telegram.org) before signing in.".to_string();
+                let mut a = self.auth.write().await;
+                a.status = AuthStatus::Error;
+                a.error = Some(msg.clone());
+                a.has_api_credentials = false;
+                return Err(TdError::AuthRequired(msg));
+            }
+            match mgr.poll_qr_login(api_id, &api_hash).await {
+                Ok(crate::telegram::QrPollOutcome::Pending { url, .. }) => {
+                    let svg = self.generate_qr_svg(&url)?;
+                    let mut a = self.auth.write().await;
+                    a.status = AuthStatus::QrPending;
+                    a.qr_svg = Some(svg);
+                    a.error = None;
+                    a.has_api_credentials = true;
+                    return Ok(a.clone());
+                }
+                Ok(crate::telegram::QrPollOutcome::SignedIn(user)) => {
+                    let mut a = self.auth.write().await;
+                    a.status = AuthStatus::SignedIn;
+                    a.user_name = Some(user.name);
+                    a.phone = user.phone;
+                    a.qr_svg = None;
+                    a.password_hint = None;
+                    a.error = None;
+                    a.has_api_credentials = true;
+                    return Ok(a.clone());
+                }
+                Err(e) => {
+                    let mut a = self.auth.write().await;
+                    a.status = AuthStatus::Error;
+                    a.error = Some(e.to_string());
+                    return Err(e);
+                }
+            }
+        }
+
+        let svg = self.generate_qr_svg("tg://login?token=telegramdrive-sandbox")?;
         let mut a = self.auth.write().await;
         a.status = AuthStatus::QrPending;
         a.qr_svg = Some(svg);
         a.error = None;
+        Ok(a.clone())
+    }
+
+    /// Requests a real Telegram OTP login code for `phone`.
+    pub async fn send_login_code(&self, phone: &str) -> TdResult<AuthState> {
+        #[cfg(feature = "telegram")]
+        if !self.sandbox_mode {
+            let Some(ref mgr) = self.telegram_mgr else {
+                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
+            };
+            let (api_id, api_hash) = {
+                let c = self.config.read().await;
+                (c.api_id, c.api_hash_secret.clone().unwrap_or_default())
+            };
+            mgr.send_login_code(api_id, &api_hash, phone).await?;
+            let mut a = self.auth.write().await;
+            a.status = AuthStatus::CodePending;
+            a.phone = Some(phone.trim().to_string());
+            a.error = None;
+            return Ok(a.clone());
+        }
+
+        let mut a = self.auth.write().await;
+        a.status = AuthStatus::CodePending;
+        a.phone = Some(phone.trim().to_string());
+        a.error = None;
+        Ok(a.clone())
+    }
+
+    /// Submits the OTP verification code to Telegram. Returns `AuthStatus::PasswordPending` if 2FA is enabled.
+    pub async fn verify_login_code(&self, code: &str) -> TdResult<AuthState> {
+        #[cfg(feature = "telegram")]
+        if !self.sandbox_mode {
+            let Some(ref mgr) = self.telegram_mgr else {
+                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
+            };
+            match mgr.verify_login_code(code).await? {
+                Ok(user) => {
+                    let mut a = self.auth.write().await;
+                    a.status = AuthStatus::SignedIn;
+                    a.user_name = Some(user.name);
+                    a.phone = user.phone;
+                    a.qr_svg = None;
+                    a.password_hint = None;
+                    a.error = None;
+                    return Ok(a.clone());
+                }
+                Err(hint) => {
+                    let mut a = self.auth.write().await;
+                    a.status = AuthStatus::PasswordPending;
+                    a.password_hint = hint;
+                    a.error = None;
+                    return Ok(a.clone());
+                }
+            }
+        }
+
+        self.complete_sandbox_login("Vaibhav").await
+    }
+
+    /// Submits the 2FA cloud password to complete Telegram sign-in.
+    pub async fn verify_2fa_password(&self, password: &str) -> TdResult<AuthState> {
+        #[cfg(feature = "telegram")]
+        if !self.sandbox_mode {
+            let Some(ref mgr) = self.telegram_mgr else {
+                return Err(TdError::AuthRequired("Telegram backend unavailable.".into()));
+            };
+            let user = mgr.verify_2fa_password(password).await?;
+            let mut a = self.auth.write().await;
+            a.status = AuthStatus::SignedIn;
+            a.user_name = Some(user.name);
+            a.phone = user.phone;
+            a.qr_svg = None;
+            a.password_hint = None;
+            a.error = None;
+            return Ok(a.clone());
+        }
+
+        self.complete_sandbox_login("Vaibhav").await
+    }
+
+    pub async fn save_api_credentials(&self, api_id: i32, api_hash: &str) -> TdResult<AuthState> {
+        if api_id <= 0 {
+            return Err(TdError::InvalidInput("api_id must be a positive number from my.telegram.org.".into()));
+        }
+        let hash = api_hash.trim();
+        if hash.len() < 16 {
+            return Err(TdError::InvalidInput("api_hash looks too short. Paste the full hash from my.telegram.org.".into()));
+        }
+        {
+            let mut c = self.config.write().await;
+            c.api_id = api_id;
+            c.api_hash_secret = Some(hash.to_string());
+            c.has_api_hash = true;
+            c.save(&self.config_path)?;
+        }
+        let mut a = self.auth.write().await;
+        a.has_api_credentials = true;
+        a.error = None;
+        if matches!(a.status, AuthStatus::Error) {
+            a.status = AuthStatus::SignedOut;
+        }
         Ok(a.clone())
     }
 
@@ -654,17 +923,25 @@ impl DriveEngine {
         a.status = AuthStatus::SignedIn;
         a.user_name = Some(user_name.to_string());
         a.qr_svg = None;
+        a.password_hint = None;
         a.error = None;
         Ok(a.clone())
     }
 
     pub async fn sign_out(&self) -> TdResult<AuthState> {
         let _ = self.unmount_drive().await;
+        #[cfg(feature = "telegram")]
+        if !self.sandbox_mode {
+            if let Some(ref mgr) = self.telegram_mgr {
+                let _ = mgr.sign_out().await;
+            }
+        }
         let mut a = self.auth.write().await;
         a.status = AuthStatus::SignedOut;
         a.user_name = None;
         a.phone = None;
         a.qr_svg = None;
+        a.password_hint = None;
         a.error = None;
         Ok(a.clone())
     }

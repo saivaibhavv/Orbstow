@@ -48,8 +48,10 @@ export interface AuthState {
   user_name?: string | null;
   phone?: string | null;
   qr_svg?: string | null;
+  password_hint?: string | null;
   error?: string | null;
   backend: string;
+  has_api_credentials: boolean;
 }
 
 export interface MounterStatus {

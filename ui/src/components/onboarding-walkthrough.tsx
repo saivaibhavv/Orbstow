@@ -89,35 +89,187 @@ export function OtpCodeInput({
   );
 }
 
-/** Shared reusable Telegram login panel: 1) QR code scan, 2) Phone -> OTP -> optional 2FA. */
+/** Shared reusable Telegram login panel: API key setup (if missing) + live QR scan + Phone/OTP/2FA. */
 export function TelegramLoginPanel({
+  hasApiCredentials = true,
+  isSandbox = false,
   onSignedIn,
 }: {
+  hasApiCredentials?: boolean;
+  isSandbox?: boolean;
   onSignedIn: () => void;
 }) {
+  const [needsKey, setNeedsKey] = useState(!hasApiCredentials && !isSandbox);
+  const [apiId, setApiId] = useState("");
+  const [apiHash, setApiHash] = useState("");
   const [method, setMethod] = useState<"qr" | "phone">("qr");
   const [qrSvg, setQrSvg] = useState<string | null>(null);
   const [phone, setPhone] = useState("+91 ");
   const [otpStep, setOtpStep] = useState<"phone" | "code" | "2fa">("phone");
   const [otp, setOtp] = useState("");
   const [password, setPassword] = useState("");
+  const [pwHint, setPwHint] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (method === "qr") {
-      void api.startQrLogin().then((s) => setQrSvg(s.qr_svg ?? null));
-    }
-  }, [method]);
+    setNeedsKey(!hasApiCredentials && !isSandbox);
+  }, [hasApiCredentials, isSandbox]);
 
-  const finishLogin = async () => {
+  // Poll live Telegram QR login token cleanly while QR tab is active
+  useEffect(() => {
+    if (needsKey || method !== "qr") return;
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      try {
+        const res = await api.startQrLogin();
+        if (cancelled) return;
+        setError(null);
+        if (res.status === "signedin") {
+          onSignedIn();
+          return;
+        }
+        setQrSvg(res.qr_svg ?? null);
+        if (!isSandbox) {
+          timer = window.setTimeout(() => void poll(), 2500);
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setError(String(e));
+        }
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [needsKey, method, isSandbox, onSignedIn]);
+
+  const handleSaveApi = async () => {
+    const parsedId = Number.parseInt(apiId.trim(), 10);
+    if (!Number.isFinite(parsedId) || parsedId <= 0) {
+      setError("Enter a valid numeric api_id from my.telegram.org.");
+      return;
+    }
+    if (apiHash.trim().length < 16) {
+      setError("Enter the full api_hash from my.telegram.org.");
+      return;
+    }
     setBusy(true);
+    setError(null);
     try {
-      await api.completeSandboxLogin("Vaibhav");
-      onSignedIn();
+      await api.saveApiCredentials(parsedId, apiHash.trim());
+      setNeedsKey(false);
+    } catch (e) {
+      setError(String(e));
     } finally {
       setBusy(false);
     }
   };
+
+  const handleSendCode = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.sendLoginCode(phone.trim());
+      setOtpStep("code");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyCode = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.verifyLoginCode(otp.trim());
+      if (res.status === "signedin") {
+        onSignedIn();
+      } else if (res.status === "passwordpending") {
+        setPwHint(res.password_hint ?? null);
+        setOtpStep("2fa");
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerify2fa = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.verify2faPassword(password);
+      if (res.status === "signedin") {
+        onSignedIn();
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (needsKey) {
+    return (
+      <div className="space-y-4 rounded-[14px] border border-border bg-field/60 p-5">
+        <div className="space-y-1">
+          <div className="text-[14px] font-semibold text-foreground">
+            Telegram API credentials required
+          </div>
+          <p className="text-[12px] leading-relaxed text-muted-foreground">
+            TelegramDrive connects directly to Telegram with your own app key. Create a free app at{" "}
+            <span className="font-mono text-foreground">my.telegram.org</span> → API development tools.
+          </p>
+        </div>
+
+        {error && (
+          <div role="alert" className="rounded-[10px] border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-600 dark:text-red-300">
+            {error}
+          </div>
+        )}
+
+        <div className="space-y-3">
+          <div className="space-y-1">
+            <label htmlFor="setup-api-id" className="text-[12px] font-medium text-foreground">
+              api_id
+            </label>
+            <Input
+              id="setup-api-id"
+              inputMode="numeric"
+              value={apiId}
+              onChange={(e) => setApiId(e.target.value)}
+              placeholder="e.g. 12345678"
+              autoFocus
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="setup-api-hash" className="text-[12px] font-medium text-foreground">
+              api_hash
+            </label>
+            <Input
+              id="setup-api-hash"
+              type="password"
+              value={apiHash}
+              onChange={(e) => setApiHash(e.target.value)}
+              placeholder="32-character hex hash"
+            />
+          </div>
+        </div>
+
+        <Button variant="primary" size="md" loading={busy} onClick={() => void handleSaveApi()} className="w-full">
+          Save & continue to login
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -128,6 +280,7 @@ export function TelegramLoginPanel({
           setMethod(v as "qr" | "phone");
           setOtpStep("phone");
           setOtp("");
+          setError(null);
         }}
         className="w-full"
         options={[
@@ -135,6 +288,12 @@ export function TelegramLoginPanel({
           { value: "phone", label: "Phone & OTP", icon: <Smartphone /> },
         ]}
       />
+
+      {error && (
+        <div role="alert" className="rounded-[10px] border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-600 dark:text-red-300">
+          {error}
+        </div>
+      )}
 
       {method === "qr" ? (
         <div className="flex flex-col items-center gap-3.5 rounded-[14px] border border-border bg-field/60 p-5 text-center">
@@ -144,19 +303,47 @@ export function TelegramLoginPanel({
               dangerouslySetInnerHTML={{ __html: qrSvg }}
             />
           ) : (
-            <div className="size-[196px] rounded-[12px] bg-muted" />
+            <div className="flex size-[196px] items-center justify-center rounded-[12px] bg-muted text-[12px] text-muted-foreground">
+              {error ? "Unavailable" : "Connecting…"}
+            </div>
           )}
           <div className="space-y-1">
             <div className="text-[13.5px] font-medium text-foreground">
               Scan with Telegram mobile
             </div>
             <p className="max-w-xs text-[12px] leading-relaxed text-muted-foreground">
-              Open Telegram → Settings → Devices → Link Desktop Device and scan this QR code.
+              Open Telegram → Settings → Devices → Link Desktop Device and scan this live code.
             </p>
           </div>
-          <Button variant="primary" size="md" loading={busy} onClick={() => void finishLogin()}>
-            Complete QR sign-in (sandbox)
-          </Button>
+          {isSandbox ? (
+            <Button
+              variant="primary"
+              size="md"
+              loading={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await api.completeSandboxLogin("Vaibhav");
+                  onSignedIn();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Simulate QR sign-in
+            </Button>
+          ) : (
+            <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground">
+              <span>Waiting for scan…</span>
+              <button
+                type="button"
+                onClick={() => setNeedsKey(true)}
+                className="cursor-pointer underline underline-offset-4 hover:text-foreground"
+              >
+                Change API key
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-4 rounded-[14px] border border-border bg-field/60 p-5">
@@ -180,8 +367,9 @@ export function TelegramLoginPanel({
               <Button
                 variant="primary"
                 size="md"
+                loading={busy}
                 disabled={phone.replace(/\D/g, "").length < 7}
-                onClick={() => setOtpStep("code")}
+                onClick={() => void handleSendCode()}
                 className="w-full"
               >
                 Send verification code
@@ -209,18 +397,11 @@ export function TelegramLoginPanel({
                   size="md"
                   loading={busy}
                   disabled={otp.length < 5}
-                  onClick={() => void finishLogin()}
+                  onClick={() => void handleVerifyCode()}
                 >
                   Verify & sign in
                 </Button>
               </div>
-              <button
-                type="button"
-                onClick={() => setOtpStep("2fa")}
-                className="w-full cursor-pointer text-center text-[11.5px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-              >
-                Account has two-step verification (2FA)?
-              </button>
             </>
           )}
 
@@ -230,6 +411,9 @@ export function TelegramLoginPanel({
                 <label htmlFor="tg-login-2fa" className="text-[12.5px] font-medium text-foreground">
                   Two-step verification password
                 </label>
+                {pwHint && (
+                  <p className="text-[11.5px] text-muted-foreground">Hint: {pwHint}</p>
+                )}
                 <Input
                   id="tg-login-2fa"
                   type="password"
@@ -248,7 +432,7 @@ export function TelegramLoginPanel({
                   size="md"
                   loading={busy}
                   disabled={!password.trim()}
-                  onClick={() => void finishLogin()}
+                  onClick={() => void handleVerify2fa()}
                 >
                   Unlock & sign in
                 </Button>
@@ -312,10 +496,14 @@ export const ONBOARDING_KEY = "td-onboarding-done";
 
 export function OnboardingWalkthrough({
   open,
+  hasApiCredentials = false,
+  isSandbox = false,
   onClose,
   onComplete,
 }: {
   open: boolean;
+  hasApiCredentials?: boolean;
+  isSandbox?: boolean;
   onClose: () => void;
   onComplete: () => void;
 }) {
@@ -410,7 +598,11 @@ export function OnboardingWalkthrough({
           </>
         ) : (
           <>
-            <TelegramLoginPanel onSignedIn={finish} />
+            <TelegramLoginPanel
+              hasApiCredentials={hasApiCredentials}
+              isSandbox={isSandbox}
+              onSignedIn={finish}
+            />
             <div className="flex items-center justify-between">
               <Button
                 variant="ghost"
@@ -420,9 +612,11 @@ export function OnboardingWalkthrough({
               >
                 Back
               </Button>
-              <Button variant="secondary" size="sm" icon={<Sparkles className="size-3.5" />} onClick={finish}>
-                Explore sandbox first
-              </Button>
+              {isSandbox && (
+                <Button variant="secondary" size="sm" icon={<Sparkles className="size-3.5" />} onClick={finish}>
+                  Continue
+                </Button>
+              )}
             </div>
           </>
         )}

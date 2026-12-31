@@ -189,8 +189,10 @@ const mockState: EngineSnapshot = {
     user_name: "Vaibhav",
     phone: "+91 ••••• •••42",
     qr_svg: null,
+    password_hint: null,
     error: null,
     backend: "Telegram MTProto (Sandbox)",
+    has_api_credentials: true,
   },
   mounter: {
     mounted: true,
@@ -683,6 +685,35 @@ export const api = {
     if (isTauriRuntime()) return invoke<AuthState>("start_qr_login");
     mockState.auth.status = "qrpending";
     mockState.auth.qr_svg = createMockQrSvg();
+    return structuredClone(mockState.auth);
+  },
+
+  async sendLoginCode(phone: string): Promise<AuthState> {
+    if (isTauriRuntime()) return invoke<AuthState>("send_login_code", { phone });
+    mockState.auth.status = "codepending";
+    mockState.auth.phone = phone;
+    return structuredClone(mockState.auth);
+  },
+
+  async verifyLoginCode(code: string): Promise<AuthState> {
+    if (isTauriRuntime()) return invoke<AuthState>("verify_login_code", { code });
+    mockState.auth.status = "signedin";
+    mockState.auth.user_name = "Vaibhav";
+    return structuredClone(mockState.auth);
+  },
+
+  async verify2faPassword(password: string): Promise<AuthState> {
+    if (isTauriRuntime()) return invoke<AuthState>("verify_2fa_password", { password });
+    mockState.auth.status = "signedin";
+    mockState.auth.user_name = "Vaibhav";
+    return structuredClone(mockState.auth);
+  },
+
+  async saveApiCredentials(api_id: number, api_hash: string): Promise<AuthState> {
+    if (isTauriRuntime()) return invoke<AuthState>("save_api_credentials", { apiId: api_id, apiHash: api_hash });
+    mockState.config.api_id = api_id;
+    mockState.config.has_api_hash = true;
+    mockState.auth.has_api_credentials = true;
     return structuredClone(mockState.auth);
   },
 

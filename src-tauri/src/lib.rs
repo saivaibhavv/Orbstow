@@ -149,6 +149,49 @@ async fn start_qr_login(state: State<'_, AppState>) -> Result<AuthState, String>
 }
 
 #[tauri::command]
+async fn send_login_code(state: State<'_, AppState>, phone: String) -> Result<AuthState, String> {
+    state
+        .engine
+        .send_login_code(&phone)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn verify_login_code(state: State<'_, AppState>, code: String) -> Result<AuthState, String> {
+    state
+        .engine
+        .verify_login_code(&code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn verify_2fa_password(
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<AuthState, String> {
+    state
+        .engine
+        .verify_2fa_password(&password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_api_credentials(
+    state: State<'_, AppState>,
+    api_id: i32,
+    api_hash: String,
+) -> Result<AuthState, String> {
+    state
+        .engine
+        .save_api_credentials(api_id, &api_hash)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn complete_sandbox_login(
     state: State<'_, AppState>,
     user_name: String,
@@ -356,6 +399,10 @@ pub fn run() {
             dismiss_failure,
             cleanup_cache,
             start_qr_login,
+            send_login_code,
+            verify_login_code,
+            verify_2fa_password,
+            save_api_credentials,
             complete_sandbox_login,
             sign_out,
             trigger_sandbox_flood_wait,
