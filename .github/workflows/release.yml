@@ -45,12 +45,11 @@ jobs:
           "VERSION=$v" >> $env:GITHUB_ENV
 
       - name: Test
-        shell: pwsh
+        shell: bash # stops at the first command that fails
         run: |
           npm --prefix ui ci
           npm --prefix ui run build
           cargo test --workspace --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Get rclone and WinFsp
         shell: pwsh
