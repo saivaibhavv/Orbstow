@@ -97,11 +97,11 @@ export function view(app: HTMLElement, first: Open, item: Item, near: Around, fr
       ...facts,
       ["Changed", moment(f.mtime)],
       ["Folder", f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : null],
-      ["Link ends", s.expires ? moment(s.expires) : "Never"],
+      ["Link ends", s.own ? null : s.expires ? moment(s.expires) : "Never"],
       ["Download", s.viewOnly ? "Not allowed" : null],
     ];
     const list = rows.filter((r) => r[1]).flatMap(([a, b]) => [h("dt", {}, a), h("dd", {}, b!)]);
-    side = h("aside", { class: "side", "aria-label": "Details" }, h("div", { class: "side-top" }, h("h2", {}, "Details"), tool("close", "Close", () => close())), h("p", { class: "full-name" }, last(f.path)), h("dl", {}, ...list), h("p", { class: "note" }, NOTE));
+    side = h("aside", { class: "side", "aria-label": "Details" }, h("div", { class: "side-top" }, h("h2", {}, "Details"), tool("close", "Close", () => close())), h("p", { class: "full-name" }, last(f.path)), h("dl", {}, ...list), s.own ? null : h("p", { class: "note" }, NOTE));
     app.append(side);
     side.querySelector("button")?.focus({ preventScroll: true });
   };

@@ -1,5 +1,6 @@
 interface Env {
   GATE: DurableObjectNamespace<import("./gate").Gate>;
+  FILES: DurableObjectNamespace<import("./files").Files>;
   PIPE: DurableObjectNamespace<import("./pipe").Pipe>;
   ASSETS: Fetcher;
   LIMIT: RateLimit;

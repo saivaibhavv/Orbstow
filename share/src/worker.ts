@@ -1,39 +1,25 @@
-// The share service: /s/<token> is the page of a link, /api is for the app.
+// The share service: /s/<token> is the page of a link, / the one with all files of the user, /api is for the app.
+import { unwrap } from "./front";
 import type { How, Who } from "./gate";
-import { baseName, disposition, parseRange, same, typeOf } from "./http";
-import type { Wanted } from "./pipe";
+import { same } from "./http";
+import { cookie, empty, json, patiently, pipe, pipes, SAFE, sendFile, sendZip } from "./send";
+import { visitor } from "./tries";
 import type { LinkInput, Progress } from "./types";
 import { factsOf, isId, newId } from "./visitors";
-import { zipSize } from "./zip";
+import { cleanWeb, files, web, webApi } from "./web";
 
+export { Files } from "./files";
 export { Gate } from "./gate";
 export { Pipe } from "./pipe";
 
 /** Raised with every change that the app has to know about. */
 const VERSION = 1;
-const PIPES = 4;
 const PAIR_MAX = 500_000;
 const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
 
+/** Every refusal names a time. One without comes from Cloudflare: the free requests of the day are used up. */
+const SOON = { "retry-after": "60" };
 const gate = (env: Env) => env.GATE.get(env.GATE.idFromName("gate"));
-
-function pipe(env: Env, token: string) {
-  let n = 0;
-  for (const c of token) n = (n * 31 + c.charCodeAt(0)) >>> 0;
-  return env.PIPE.get(env.PIPE.idFromName(`pipe-${n % PIPES}`));
-}
-
-const SAFE = { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex, nofollow" };
-const json = (data: unknown, init: ResponseInit = {}) =>
-  Response.json(data, { ...init, headers: { ...SAFE, "cache-control": "no-store", ...(init.headers as Record<string, string>) } });
-const empty = (status: number, headers: Record<string, string> = {}) => new Response(null, { status, headers: { ...SAFE, ...headers } });
-
-const cookie = (req: Request, name: string) =>
-  req.headers
-    .get("cookie")
-    ?.split(/;\s*/)
-    .find((c) => c.startsWith(`${name}=`))
-    ?.slice(name.length + 1);
 
 /** Two marks that only this link gets: one for the visit, one to know the browser again. */
 function whoOf(req: Request, token: string): Who {
@@ -46,7 +32,9 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, path: string[]
   if (!(await same(key, env.KEY))) return empty(404);
   const [what, token] = path;
   const g = gate(env);
-  if (what === "state" && req.method === "GET") return json({ version: VERSION, bot: JSON.parse(env.ACCESS).username, links: await g.list() });
+  if (what === "web") return webApi(req, env, path.slice(1));
+  if (what === "live") return req.headers.get("upgrade") === "websocket" ? g.fetch(new Request("https://gate/pc", req)) : empty(426, { upgrade: "websocket" });
+  if (what === "state" && req.method === "GET") return json({ version: VERSION, bot: JSON.parse(env.ACCESS).username, links: await g.list(), name: await g.ownName(), web: { on: await files(env).isOn() } });
   if (what === "used" && req.method === "GET") return json(await g.used());
   if (what === "check" && req.method === "GET") {
     try {
@@ -56,8 +44,13 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, path: string[]
       return json({ ok: false, why: (e as Error).message });
     }
   }
+  if (what === "name" && req.method === "PUT") {
+    const { name } = await req.json<{ name?: string | null }>();
+    if (name !== null && !/^[a-z0-9-]{1,63}$/.test(String(name))) return empty(400);
+    return await g.setOwnName(name ?? null), empty(204);
+  }
   if (what === "owner" && req.method === "GET") return json({ setup: await g.setup() });
-  if (what === "owner" && req.method === "DELETE") return await g.forgetOwner(), empty(204);
+  if (what === "owner" && req.method === "DELETE") return await Promise.all([g.forgetOwner(), files(env).turnOff()]), empty(204);
   if (what === "owner" && req.method === "PUT") {
     const { chat, setup, replaces } = await req.json<{ chat?: number; setup?: string; replaces?: string | null }>();
     if (!Number.isSafeInteger(chat) || typeof setup !== "string" || setup.length > PAIR_MAX) return empty(400);
@@ -99,15 +92,20 @@ async function bot(env: Env, method: string, data: object): Promise<boolean> {
   return !!r?.ok;
 }
 
+async function tellOwner(env: Env, text: string) {
+  const chat = await gate(env).ownerChat();
+  if (chat) await bot(env, "sendMessage", { chat_id: chat, text });
+}
+
 /** Signs in another PC with a code that the bot sends to the owner's own chat. */
 async function login(req: Request, env: Env): Promise<Response> {
-  const who = req.headers.get("cf-connecting-ip") ?? "";
-  if (!(await env.LIMIT.limit({ key: `${who} login` })).success) return empty(429);
+  const who = visitor(req);
+  if (!(await env.LIMIT.limit({ key: `${who} login` })).success) return empty(429, SOON);
   const g = gate(env);
   if (req.method === "POST") {
     const c = await g.newCode();
     if (c === "nobody") return empty(404);
-    if (c === "too-many") return empty(429);
+    if (c === "too-many") return empty(429, { "retry-after": "600" });
     const { city, country } = (req.cf ?? {}) as Partial<IncomingRequestCfProperties>;
     const place = [city, country].filter(Boolean).join(", ");
     const text = [
@@ -127,8 +125,8 @@ async function login(req: Request, env: Env): Promise<Response> {
 
 /** For a PC that is not signed in yet. It knows the room only if it knows the code. */
 async function pair(req: Request, env: Env, room: string): Promise<Response> {
-  const who = req.headers.get("cf-connecting-ip") ?? "";
-  if (!(await env.LIMIT.limit({ key: `${who} pair` })).success) return empty(429);
+  const who = visitor(req);
+  if (!(await env.LIMIT.limit({ key: `${who} pair` })).success) return empty(429, SOON);
   if (req.method === "GET") {
     const p = await gate(env).pair(room);
     return p ? json({ offer: p.offer }) : empty(404);
@@ -141,15 +139,16 @@ async function pair(req: Request, env: Env, room: string): Promise<Response> {
   return empty(405);
 }
 
-async function page(req: Request, env: Env, token: string): Promise<Response> {
-  const [html, title] = await Promise.all([env.ASSETS.fetch(new URL("/view", req.url)), gate(env).title(token)]);
+/** The page of a link, or with all files of the user when there is no link. */
+async function page(req: Request, env: Env, token: string | null): Promise<Response> {
+  const [html, title] = await Promise.all([env.ASSETS.fetch(new URL(token ? "/view" : "/home", req.url)), token ? gate(env).title(token) : null]);
   const headers = {
     ...SAFE,
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     // Scripts only from here. Media may come from memory, where the player puts converted video.
     "content-security-policy":
-      `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob: ${new URL(req.url).origin.replace(/^http/, "ws")}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,
+      `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob: ${new URL(req.url).origin.replace(/^http/, "ws")}; form-action ${token ? "'none'" : "'self'"}; base-uri 'none'; frame-ancestors 'none'`,
   };
   const res = new Response(html.body, { headers });
   if (!title) return res;
@@ -175,46 +174,8 @@ async function file(req: Request, env: Env, token: string, path: string | null, 
   if ("refused" in a) return empty(a.refused === "password" ? 401 : a.refused === "view-only" ? 403 : 404);
 
   const to = pipe(env, token);
-  const fetchBody = (w: Wanted) => to.fetch("https://pipe/", { method: "POST", body: JSON.stringify(w), signal: req.signal });
-  const common = { ...SAFE, "cache-control": "private, no-cache", "content-security-policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'" };
-
-  if (path === null) {
-    const size = zipSize(a.items);
-    const headers = { ...common, "content-type": "application/zip", "content-length": String(size), "content-disposition": disposition("attachment", `${a.name}.zip`) };
-    if (req.method === "HEAD") return new Response(null, { headers });
-    const { body } = await fetchBody({ zip: a.items });
-    return new Response(body!.pipeThrough(new FixedLengthStream(size)), { headers });
-  }
-
-  const found = a.items[0]!;
-  const play = !wantsDownload && url.searchParams.has("play") ? found.playable : undefined;
-  const item = { ...found, ...play };
-  const type = play ? "video/mp4" : typeOf(path);
-  const inline = !wantsDownload && type !== "application/octet-stream";
-  // Names every part: a download that goes on must never mix two versions of a large file.
-  const mark = new TextEncoder().encode(JSON.stringify([item.size, item.parts.map((p) => [p.c, p.m])]));
-  const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", mark), 0, 16);
-  const etag = `"${[...sum].map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
-  const headers: Record<string, string> = {
-    ...common,
-    "content-type": type,
-    "content-disposition": disposition(inline ? "inline" : "attachment", baseName(path)),
-    "last-modified": new Date(item.mtime).toUTCString(),
-    etag,
-  };
-  if (!a.limited) headers["accept-ranges"] = "bytes";
-  if (how === "view" && req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
-  const ifRange = req.headers.get("if-range");
-  const range = a.limited || (ifRange && ifRange !== etag) ? null : parseRange(asked, item.size);
-  if (range === "bad") return empty(416, { "content-range": `bytes */${item.size}` });
-  const { start, end } = range ?? { start: 0, end: item.size };
-  headers["content-length"] = String(end - start);
-  if (range) headers["content-range"] = `bytes ${start}-${end - 1}/${item.size}`;
-  const status = range ? 206 : 200;
-  if (req.method === "HEAD" || start === end) return new Response(null, { status, headers });
-  const got = await fetchBody({ parts: item.parts, start, end });
-  if (!got.ok) return empty(502);
-  return new Response(got.body!.pipeThrough(new FixedLengthStream(end - start)), { status, headers });
+  if (path === null) return sendZip(req, to, a.items, a.name);
+  return sendFile(req, to, { ...a.items[0]!, path }, { download: wantsDownload, limited: a.limited, play: !wantsDownload && url.searchParams.has("play") });
 }
 
 async function link(req: Request, env: Env, token: string, rest: string, url: URL): Promise<Response> {
@@ -230,13 +191,13 @@ async function link(req: Request, env: Env, token: string, rest: string, url: UR
     }
     return file(req, env, token, path, url);
   }
-  const who = req.headers.get("cf-connecting-ip") ?? "";
+  const who = visitor(req);
   if (rest === "live") {
     if (req.headers.get("upgrade") !== "websocket") return empty(426, { upgrade: "websocket" });
     if (req.headers.get("origin") !== url.origin) return empty(403);
-    return (await env.LIMIT.limit({ key: `${who} live` })).success ? gate(env).fetch(req) : empty(429);
+    return (await env.LIMIT.limit({ key: `${who} live` })).success ? gate(env).fetch(req) : empty(429, SOON);
   }
-  if (!(await env.LIMIT.limit({ key: `${who} ${token}` })).success) return json({ state: "password", wait: 60 }, { status: 429 });
+  if (!(await env.LIMIT.limit({ key: `${who} ${token}` })).success) return json({ state: "password", wait: 60 }, { status: 429, headers: SOON });
   if (rest === "info" && req.method === "GET") {
     const who = whoOf(req, token);
     const shown = await gate(env).show(token, cookie(req, `p_${token}`), who);
@@ -257,17 +218,30 @@ async function link(req: Request, env: Env, token: string, rest: string, url: UR
   return empty(404);
 }
 
+async function answer(asked: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const through = await unwrap(asked, env);
+  const req = through ?? asked;
+  const url = new URL(req.url);
+  const [, first, second, ...rest] = url.pathname.split("/");
+  // Asked before a name leads here, and to see whether it does.
+  if (first === "name-check" && second === undefined) return empty(through ? 204 : 404);
+  if (first === "api") return api(req, env, ctx, [second ?? "", ...rest]);
+  if (first === "s" && second && TOKEN.test(second)) return link(req, env, second, rest.join("/"), url);
+  if (first === "web") return web(req, env, ctx, url, (text) => tellOwner(env, text));
+  if (first === "" && (req.method === "GET" || req.method === "HEAD")) return page(req, env, null);
+  if (first === "pair" && second && TOKEN.test(second) && !rest.length) return pair(req, env, second);
+  if (first === "login" && second === undefined) return login(req, env);
+  return env.ASSETS.fetch(req);
+}
+
+/** Everything to do with the files of a link can count as a download. */
+const isCounted = (req: Request) => /^\/s\/[^/]+\/(f\/|zip$)/.test(new URL(req.url).pathname);
+
 export default {
-  async fetch(req, env, ctx) {
-    const url = new URL(req.url);
-    const [, first, second, ...rest] = url.pathname.split("/");
-    if (first === "api") return api(req, env, ctx, [second ?? "", ...rest]);
-    if (first === "s" && second && TOKEN.test(second)) return link(req, env, second, rest.join("/"), url);
-    if (first === "pair" && second && TOKEN.test(second) && !rest.length) return pair(req, env, second);
-    if (first === "login" && second === undefined) return login(req, env);
-    return env.ASSETS.fetch(req);
-  },
+  fetch: (req, env, ctx) => patiently(req, () => answer(req, env, ctx), isCounted(req)),
   async scheduled(_event, env) {
     await gate(env).clean();
+    await cleanWeb(env);
+    await Promise.all(pipes(env).map((p) => p.forget()));
   },
 } satisfies ExportedHandler<Env>;

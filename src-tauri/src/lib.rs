@@ -224,6 +224,14 @@ async fn push_snapshots(app: AppHandle, engine: Arc<DriveEngine>) {
     }
 }
 
+/// Lets open lists of links and visits look again as soon as the sharing service reports something.
+async fn push_news(app: AppHandle, engine: Arc<DriveEngine>) {
+    let mut news = engine.service_news();
+    while news.changed().await.is_ok() {
+        let _ = app.emit("service-news", ());
+    }
+}
+
 /// Shows events in the window, or as a Windows notification when it is closed.
 async fn push_events(app: AppHandle, engine: Arc<DriveEngine>) {
     let mut events = engine.subscribe();
@@ -301,6 +309,7 @@ pub fn run() {
             tray::create(&handle)?;
             app.manage(updates::Updates::default());
             tauri::async_runtime::spawn(push_events(handle.clone(), engine.clone()));
+            tauri::async_runtime::spawn(push_news(handle.clone(), engine.clone()));
             tauri::async_runtime::spawn(push_snapshots(handle.clone(), engine.clone()));
             let starting = handle.clone();
             tauri::async_runtime::spawn(async move {

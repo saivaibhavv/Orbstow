@@ -5,6 +5,7 @@ import { BottomNav, BottomNavItem } from "@/knowns/ui/bottom-nav";
 import { StatusDot, type StatusDotTone } from "@/knowns/ui/status-dot";
 import { useNav, type Page } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
+import { waitFor } from "@/lib/format";
 import { Logo } from "./logo";
 import { QuickActions } from "./quick-actions";
 import { UpdateNotice } from "./update-notice";
@@ -30,7 +31,7 @@ function Connection() {
   ];
   const [tone, text]: [StatusDotTone, string] =
     wait > 0
-      ? ["warning", `Telegram asks to wait ${wait} s`]
+      ? ["warning", `Telegram asks to wait ${waitFor(wait)}`]
       : latency === undefined
         ? ["neutral", "Signed in"]
         : latency === null
@@ -89,8 +90,8 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <main ref={main} className="min-w-0 flex-1 scroll-pt-4 scroll-pb-[calc(96px+var(--upload-panel,0px))] overflow-y-auto [scrollbar-gutter:stable]">
-        <div className="mx-auto max-w-[1040px] px-4 pt-5 pb-[calc(112px+var(--upload-panel,0px))] sm:px-7 md:pt-7">
+      <main ref={main} className="min-w-0 flex-1 scroll-pt-4 scroll-pb-[min(calc(96px+var(--upload-panel,0px)),35vh)] overflow-y-auto [scrollbar-gutter:stable]">
+        <div className="mx-auto max-w-[1040px] px-4 pt-5 pb-[calc(156px+var(--upload-panel,0px))] sm:px-7 md:pt-7 md:pb-[calc(112px+var(--upload-panel,0px))]">
           <UpdateNotice />
           {children}
         </div>

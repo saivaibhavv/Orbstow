@@ -22,7 +22,7 @@ use crate::util::now_ms;
 const LOOK_AGAIN_MS: i64 = 15 * 60_000;
 const SETTINGS_TRIES: u32 = 10;
 /// Drives of `examples/live_check.rs`, which exist for a few minutes only.
-const TEST_TAG: &str = "#td-td-test-";
+pub(crate) const TEST_TAG: &str = "#td-td-test-";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

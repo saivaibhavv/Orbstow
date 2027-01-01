@@ -12,6 +12,8 @@ import { Switch } from "@/knowns/ui/switch";
 import { api, ApiError, messageOf } from "@/lib/api";
 import { refresh, useSnap } from "@/lib/store";
 import { Row, useAction, useConfirm } from "./common";
+import { AddressRow } from "./address";
+import { WebPage } from "./web-page";
 
 // Cloudflare fills in its form: only what the service needs.
 const TOKEN_PAGE = `https://dash.cloudflare.com/profile/api-tokens?${new URLSearchParams({
@@ -222,49 +224,60 @@ export function SharingSettings() {
     if (ok) await run("off", api.disconnectSharing);
   };
   return (
-    <Card className="divide-y overflow-hidden">
-      <Row
-        icon={<Link2 />}
-        title="Your links"
-        description={
-          <span data-selectable className="break-all">
-            {sharing.url?.replace("https://", "")}
-          </span>
-        }
-        control={
-          <Badge tone="success" dot>
-            On
-          </Badge>
-        }
-      />
-      <Row
-        icon={<Cloud />}
-        title="Cloudflare"
-        description={
-          sharing.managed
-            ? "New versions of the service are installed together with the app."
-            : "Connect it here too, and this PC keeps the service up to date."
-        }
-        control={
-          <Button size="md" variant="secondary" onClick={() => setCloudflare(true)}>
-            {sharing.managed ? "New token" : "Connect"}
-          </Button>
-        }
-      />
-      <RightClick />
-      <Row
-        icon={<Unplug />}
-        title="This PC"
-        description="Without it, links cannot be made or changed here."
-        control={
-          <Button size="md" variant="secondary" loading={busy === "off"} onClick={() => void off()}>
-            Disconnect
-          </Button>
-        }
-      />
-      <Dialog open={cloudflare} onOpenChange={() => setCloudflare(false)} size="sm" title="Connect Cloudflare" bodyClassName="px-5 pt-3 pb-6" sheet>
-        {cloudflare && <SharingForm managed onDone={() => setCloudflare(false)} />}
-      </Dialog>
-    </Card>
+    <div className="grid gap-5">
+      <Card className="divide-y overflow-hidden">
+        <AddressRow />
+        <Row
+          icon={<Link2 />}
+          title="Your links"
+          description={sharing.trouble ? "This PC cannot update them at the moment." : "People can open them."}
+          control={
+            sharing.trouble ? (
+              <Badge tone="warning" dot>
+                Not reached
+              </Badge>
+            ) : (
+              <Badge tone="success" dot>
+                On
+              </Badge>
+            )
+          }
+        />
+        {sharing.trouble && (
+          <div className="px-5 py-3.5">
+            <Alert tone="warning">{sharing.trouble}</Alert>
+          </div>
+        )}
+        <Row
+          icon={<Cloud />}
+          title="Cloudflare"
+          description={
+            sharing.managed
+              ? "New versions of the service are installed together with the app."
+              : "Connect it here too, and this PC keeps the service up to date."
+          }
+          control={
+            <Button size="md" variant="secondary" onClick={() => setCloudflare(true)}>
+              {sharing.managed ? "New token" : "Connect"}
+            </Button>
+          }
+        />
+        <RightClick />
+        <Row
+          icon={<Unplug />}
+          title="This PC"
+          description="Without it, links cannot be made or changed here."
+          control={
+            <Button size="md" variant="secondary" loading={busy === "off"} onClick={() => void off()}>
+              Disconnect
+            </Button>
+          }
+        />
+        <Dialog open={cloudflare} onOpenChange={() => setCloudflare(false)} size="sm" title="Connect Cloudflare" bodyClassName="px-5 pt-3 pb-6" sheet>
+          {cloudflare && <SharingForm managed onDone={() => setCloudflare(false)} />}
+        </Dialog>
+      </Card>
+      <WebPage />
+    </div>
   );
 }

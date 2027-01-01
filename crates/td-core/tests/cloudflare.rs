@@ -51,6 +51,14 @@ async fn answer(State(f): State<Fake>, req: Request) -> Response {
             Some(tag) => json!([{ "id": "svc", "migration_tag": tag }]),
             None => json!([{ "id": "something-else" }]),
         }),
+        (&Method::GET, p) if p.starts_with("/accounts/acc/workers/subdomains/") => {
+            let (code, status) = match p.ends_with("/free-name") {
+                true => (10032, StatusCode::NOT_FOUND),
+                false => (10031, StatusCode::FORBIDDEN),
+            };
+            let text = json!({ "success": false, "errors": [{ "code": code, "message": "x" }] });
+            (status, Json(text)).into_response()
+        }
         (_, p) if p.ends_with("/assets-upload-session") => ok(json!({ "jwt": "files", "buckets": [["h1"], ["h2"]] })),
         (&Method::PUT, "/accounts/acc/workers/scripts/svc") => {
             *f.installed.lock().unwrap() = Some("v1".into());

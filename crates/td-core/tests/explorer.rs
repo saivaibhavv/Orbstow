@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -132,13 +133,23 @@ async fn windows_programs_can_work_on_the_drive() {
             .set_len(7)
             .unwrap();
         assert_eq!(fs::read_to_string(&doc).unwrap(), "version");
-
-        fs::remove_dir_all(&docs).unwrap();
-        assert!(!docs.exists());
     })
     .await;
     until("the last save", Duration::from_secs(20), async || {
         in_engine(&e, &id, "/report.docx").await == Some(7) && e.pending_uploads().await.0 == 0
+    })
+    .await;
+    // Only stored files: one that is deleted during its first upload comes back (rclone issue 10251).
+    until("all files", Duration::from_secs(20), async || {
+        let all = e.list_folder(Some(&id), "/Документы & Fotos #1 100%").await.unwrap();
+        all.len() == 6 && all.iter().all(|n| n.size > 0 || n.name() == "empty.txt")
+    })
+    .await;
+    let docs = root.join("Документы & Fotos #1 100%");
+    tokio::time::sleep(Duration::from_secs(1)).await; // rclone hears that they were stored
+    blocking(move || {
+        fs::remove_dir_all(&docs).unwrap();
+        assert!(!docs.exists());
     })
     .await;
     assert_eq!(in_engine(&e, &id, "/Renamed/deep/er/moved.txt").await, Some(9));
@@ -282,6 +293,30 @@ async fn several_drives_renames_letters_and_crashes() {
     assert!(!root_a2.exists() && !root_b.exists());
 }
 
+/// Looks at a folder again and again until it is dropped, also when the test fails.
+struct Looks(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+
+impl Looks {
+    fn at(dir: std::path::PathBuf) -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let stop = over.clone();
+        let t = std::thread::spawn(move || {
+            while !stop.load(Relaxed) {
+                let _ = fs::read_dir(&dir).map(|all| all.count());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self(over, Some(t))
+    }
+}
+
+impl Drop for Looks {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+        let _ = self.1.take().map(std::thread::JoinHandle::join);
+    }
+}
+
 /// Files that rclone could not hand over before the app ended must arrive after the next start.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "mounts real drive letters"]
@@ -309,13 +344,44 @@ async fn unsaved_files_arrive_after_a_restart() {
     drop(e);
 
     let e = reopened(d.path()).await;
+    // Explorer lists the drive as soon as the letter is there, which is before the file was handed over.
+    let looks = Looks::at(root.clone());
     e.mount(&id).await.unwrap();
     until("the file", Duration::from_secs(30), async || {
         in_engine(&e, &id, "/open.bin").await == Some(3 << 20)
     })
     .await;
     let read = blocking(move || fs::read(root.join("open.bin")).unwrap()).await;
-    assert!(read == data);
+    drop(looks);
+    let differs = read.iter().zip(&data).position(|(a, b)| a != b);
+    assert!(read == data, "{} bytes, the first wrong one at {differs:?}", read.len());
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts real drive letters"]
+async fn a_drive_comes_back_as_it_was_left() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, id, root) = mounted(d.path(), "TD Back", &free_letters()[0]).await;
+    e.shutdown().await;
+    drop(e);
+    assert!(!root.exists());
+
+    // As after an update, without being asked.
+    let e = reopened(d.path()).await;
+    e.start();
+    until("the drive", Duration::from_secs(60), async || e.is_mounted(&id).await).await;
+    e.unmount(&id).await.unwrap();
+    e.shutdown().await;
+    drop(e);
+
+    let e = reopened(d.path()).await;
+    e.start();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !e.is_mounted(&id).await && !root.exists(),
+        "the user had disconnected it"
+    );
     e.shutdown().await;
 }
 
@@ -525,4 +591,96 @@ async fn unreadable_files_give_an_error_soon() {
     };
     assert!(got == data[1..], "readable again with a connection");
     e.shutdown().await;
+}
+
+/// Windows allows it. rclone sees two names there, and would delete the "other" file first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts real drive letters"]
+async fn only_the_case_of_a_name_can_change() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, id, root) = mounted(d.path(), "TD Case", &free_letters()[0]).await;
+    let r = root.clone();
+    blocking(move || {
+        fs::create_dir(r.join("holiday")).unwrap();
+        fs::write(r.join("holiday\\photo.jpg"), "picture").unwrap();
+        fs::write(r.join("report.txt"), "numbers").unwrap();
+    })
+    .await;
+    for path in ["/holiday/photo.jpg", "/report.txt"] {
+        until("the files", Duration::from_secs(20), async || {
+            in_engine(&e, &id, path).await == Some(7)
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await; // rclone hears that it was stored
+    let r = root.clone();
+    blocking(move || {
+        fs::rename(r.join("report.txt"), r.join("Report.txt")).unwrap();
+        // Like Explorer. `fs::rename` asks to replace the target, which Windows refuses for folders.
+        let ren = std::process::Command::new("cmd")
+            .args(["/c", "ren", r.join("holiday").to_str().unwrap(), "Holiday"])
+            .output()
+            .unwrap();
+        assert!(ren.status.success(), "{}", String::from_utf8_lossy(&ren.stderr));
+        fs::rename(r.join("Holiday\\photo.jpg"), r.join("Holiday\\PHOTO.JPG")).unwrap();
+        assert_eq!(fs::read_to_string(r.join("Report.txt")).unwrap(), "numbers");
+        assert_eq!(fs::read_to_string(r.join("Holiday\\PHOTO.JPG")).unwrap(), "picture");
+    })
+    .await;
+    let names = async |folder| {
+        let all = e.list_folder(Some(&id), folder).await.unwrap();
+        all.iter().map(|n| n.name()).collect::<Vec<_>>()
+    };
+    assert_eq!(names("/").await, ["Holiday", "Report.txt"]);
+    assert_eq!(names("/Holiday").await, ["PHOTO.JPG"]);
+    let rt = e.runtime(Some(&id)).await.unwrap();
+    assert!(
+        rt.index.read().await.get("/.Trash/report.txt").is_none(),
+        "nothing was deleted"
+    );
+    e.shutdown().await;
+}
+
+/// Programs save under another name and rename right away. A second later the file is just being handed over.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts real drive letters"]
+async fn a_file_can_be_renamed_while_it_is_handed_over() {
+    let d = tempfile::tempdir().unwrap();
+    let (e, _, root) = mounted(d.path(), "TD Rename", &free_letters()[0]).await;
+    let r = root.clone();
+    let bad = blocking(move || {
+        let jobs = (0..60u64).map(|i| {
+            let r = r.clone();
+            std::thread::spawn(move || {
+                let (from, to) = (r.join(format!("new {i}.tmp")), r.join(format!("new {i}.txt")));
+                let data = noise(1000 + i as usize * 20_000);
+                fs::write(&from, &data).unwrap();
+                std::thread::sleep(Duration::from_millis(700 + i * 15));
+                match fs::rename(&from, &to) {
+                    Err(e) => Some(format!("{i}: rename: {e}")),
+                    Ok(()) => match fs::read(&to) {
+                        Err(e) => Some(format!("{i}: read: {e}")),
+                        Ok(b) => (b != data).then(|| format!("{i}: {} bytes instead of {}", b.len(), data.len())),
+                    },
+                }
+            })
+        });
+        let jobs: Vec<_> = jobs.collect();
+        jobs.into_iter().filter_map(|j| j.join().unwrap()).collect::<Vec<_>>()
+    })
+    .await;
+    for f in walk(d.path())
+        .iter()
+        .filter(|f| f.extension().is_some_and(|x| x == "log"))
+    {
+        println!("{}: {}", f.display(), fs::read_to_string(f).unwrap_or_default());
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    e.shutdown().await;
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let Ok(all) = fs::read_dir(dir) else { return vec![] };
+    let all = all.flatten().map(|e| e.path());
+    all.flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] }).collect()
 }

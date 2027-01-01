@@ -13,7 +13,7 @@ use td_core::index::{ChatRef, Node};
 use td_core::mount::{CleanupReport, MountTools};
 use td_core::pairing::Pairing;
 use td_core::pc_folders::{PcFolderSize, PcPlace};
-use td_core::sharing::{LinkSettings, Shareable, SharedLink, Visit};
+use td_core::sharing::{LinkSettings, Shareable, SharedLink, Visit, WebSignIn};
 use td_core::storage::DialogSummary;
 use td_core::TdError;
 
@@ -525,6 +525,28 @@ async fn link_visits(state: App<'_>, token: String) -> Answer<Vec<Visit>> {
     Ok(state.engine.link_visits(&token).await?)
 }
 
+// ── The web page with all files ──────────────────────────────────────────────
+
+#[tauri::command]
+async fn set_web_password(state: App<'_>, password: String) -> Answer<()> {
+    Ok(state.engine.set_web_password(&password).await?)
+}
+
+#[tauri::command]
+async fn turn_web_off(state: App<'_>) -> Answer<()> {
+    Ok(state.engine.turn_web_off().await?)
+}
+
+#[tauri::command]
+async fn web_sign_ins(state: App<'_>) -> Answer<Vec<WebSignIn>> {
+    Ok(state.engine.web_sign_ins().await?)
+}
+
+#[tauri::command]
+async fn end_web_sessions(state: App<'_>) -> Answer<()> {
+    Ok(state.engine.end_web_sessions().await?)
+}
+
 // ── Folders of this PC that are backed up ────────────────────────────────────
 
 #[tauri::command]
@@ -598,6 +620,26 @@ async fn restart_explorer(state: App<'_>) -> Answer<()> {
 #[tauri::command]
 async fn setup_sharing(state: App<'_>, token: String, replace: bool) -> Answer<()> {
     Ok(state.engine.setup_sharing(&token, replace).await?)
+}
+
+#[tauri::command]
+async fn suggested_name(state: App<'_>) -> Answer<Option<String>> {
+    Ok(state.engine.suggested_name().await)
+}
+
+#[tauri::command]
+async fn check_name(state: App<'_>, name: String) -> Answer<td_core::sharing::NameState> {
+    Ok(state.engine.check_name(&name).await?)
+}
+
+#[tauri::command]
+async fn take_name(state: App<'_>, name: String) -> Answer<bool> {
+    Ok(state.engine.take_name(&name).await?)
+}
+
+#[tauri::command]
+async fn give_up_name(state: App<'_>) -> Answer<()> {
+    Ok(state.engine.give_up_name().await?)
 }
 
 #[tauri::command]
@@ -709,6 +751,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         change_link,
         remove_link,
         link_visits,
+        set_web_password,
+        turn_web_off,
+        web_sign_ins,
+        end_web_sessions,
         pc_places,
         measure_pc_folder,
         add_pc_folder,
@@ -720,6 +766,10 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         set_full_menu,
         restart_explorer,
         setup_sharing,
+        suggested_name,
+        check_name,
+        take_name,
+        give_up_name,
         connect_sharing,
         disconnect_sharing,
         open_url,

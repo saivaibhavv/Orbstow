@@ -22,6 +22,9 @@ export function duration(ms: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
 
+/** A wait in words, e.g. "40 seconds" or "18 hours". */
+export const waitFor = (s: number) => (s < 120 ? plural(Math.ceil(s), "second") : s < 7200 ? plural(Math.ceil(s / 60), "minute") : plural(Math.ceil(s / 3600), "hour"));
+
 /** Remaining time in words, e.g. "3 min left". */
 export function remaining(bytesLeft: number, bps: number): string | null {
   if (bps < 1000 || bytesLeft <= 0) return null;

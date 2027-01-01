@@ -112,6 +112,83 @@ export type Shown =
       /** Each download counts, so nothing is shown before. */
       limited: boolean;
       expires: number | null;
+      /** Not from the service: the owner looks at their own files. */
+      own?: true;
       items: { path: string; size: number; mtime: number; type: string; playable: boolean; /** Another one means other content. */ version: string; /** The app is still preparing it. */ ready: boolean }[];
       progress: Progress | null;
     };
+
+// ── The page with all files ───────────────────────────────────────────────────
+
+/** What the app sends about a drive. */
+export interface DriveInput {
+  label: string;
+  color: string | null;
+  /** Encrypted drives open only in the app, which has their key. */
+  encrypted: boolean;
+  /** The channel of the whole drive, and the newest list in it that this is made from. */
+  home: string | null;
+  at: number;
+  /** The last change from the page that is part of it. */
+  op: number;
+  /** Top folder in small letters to its channel, for those that the bot may use. `/` is the home channel. */
+  rooms: Record<string, string>;
+  /** Folder in small letters to the checksum of its content. */
+  dirs: Record<string, string>;
+  /** Checksum of everything above, so each state is sent once. */
+  sum: string;
+  /** Changes that could not be made, and why. */
+  failed?: [op: number, why: string][];
+}
+
+/** For one file or folder on the page. */
+export interface Entry {
+  name: string;
+  dir?: true;
+  size?: number;
+  mtime: number;
+  /** Another one means other content. */
+  version?: string;
+  /** Why it does not open here: a PC is still sending it, or it lies where only a PC can read it. */
+  closed?: "soon" | "pc";
+  /** In the Trash: where it was and when it was deleted. */
+  from?: string;
+  deleted?: number;
+  /** Only in search results. */
+  path?: string;
+}
+
+export interface DriveShown {
+  id: string;
+  label: string;
+  color: string | null;
+  encrypted: boolean;
+  /** Files can be sent there. */
+  open: boolean;
+  /** Changes that no PC has carried out yet. */
+  waiting: number;
+}
+
+export type Home =
+  | { state: "off" }
+  | { state: "locked"; wrong?: boolean; wait?: number }
+  | { state: "open"; drives: DriveShown[]; notes: { at: number; text: string }[] };
+
+/** What the page needs to send a file, one part after the other. */
+export interface Ticket {
+  ticket: string;
+  path: string;
+  /** Bytes for one request. */
+  piece: number;
+  parts: number[];
+}
+
+/** One sign-in on the page, for the app. */
+export interface SignIn extends Facts {
+  id: string;
+  at: number;
+  last: number;
+  /** It can still use the page. */
+  active: boolean;
+  uploads: number;
+}

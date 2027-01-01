@@ -90,6 +90,14 @@ impl TdError {
             | TdError::Storage(s) => s.clone(),
             TdError::Offline(_) => "Telegram cannot be reached right now. Check your internet connection.".into(),
             TdError::ChannelMissing(_) => "This folder's channel was deleted on Telegram".into(),
+            TdError::FloodWait { seconds } => {
+                let (n, unit) = match seconds {
+                    0..=119 => (*seconds, "seconds"),
+                    120..=7199 => (seconds.div_ceil(60), "minutes"),
+                    _ => (seconds.div_ceil(3600), "hours"),
+                };
+                format!("Telegram asks to wait {n} {unit}")
+            }
             e => e.to_string(),
         }
     }

@@ -87,7 +87,7 @@ export default defineConfig({
     target: "es2022",
     modulePreload: { polyfill: false },
     chunkSizeWarningLimit: 1400,
-    rollupOptions: { input: [here("./page/view.html"), here("./page/index.html")] },
+    rollupOptions: { input: [here("./page/view.html"), here("./page/home.html")] },
   },
   plugins: [pdfExtras, ...(process.env.SHARE_DEV ? [localFiles(process.env.SHARE_DEV)] : [])],
 });

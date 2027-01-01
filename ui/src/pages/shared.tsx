@@ -1,5 +1,5 @@
 import { Copy, Ellipsis, ExternalLink, File, Folder, FolderOpen, Link2, Link2Off, Plus, Settings2, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { cn, focusRing } from "@/knowns/lib/utils";
 import { Alert } from "@/knowns/ui/alert";
 import { Badge } from "@/knowns/ui/badge";
@@ -11,10 +11,12 @@ import { SkeletonList } from "@/knowns/ui/skeleton";
 import { PageHeader, useAction, useConfirm } from "@/components/common";
 import { FileIcon } from "@/components/media-tiles";
 import { ended, LinkDialog, settingsOf, ShareDialog, useCopy, Watching } from "@/components/share-panel";
+import { MyAddress } from "@/components/address";
 import { TurnOnSharing } from "@/components/sharing-setup";
 import { api, messageOf } from "@/lib/api";
 import { ago, bytes, count, dateTime, parentOf, plural } from "@/lib/format";
-import { lastFolder, useNav } from "@/lib/nav";
+import { useFresh } from "@/lib/fresh";
+import { lastFolder, settingsStart, useNav } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
 import type { SharedLink, ShareTarget } from "@/lib/types";
 
@@ -34,6 +36,8 @@ function State({ link }: { link: SharedLink }) {
 export function SharedPage() {
   const ready = useSnap((s) => s.sharing.ready);
   const jobs = useSnap((s) => s.sharing.jobs.length);
+  const url = useSnap((s) => s.sharing.url);
+  const trouble = useSnap((s) => s.sharing.trouble);
   const drives = useSnap((s) => s.config.drives);
   const [links, setLinks] = useState<SharedLink[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -45,25 +49,18 @@ export function SharedPage() {
   const ask = useConfirm();
   const copy = useCopy();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (late: () => boolean = () => false) => {
     const turn = ++asked.current;
     try {
       const l = await api.sharedLinks();
-      if (turn !== asked.current) return;
+      if (late() || turn !== asked.current) return;
       setLinks(l);
       setError(null);
     } catch (e) {
-      if (turn === asked.current) setError(messageOf(e));
+      if (!late() && turn === asked.current) setError(messageOf(e));
     }
   }, []);
-  useEffect(() => {
-    void load();
-    const t = setInterval(() => !document.hidden && void load(), EVERY);
-    return () => {
-      asked.current++;
-      clearInterval(t);
-    };
-  }, [load, ready, jobs]);
+  useFresh(load, EVERY, `${ready} ${jobs} ${url}`);
 
   const put = (l: SharedLink) => {
     asked.current++;
@@ -129,10 +126,18 @@ export function SharedPage() {
   return (
     <>
       <PageHeader title="Shared" description={links?.length ? `${plural(links.length, "link")} · ${plural(opens, "visit")}` : "Files and folders that others can open with a link"} actions={ready && links && add} />
-      {error && (
+      {(error ?? trouble) && (
         <div className="mb-4">
-          <Alert tone="danger">{error}</Alert>
+          <Alert tone="danger">{error ?? trouble}</Alert>
         </div>
+      )}
+      {ready && (
+        <MyAddress
+          onSettings={() => {
+            settingsStart.tab = "sharing";
+            go("settings");
+          }}
+        />
       )}
       {!ready && !(links === null && !error) ? (
         <Card className="mx-auto max-w-[520px] px-5 py-5">

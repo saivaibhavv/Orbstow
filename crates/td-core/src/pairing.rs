@@ -20,7 +20,6 @@ use crate::crypto::DriveKey;
 use crate::engine::{DriveEngine, LoginStep};
 use crate::error::{TdError, TdResult};
 use crate::login_code::chat_code;
-use crate::sharing::clean_url;
 use crate::util::now_ms;
 
 /// 32 characters that are hard to mix up, so ten of them are 50 random bits.
@@ -90,14 +89,6 @@ fn name_of(url: &str) -> String {
     })
 }
 
-pub(crate) fn url_of(name: &str) -> TdResult<String> {
-    let n = name.trim().to_lowercase();
-    match n.contains(['.', ':']) {
-        true => clean_url(&n),
-        false => clean_url(&format!("{WORKER}.{n}.workers.dev")),
-    }
-}
-
 async fn key_of(code: String) -> TdResult<DriveKey> {
     tokio::task::spawn_blocking(move || DriveKey::from_code(&code))
         .await
@@ -133,7 +124,7 @@ impl DriveEngine {
         self.sharing.call(&access, Method::PUT, &room, Some(body)).await?;
 
         let p = Pairing {
-            name: name_of(&access.url),
+            name: self.sharing.name().unwrap_or_else(|| name_of(&access.url)),
             code: pretty(&code),
             until_ms: now_ms() + LIFETIME_MS,
             done: false,
@@ -145,7 +136,15 @@ impl DriveEngine {
             let wait = async {
                 let mut last = None;
                 loop {
-                    tokio::time::sleep(ASK_EVERY).await;
+                    // The service says when there is an answer.
+                    let every = match me.sharing.live.hears_links() {
+                        true => 10 * ASK_EVERY,
+                        false => ASK_EVERY,
+                    };
+                    tokio::select! {
+                        _ = me.sharing.live.pair.notified() => {}
+                        _ = tokio::time::sleep(every) => {}
+                    }
                     let raw = me.sharing.call(&access, Method::GET, &room, None).await;
                     let answer = raw.ok().and_then(|r| serde_json::from_slice::<Answer>(&r).ok());
                     let Some(answer) = answer.and_then(|a| a.answer) else {
@@ -199,19 +198,25 @@ impl DriveEngine {
         if let Some(code) = chat_code(code) {
             return self.use_login_code(name, &code).await;
         }
-        let url = url_of(name)?;
         let code = clean_code(code)?;
         let key = key_of(code.clone()).await?;
-        let room = format!("{url}/pair/{}", key.room());
         let wrong = "The name or the code is wrong, or the code is too old. Ask for a new one on your other PC.";
-        let away = |_| TdError::Storage("This name cannot be reached. Check it, and your internet connection.".into());
-        let res = self.sharing.http.get(&room).send().await.map_err(away)?;
-        if !res.status().is_success() {
-            return Err(match res.status().as_u16() {
-                429 => TdError::Storage("Too many tries. Wait a minute.".into()),
-                _ => TdError::InvalidInput(wrong.into()),
-            });
+        let away = |()| TdError::Storage("This name cannot be reached. Check it, and your internet connection.".into());
+        let mut found = Err(away(()));
+        let mut room = String::new();
+        for url in self.services_named(name).await? {
+            room = format!("{url}/pair/{}", key.room());
+            found = match self.sharing.http.get(&room).send().await {
+                Ok(r) if r.status().is_success() => Ok(r),
+                Ok(r) if r.status().as_u16() == 429 => Err(TdError::Storage("Too many tries. Wait a minute.".into())),
+                Ok(_) => Err(TdError::InvalidInput(wrong.into())),
+                Err(_) => Err(away(())),
+            };
+            if found.is_ok() {
+                break;
+            }
         }
+        let res = found?;
         let offer: Offer = res.json().await.map_err(|_| TdError::InvalidInput(wrong.into()))?;
         self.import_setup(offer.offer.as_bytes(), &code).await?;
 
@@ -264,13 +269,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_are_short_and_lead_back_to_the_service() {
+    fn names_are_short() {
         for (url, name) in [
             ("https://orbstow-share.anna.workers.dev", "anna"),
             ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
         ] {
             assert_eq!(name_of(url), name);
-            assert_eq!(url_of(&format!(" {name} ")).unwrap(), url);
         }
     }
 

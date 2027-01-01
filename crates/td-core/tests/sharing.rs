@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -16,9 +18,10 @@ use serde_json::{json, Value};
 use td_core::config::ThemeMode;
 use td_core::engine::{DriveEngine, NewDrive, SettingsPatch};
 use td_core::index::{ChatRef, FilePart};
-use td_core::sharing::{LinkSettings, SharedLink};
+use td_core::sharing::{LinkSettings, NameState, SharedLink};
 use td_core::storage::{MemoryStorage, StorageBackend};
 use td_core::TdError;
+use tokio::sync::broadcast;
 
 const KEY: &str = "key-of-the-tests";
 
@@ -27,7 +30,17 @@ struct Service(
     Arc<Mutex<BTreeMap<String, Value>>>,
     Arc<Mutex<BTreeMap<String, Value>>>,
     Arc<Mutex<Vec<Value>>>,
+    Arc<Calls>,
 );
+
+/// Connections of PCs, if this service has them.
+#[derive(Default)]
+struct Calls {
+    to: OnceLock<broadcast::Sender<&'static str>>,
+    lists: AtomicU32,
+    name: Mutex<Option<String>>,
+    forgets_names: AtomicBool,
+}
 
 impl Service {
     fn link(&self, token: &str) -> Value {
@@ -59,6 +72,7 @@ async fn serve(s: Service) -> String {
         if !known(&h) {
             return StatusCode::NOT_FOUND.into_response();
         }
+        s.3.lists.fetch_add(1, Relaxed);
         let g = s.0.lock().unwrap();
         let links: Vec<Value> = g
             .iter()
@@ -74,7 +88,7 @@ async fn serve(s: Service) -> String {
                 l
             })
             .collect();
-        Json(json!({ "version": 1, "bot": "test_bot", "links": links })).into_response()
+        Json(json!({ "version": 1, "bot": "test_bot", "links": links, "name": *s.3.name.lock().unwrap(), "web": { "on": false } })).into_response()
     }
     async fn write(
         State(s): State<Service>,
@@ -97,6 +111,14 @@ async fn serve(s: Service) -> String {
         g.insert(t, l);
         StatusCode::NO_CONTENT
     }
+    async fn name(State(s): State<Service>, h: HeaderMap, Json(b): Json<Value>) -> StatusCode {
+        assert!(known(&h));
+        if s.3.forgets_names.load(Relaxed) {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        *s.3.name.lock().unwrap() = b["name"].as_str().map(Into::into);
+        StatusCode::NO_CONTENT
+    }
     async fn offer(State(s): State<Service>, UrlPath(t): UrlPath<String>, Json(b): Json<Value>) {
         s.1.lock().unwrap().insert(t, b);
     }
@@ -108,6 +130,7 @@ async fn serve(s: Service) -> String {
     }
     async fn answer(State(s): State<Service>, UrlPath(t): UrlPath<String>, Json(b): Json<Value>) {
         s.1.lock().unwrap().get_mut(&t).unwrap()["answer"] = b["answer"].clone();
+        s.3.to.get().map(|c| c.send("pair"));
     }
     async fn answered(State(s): State<Service>, UrlPath(t): UrlPath<String>) -> Json<Value> {
         Json(json!({ "answer": s.1.lock().unwrap()[&t]["answer"] }))
@@ -157,9 +180,23 @@ async fn serve(s: Service) -> String {
         let all = tokens.iter().flat_map(|t| s.shown(t)).flat_map(|i| i.1);
         Json(all.map(|(c, m)| format!("{c}:{m}")).collect())
     }
+    async fn live(State(s): State<Service>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+        let Some(mut calls) = s.3.to.get().map(|c| c.subscribe()).filter(|_| known(&h)) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        ws.on_upgrade(move |mut ws| async move {
+            while let Ok(m) = calls.recv().await {
+                if ws.send(Message::Text(m.into())).await.is_err() {
+                    return;
+                }
+            }
+        })
+    }
     let app = Router::new()
+        .route("/api/live", get(live))
         .route("/api/state", get(state))
         .route("/api/used", get(used))
+        .route("/api/name", put(name))
         .route("/api/links/{t}", put(write).get(items).delete(remove))
         .route("/api/owner", put(owner).get(kept))
         .route("/login", post(send_code).put(use_code))
@@ -182,14 +219,18 @@ struct World {
     telegram: MemoryStorage,
 }
 
+fn free_letter() -> String {
+    let used = td_core::mount::used_letters();
+    ('J'..='Z').map(String::from).find(|l| !used.contains(l)).unwrap()
+}
+
 impl World {
     async fn new(passphrase: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let service = Service::default();
         let url = serve(service.clone()).await;
         let e = DriveEngine::open(dir.path().into(), true).await.unwrap();
-        let used = td_core::mount::used_letters();
-        let letter = ('J'..='Z').map(String::from).find(|l| !used.contains(l)).unwrap();
+        let letter = free_letter();
         let p = e.create_drive(NewDrive {
             label: "Shared".into(),
             letter,
@@ -591,6 +632,52 @@ async fn another_pc_gets_the_set_up_with_a_code() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_connected_pc_is_called_instead_of_asking() {
+    let w = World::new(None).await;
+    w.e.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
+    w.save("/a.txt", b"one").await;
+    let l = w.e.share(Some(&w.drive), "/a.txt", open()).await.unwrap();
+    let (call, _) = broadcast::channel(8);
+    w.service.3.to.set(call.clone()).unwrap();
+    let mut news = w.e.service_news();
+    w.e.start();
+    tokio::time::timeout(Duration::from_secs(10), news.changed())
+        .await
+        .expect("not connected")
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // An open window looks every few seconds. That is answered here.
+    assert_eq!(w.e.shared_links().await.unwrap().len(), 1);
+    let lists = || w.service.3.lists.load(Relaxed);
+    let before = lists();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    w.e.shared_links().await.unwrap();
+    assert_eq!(lists(), before);
+
+    // Another PC deletes the link.
+    w.service.0.lock().unwrap().remove(&l.token);
+    news.mark_unchanged();
+    call.send("links").unwrap();
+    news.changed().await.unwrap();
+    assert!(w.e.shared_links().await.unwrap().is_empty());
+
+    // The answer to a code arrives at once, and not when this PC would have asked.
+    let p = w.e.offer_pairing().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let new = DriveEngine::open(dir.path().into(), true).await.unwrap();
+    new.join_pairing(&p.name, &p.code).await.unwrap();
+    for _ in 0..50 {
+        if w.e.pairing().is_some_and(|p| p.done) {
+            w.e.shutdown().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the other PC was not let in at once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_pc_signs_in_with_a_code_from_the_chat() {
     let w = World::new(None).await;
     w.e.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
@@ -614,11 +701,256 @@ async fn a_new_pc_signs_in_with_a_code_from_the_chat() {
 
 const TOKEN: &str = "token-of-cloudflare-with-some-length";
 
+#[tokio::test(flavor = "multi_thread")]
+async fn all_pcs_follow_the_service_to_a_new_address() {
+    let w = World::new(None).await;
+    w.save("/a.txt", b"one").await;
+    w.uploaded().await;
+    let l = w.share("/a.txt", open()).await.unwrap();
+    let old = w.e.sharing_status().url.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = second_pc(&w, dir.path()).await;
+    other.connect_sharing(&old, KEY).await.unwrap();
+    assert!(!other.follow_address().await.unwrap(), "nothing has changed");
+
+    // The same service under another name.
+    let new = serve(w.service.clone()).await;
+    w.e.move_service_to(&new).await.unwrap();
+    assert_eq!(w.e.sharing_status().url.as_deref(), Some(&*new));
+    let moved = w.e.shared_links().await.unwrap();
+    assert_eq!((moved.len(), &moved[0].token), (1, &l.token));
+    assert!(moved[0].url.starts_with(&new), "links show the new address");
+
+    assert!(other.follow_address().await.unwrap());
+    assert_eq!(other.sharing_status().url.as_deref(), Some(&*new));
+    assert_eq!(other.shared_links().await.unwrap().len(), 1);
+    assert!(!other.follow_address().await.unwrap());
+
+    // A service with another key is a different one.
+    other.connect_sharing(&old, KEY).await.unwrap();
+    let chats = other.noted_service().await.unwrap().unwrap();
+    assert_eq!(chats, (new.clone(), KEY.to_string()));
+    other.shutdown().await;
+}
+
+/// Where each name leads, and the proof of its owner.
+type Book = Arc<Mutex<BTreeMap<String, (String, String)>>>;
+
+/// Gives out names like `share/names`, and says at once that they work.
+async fn names() -> (String, Book) {
+    async fn find(State(b): State<Book>, UrlPath(n): UrlPath<String>) -> Json<Value> {
+        match b.lock().unwrap().get(&n) {
+            Some((t, _)) => Json(json!({ "state": "taken", "target": format!("http://{t}") })),
+            None => Json(json!({ "state": "free" })),
+        }
+    }
+    async fn take(
+        State(b): State<Book>,
+        UrlPath(n): UrlPath<String>,
+        Json(v): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let target = v["target"].as_str().unwrap().to_string();
+        let front = v["front"].as_str().unwrap().to_string();
+        assert_eq!(front.len(), 43);
+        let mut b = b.lock().unwrap();
+        if b.get(&n).is_some_and(|(t, f)| *t != target && *f != front) {
+            return (StatusCode::CONFLICT, Json(json!({ "state": "taken" })));
+        }
+        b.retain(|_, (t, _)| *t != target);
+        b.insert(n, (target, front));
+        (StatusCode::OK, Json(json!({ "state": "yours" })))
+    }
+    async fn give_up(State(b): State<Book>, UrlPath(n): UrlPath<String>) -> Json<Value> {
+        b.lock().unwrap().remove(&n);
+        Json(json!({ "state": "free" }))
+    }
+    let book = Book::default();
+    let app = Router::new()
+        .route("/names/names/{n}", get(find).put(take).delete(give_up))
+        .route("/{n}/name-check", get(|| async { StatusCode::NO_CONTENT }))
+        .with_state(book.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let place = format!("http://{}/{{}}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (place, book)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_of_ones_own_is_in_every_address() {
+    let w = World::new(None).await;
+    let (place, book) = names().await;
+    w.e.use_names_at(&place);
+    let shown = |name: &str| Some(place.replace("{}", name));
+    w.save("/a.txt", b"one").await;
+    w.uploaded().await;
+    let l = w.share("/a.txt", open()).await.unwrap();
+    let base = w.e.sharing_status().url.unwrap();
+    assert!(l.url.starts_with(&base));
+
+    let other = || ("elsewhere".to_string(), "other".to_string());
+    book.lock().unwrap().insert("bert".into(), other());
+    assert_eq!(w.e.check_name("bert").await.unwrap(), NameState::Taken);
+    assert_eq!(w.e.check_name("a_b").await.unwrap(), NameState::Invalid);
+    assert_eq!(w.e.check_name("anna").await.unwrap(), NameState::Free);
+    assert!(matches!(w.e.take_name("bert").await, Err(TdError::AlreadyExists(_))));
+    assert_eq!(w.e.sharing_status().name, None);
+
+    assert!(w.e.take_name("anna").await.unwrap());
+    assert_eq!(w.e.check_name("anna").await.unwrap(), NameState::Yours);
+    let s = w.e.sharing_status();
+    assert_eq!((s.name.as_deref(), s.url), (Some("anna"), shown("anna")));
+    let links = w.e.shared_links().await.unwrap();
+    assert_eq!(links[0].url, format!("{}/s/{}", shown("anna").unwrap(), l.token));
+
+    // Another PC needs only the name, and then shows the same address.
+    w.e.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
+    let p = w.e.offer_pairing().await.unwrap();
+    assert_eq!(p.name, "anna");
+    let dir = tempfile::tempdir().unwrap();
+    let new = DriveEngine::open(dir.path().into(), true).await.unwrap();
+    new.use_names_at(&place);
+    new.join_pairing("Anna ", &p.code).await.unwrap();
+    assert_eq!(new.shared_links().await.unwrap()[0].url, links[0].url);
+    w.e.tell_owner().await.unwrap();
+    new.request_login_code("anna").await.unwrap();
+
+    // The service moves. Its name then leads to the new place.
+    let moved = serve(w.service.clone()).await;
+    w.e.move_service_to(&moved).await.unwrap();
+    assert_eq!(book.lock().unwrap()["anna"].0, moved.replace("http://", ""));
+    assert_eq!(w.e.sharing_status().url, shown("anna"));
+
+    // Another PC has changed it, and then it is given up.
+    *w.service.3.name.lock().unwrap() = Some("anna-2".into());
+    w.e.confirm_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().url, shown("anna-2"));
+    w.e.give_up_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().url, Some(moved));
+    assert_eq!(*w.service.3.name.lock().unwrap(), None);
+    assert!(!book.lock().unwrap().contains_key("anna-2"));
+
+    // Somebody else got it while the service was away.
+    w.e.take_name("anna").await.unwrap();
+    book.lock().unwrap().insert("anna".into(), other());
+    w.e.confirm_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().name, None);
+
+    // The name is taken, but the service does not hear of it. That is made good later.
+    w.service.3.forgets_names.store(true, Relaxed);
+    assert!(w.e.take_name("carla").await.is_err());
+    assert!(book.lock().unwrap().contains_key("carla"));
+    assert_eq!(w.e.sharing_status().name, None);
+    w.service.3.forgets_names.store(false, Relaxed);
+    w.e.confirm_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().url, shown("carla"));
+    assert_eq!(w.service.3.name.lock().unwrap().as_deref(), Some("carla"));
+
+    // The same, but another PC of the user has chosen a name before this one looks again.
+    w.service.3.forgets_names.store(true, Relaxed);
+    assert!(w.e.take_name("dora").await.is_err());
+    w.service.3.forgets_names.store(false, Relaxed);
+    *w.service.3.name.lock().unwrap() = Some("emma".into());
+    w.e.confirm_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().url, shown("emma"));
+    assert_eq!(w.service.3.name.lock().unwrap().as_deref(), Some("emma"));
+}
+
 /// Another PC of the same user, which is a second engine at the same Telegram.
 async fn second_pc(w: &World, dir: &Path) -> Arc<DriveEngine> {
     DriveEngine::open_on(dir.into(), Some(w.telegram.clone()))
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_reaches_a_link_soon_with_two_pcs() {
+    let w = World::new(None).await;
+    w.save("/old name.txt", b"text").await;
+    w.uploaded().await;
+    let rt = w.e.runtime(Some(&w.drive)).await.unwrap();
+    rt.sync_index().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = second_pc(&w, dir.path()).await;
+    let n = NewDrive {
+        label: "Shared".into(),
+        letter: free_letter(),
+        ..Default::default()
+    };
+    let there = other.restore_drive(&rt.profile().marker_tag, n).await.unwrap().id;
+    let there = other.runtime(Some(&there)).await.unwrap();
+    other.rename_path(None, "/old name.txt", "/between.txt").await.unwrap();
+    there.sync_index().await.unwrap();
+    rt.sync_index().await.unwrap();
+    assert!(rt.other_pc_active());
+    let l = w.share("/between.txt", open()).await.unwrap();
+
+    w.e.rename_path(Some(&w.drive), "/between.txt", "/new name.txt")
+        .await
+        .unwrap();
+    let t = std::time::Instant::now();
+    while w.service.link(&l.token)["name"] != "new name.txt" {
+        assert!(t.elapsed() < Duration::from_secs(45), "the link has the old name");
+        w.e.follow_files().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pc_that_lags_behind_leaves_links_alone() {
+    let w = World::new(None).await;
+    w.save("/old.txt", b"old").await;
+    w.uploaded().await;
+    let rt = w.e.runtime(Some(&w.drive)).await.unwrap();
+    rt.sync_index().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let other = second_pc(&w, dir.path()).await;
+    let tag = rt.profile().marker_tag;
+    let n = NewDrive {
+        label: "Shared".into(),
+        letter: free_letter(),
+        ..Default::default()
+    };
+    let there = other.restore_drive(&tag, n).await.unwrap().id;
+    let url = w.e.sharing_status().url.unwrap();
+    other.connect_sharing(&url, KEY).await.unwrap();
+
+    // A new file, which the other PC has not heard of.
+    w.save("/new.txt", b"first").await;
+    w.uploaded().await;
+    let l = w.share("/new.txt", open()).await.unwrap();
+    other.shared_links().await.unwrap();
+    other.follow_files().await.unwrap();
+    assert_eq!(w.file(&l.token).await.1, b"first");
+
+    // The same with other content, while this PC knows that there is another one.
+    rt.sync_index().await.unwrap();
+    other.create_folder(Some(&there), "/Theirs").await.unwrap();
+    other.runtime(Some(&there)).await.unwrap().sync_index().await.unwrap();
+    rt.sync_index().await.unwrap();
+    assert!(rt.other_pc_active());
+    w.save("/new.txt", b"second").await;
+    w.uploaded().await;
+    // It waits for a calm moment first, and then tells the other PC before the link changes.
+    let t = std::time::Instant::now();
+    while w.file(&l.token).await.1 != b"second" {
+        assert!(t.elapsed() < Duration::from_secs(45), "the link has the old content");
+        w.e.follow_files().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    other.shared_links().await.unwrap();
+    other.follow_files().await.unwrap();
+    assert_eq!(w.file(&l.token).await.1, b"second");
+
+    // What the other PC does itself counts at once.
+    let theirs = other.runtime(Some(&there)).await.unwrap();
+    rt.sync_index().await.unwrap();
+    theirs.sync_index().await.unwrap();
+    other.delete_path(Some(&there), "/new.txt").await.unwrap();
+    theirs.sync_index().await.unwrap();
+    other.follow_files().await.unwrap();
+    assert!(w.service.shown(&l.token).is_empty(), "the file was deleted");
+    other.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

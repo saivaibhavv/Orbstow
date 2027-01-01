@@ -50,7 +50,7 @@ export function QuickActions() {
 
   return (
     <div ref={root} className={cn(
-        "fixed right-5 bottom-[calc(88px+var(--upload-panel,0px))] z-20 transition-[bottom] duration-(--kn-dur) md:right-7 md:bottom-[calc(28px+var(--upload-panel,0px))]",
+        "fixed right-5 bottom-[min(calc(88px+var(--upload-panel,0px)),calc(100dvh-240px))] z-[31] transition-[bottom] duration-(--kn-dur) md:right-7 md:bottom-[min(calc(28px+var(--upload-panel,0px)),calc(100dvh-240px))]",
         page === "drives" && "max-md:hidden",
       )}
     >

@@ -33,8 +33,9 @@ jobs:
         run: |
           npm ci
           npm run check
-          npm test
           npm run build
+          npm run fit
+          npm test
 
   test:
     name: Lint & test (${{ matrix.arch }})

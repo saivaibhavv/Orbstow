@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.1.0
+
+**Your files in any browser**
+
+- Open your drives and upload files from any computer, without installing anything. The page is at the address of your links and opens with a password you choose. Turn it on under **Shared**.
+- Drop files or whole folders on the page, and they are on all your PCs seconds later. An upload goes on after a lost connection, and runs as long as the page is open.
+- The explorer works as on Windows: change between drives at the top, open, preview, search, sort, rename, copy, cut, paste, drag, delete and restore, by mouse, keyboard or touch.
+- Everything stays current without reloading. A change on a PC shows on the page, and a change on the page reaches the drive.
+- See who has signed in and sign everybody out at once. Your bot tells you on Telegram when a new device signs in. You can change the password on any of your PCs.
+- Turning the page off closes it at once. Changes that were made on it before still reach your drives.
+- Encrypted drives stay closed there, because the page never gets their key.
+
+**An address with your name**
+
+- Choose a name under **Shared**, and your links and your page are at an address such as `your-name.orbstow-share.workers.dev`. The app shows at once whether a name is free. You can change it or give it up at any time.
+- All your PCs use the new name on their own, and you can type it to sign in on another PC.
+- Links you sent before you had a name keep working. Links with a name end when you change that name, and nobody else gets it for 30 days.
+- Visits with a name pass through Orbstow's account at Cloudflare on the way to yours, and nothing of them is kept there. Without a name they go straight to your own account, as before.
+
+**Sharing**
+
+- Visits, changed links and sign-ins show in the app at once. Your PC keeps a quiet connection to your sharing service and no longer asks it again and again, so the free plan of Cloudflare lasts much longer.
+- Another PC that you add with a code is let in at once.
+
+**Fixes**
+
+- The controls of a film are always in the window. Before, a film could be higher than the browser window, and its controls were visible only in full screen.
+- The page fits every window, from a large screen down to a phone on its side: films, music, pictures, documents, lists and dialogs. Subtitles stand above the controls, and details open beside a film instead of over it where there is room.
+- In the app, the list of uploads no longer covers the round button or the end of a page.
+- Drives that were connected when the app ended or was updated are connected again at the next start.
+- With two PCs on, a renamed file reaches its link within seconds. Before, it could take more than a minute.
+- Some links did not open after the bot of the sharing service had changed.
+- The small icons on the pages of links are whole again.
+- Changing only upper and lower case of a name in Explorer, such as "report.txt" to "Report.txt", works. Before, it gave an error and the file went to the Trash of the drive. Look there if you miss one.
+- A file that was still unsaved when the PC or the app ended looked empty for a moment after the next start. Now it is handed over before the drive appears.
+- A drive no longer counts as connected when a USB stick takes its letter at that moment.
+- When Telegram pauses new channels for an account, the app waits exactly as long as Telegram says. Before, it asked again and again and showed the whole account as paused. Files keep going to the channels that exist.
+- With two or more PCs, a PC that had not heard of a new file yet could empty the link to it. Now it looks again before it changes a link.
+- When the free requests of the day at Cloudflare are used up, or the key of the sharing service is no longer valid, the app says so and waits. Before, it asked every 15 seconds and used up even more.
+- A short trouble of the network or of the service is tried again on its own instead of showing an error.
+- Waiting times are shown in minutes or hours instead of a large number of seconds.
+
 ## 1.0.0
 
 **Folder backup**

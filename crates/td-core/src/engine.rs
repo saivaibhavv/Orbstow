@@ -1,6 +1,6 @@
 //! The application core: accounts, sign-in, drives, mounting and background work.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
@@ -31,9 +31,11 @@ use crate::storage::{DialogSummary, FloodWaitState, MemoryStorage, StorageBacken
 use crate::telegram::{AccountClient, AccountPool, CodeOutcome, DriveStorage, FileSession, QrOutcome, UserInfo};
 use crate::telemetry::TelemetrySnapshot;
 use crate::uploads::UploadLimiter;
-use crate::util::{categorize_file, is_in_trash, now_ms, safe_windows_name, TRASH_ROOT};
+use crate::util::{categorize_file, is_in_trash, now_ms, safe_windows_name, write_atomic_utf8, TRASH_ROOT};
 use crate::webdav::WebDavServer;
 
+/// Names the drives that were connected last.
+const CONNECTED: &str = "connected";
 /// Changes are backed up once the drive was quiet this long…
 const BACKUP_QUIET_MS: i64 = 60_000;
 /// …or at the latest after this long.
@@ -229,6 +231,8 @@ pub struct DriveEngine {
     pending: tokio::sync::Mutex<Option<PendingLogin>>,
     tools: StdRwLock<MountTools>,
     stopping: AtomicBool,
+    /// Ids of the drives the user has connected, as in the file `connected`.
+    connected: Mutex<BTreeSet<String>>,
     shutdown: CancellationToken,
     /// Checks the connection now instead of at the next interval.
     probe_now: tokio::sync::Notify,
@@ -319,6 +323,14 @@ impl DriveEngine {
                 created_at_ms: now_ms(),
             });
         }
+        let connected = match std::fs::read_to_string(data_dir.join(CONNECTED)) {
+            Ok(list) => list.lines().map(String::from).collect(),
+            // Versions before 1.1 did not note it. A drive that was never connected has no cache.
+            Err(_) => {
+                let used = |id: &String| data_dir.join("drives").join(id).join("cache").is_dir();
+                config.drives.iter().map(|d| d.id.clone()).filter(used).collect()
+            }
+        };
         let engine = Arc::new(Self {
             limiter: UploadLimiter::new(config.upload_limit()),
             credentials: StdRwLock::new(credentials),
@@ -339,6 +351,7 @@ impl DriveEngine {
             pending: Default::default(),
             tools: StdRwLock::new(MountTools::detect()),
             stopping: AtomicBool::new(false),
+            connected: Mutex::new(connected),
             shutdown: CancellationToken::new(),
             probe_now: Default::default(),
             config_path,
@@ -370,12 +383,19 @@ impl DriveEngine {
         tokio::spawn(self.clone().run_mount_watch());
         tokio::spawn(self.clone().run_sharing());
         tokio::spawn(self.clone().run_converting());
+        tokio::spawn(self.clone().run_web());
+        tokio::spawn(self.clone().run_live());
         tokio::spawn(self.clone().run_local_shares());
         tokio::spawn(self.clone().run_pc_folders());
         tokio::spawn(self.clone().run_devices());
         let me = self.clone();
         tokio::spawn(async move {
-            for d in me.config().drives.iter().filter(|d| d.auto_mount) {
+            // After an update, a restart or a crash a drive comes back as the user left it.
+            for d in &me.config().drives {
+                // Asked for each drive anew: the user may have signed out while another one was connecting.
+                if !d.auto_mount && !me.connected.lock().unwrap().contains(&d.id) {
+                    continue;
+                }
                 let _ = me.mount(&d.id).await; // failures are shown on the drive's card
             }
         });
@@ -902,6 +922,10 @@ impl DriveEngine {
     }
 
     /// The drive the caller names, or the one selected in the window.
+    pub(crate) async fn runtimes(&self) -> Vec<Arc<DriveRuntime>> {
+        self.drives.read().await.values().map(|d| d.rt.clone()).collect()
+    }
+
     pub async fn runtime(&self, id: Option<&str>) -> TdResult<Arc<DriveRuntime>> {
         let id = match id {
             Some(id) => id.to_string(),
@@ -1322,6 +1346,7 @@ impl DriveEngine {
                     ..Default::default()
                 };
                 *slot = Some(m);
+                self.note_connected(id, true);
                 Ok(letter)
             }
             Err(e) => {
@@ -1344,6 +1369,7 @@ impl DriveEngine {
                 break slot;
             }
         };
+        self.note_connected(id, false);
         let Some(m) = slot.take() else {
             *d.view.lock().unwrap() = MountView::default();
             return Ok(());
@@ -1354,6 +1380,17 @@ impl DriveEngine {
         // Back up soon rather than after the usual quiet time.
         d.next_backup_ms.store(0, Ordering::Relaxed);
         r
+    }
+
+    fn note_connected(&self, id: &str, on: bool) {
+        let mut all = self.connected.lock().unwrap();
+        let changed = if on { all.insert(id.into()) } else { all.remove(id) };
+        if changed {
+            let list = all.iter().cloned().collect::<Vec<_>>().join("\n");
+            if let Err(e) = write_atomic_utf8(&self.data_dir.join(CONNECTED), &list) {
+                tracing::warn!("The connected drives were not noted: {e}");
+            }
+        }
     }
 
     /// Whether the drive is mounted, without waiting for a mount that is under way.

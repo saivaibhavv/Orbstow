@@ -12,6 +12,6 @@ pub mod storage;
 mod transfer;
 
 pub use account::{AccountClient, CodeOutcome, QrOutcome, UserInfo};
-pub use bot::Bot;
+pub use bot::{Bot, BotUser};
 pub use session::FileSession;
 pub use storage::{AccountPool, DriveStorage};

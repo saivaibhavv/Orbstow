@@ -16,5 +16,8 @@ export interface Nav {
 export const NavCtx = createContext<Nav | null>(null);
 export const useNav = () => useContext(NavCtx)!;
 
+/** The tab that the settings open with, when another page leads there. */
+export const settingsStart: { tab: "general" | "sharing" } = { tab: "general" };
+
 /** Where the file list was, per drive, so that coming back to the page continues there. */
 export const lastFolder = new Map<string, string>();

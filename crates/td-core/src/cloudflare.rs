@@ -246,7 +246,7 @@ impl Cloudflare {
         Err(last)
     }
 
-    async fn own_subdomain(&self, account: &str) -> Option<String> {
+    pub(crate) async fn own_subdomain(&self, account: &str) -> Option<String> {
         #[derive(Deserialize)]
         struct Sub {
             subdomain: Option<String>,
