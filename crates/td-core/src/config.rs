@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::drives::{DriveProfile, TelegramAccount};
 use crate::error::{TdError, TdResult};
-use crate::setup::KnownDrive;
+use crate::pc_folders::PcFolder;
+use crate::setup::{KeepKeys, KnownDrive};
 use crate::util::write_atomic_utf8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -50,8 +51,23 @@ pub struct AppConfig {
     /// Drives of an imported setup file, to suggest the same names and letters.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub known_drives: Vec<KnownDrive>,
+    /// Phone number of an imported set-up, to fill in the sign-in.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub known_phone: String,
+    /// This PC takes over drives that other PCs of the user have, except for these.
+    pub same_drives: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    /// Keys of encrypted drives are part of the set-up that the user's own service keeps.
+    pub keep_keys: KeepKeys,
+    /// Tells this PC from the others of the user. Made when it is needed for the first time.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pc_id: String,
     pub drives: Vec<DriveProfile>,
     pub accounts: Vec<TelegramAccount>,
+    /// Folders of this PC that are backed up.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pc_folders: Vec<PcFolder>,
     /// Drive shown in the Files, Media and Sync views.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_drive_id: Option<String>,
@@ -72,10 +88,16 @@ impl Default for AppConfig {
             check_updates: true,
             install_updates: true,
             known_drives: Vec::new(),
+            known_phone: String::new(),
+            same_drives: false,
+            left_out: Vec::new(),
+            keep_keys: KeepKeys::default(),
             api_id: 0,
             api_hash_secret: None,
+            pc_id: String::new(),
             drives: Vec::new(),
             accounts: Vec::new(),
+            pc_folders: Vec::new(),
             active_drive_id: None,
             auto_mount: false,
         }

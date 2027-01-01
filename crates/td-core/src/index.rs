@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::CryptoMetadata;
 use crate::db::{DriveDb, IndexDelta, JobOp};
+use crate::devices::DriveLook;
 use crate::error::{TdError, TdResult};
 use crate::util::{base_of, is_in_trash, join_path, key_of, norm_path, now_ms, parent_of, TRASH_ROOT};
 
@@ -247,6 +248,9 @@ pub struct IndexMeta {
     pub safety: Option<ChatRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crypto: Option<CryptoMetadata>,
+    /// Name and colour on all PCs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<DriveLook>,
 }
 
 impl IndexMeta {
@@ -1380,6 +1384,7 @@ fn merge_meta(base: &IndexMeta, local: &IndexMeta, remote: &IndexMeta) -> IndexM
         home: merge_channel(base, local, remote, |m| &m.home).or_else(|| local.home.clone()),
         safety: merge_channel(base, local, remote, |m| &m.safety),
         crypto: local.crypto.clone().or_else(|| remote.crypto.clone()),
+        look: DriveLook::newest(local, remote),
     }
 }
 

@@ -42,6 +42,10 @@ async fn answer(State(f): State<Fake>, req: Request) -> Response {
             let text = json!({ "success": false, "errors": [{ "code": 10007, "message": "none yet" }] });
             (StatusCode::NOT_FOUND, Json(text)).into_response()
         }
+        (&Method::PUT, "/accounts/acc/workers/subdomain") if body.contains("\"anna-b\"") => {
+            let text = json!({ "success": false, "errors": [{ "code": 10031, "message": "taken" }] });
+            (StatusCode::CONFLICT, Json(text)).into_response()
+        }
         (&Method::PUT, "/accounts/acc/workers/subdomain") => ok(serde_json::from_str(&body).unwrap()),
         (&Method::GET, "/accounts/acc/workers/scripts") => ok(match &*f.installed.lock().unwrap() {
             Some(tag) => json!([{ "id": "svc", "migration_tag": tag }]),
@@ -110,6 +114,13 @@ async fn the_service_is_installed_and_later_updated_without_new_secrets() {
     let meta = upload(&f);
     assert_eq!(meta["keep_bindings"], json!(["secret_text"]));
     assert!(meta.get("migrations").is_none() && !meta.to_string().contains("the key"));
+
+    // The name on Telegram becomes the address, unless somebody else has it.
+    for (name, address) in [("Anna_B", "anna-b-files"), ("bert", "bert")] {
+        let cf = Cloudflare::at(&api, TOKEN).unwrap().for_user(Some(name));
+        let url = cf.install(&package(), None).await.unwrap();
+        assert_eq!(url, format!("https://svc.{address}.workers.dev"));
+    }
 
     let wrong = Cloudflare::at(&api, "another-token-of-the-right-length").unwrap();
     let e = wrong.install(&package(), None).await.unwrap_err();

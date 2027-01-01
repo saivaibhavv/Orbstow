@@ -8,21 +8,26 @@ use std::time::Duration;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream;
 use serde_json::{json, Value};
-use td_core::engine::{DriveEngine, NewDrive};
+use td_core::config::ThemeMode;
+use td_core::engine::{DriveEngine, NewDrive, SettingsPatch};
 use td_core::index::{ChatRef, FilePart};
 use td_core::sharing::{LinkSettings, SharedLink};
 use td_core::storage::{MemoryStorage, StorageBackend};
 use td_core::TdError;
 
-const KEY: &str = "key";
+const KEY: &str = "key-of-the-tests";
 
 #[derive(Clone, Default)]
-struct Service(Arc<Mutex<BTreeMap<String, Value>>>, Arc<Mutex<BTreeMap<String, Value>>>);
+struct Service(
+    Arc<Mutex<BTreeMap<String, Value>>>,
+    Arc<Mutex<BTreeMap<String, Value>>>,
+    Arc<Mutex<Vec<Value>>>,
+);
 
 impl Service {
     fn link(&self, token: &str) -> Value {
@@ -117,6 +122,36 @@ async fn serve(s: Service) -> String {
         s.0.lock().unwrap().remove(&t);
         StatusCode::NO_CONTENT
     }
+    async fn progress(State(s): State<Service>, Json(b): Json<Value>) -> Json<Value> {
+        s.2.lock().unwrap().push(b);
+        Json(json!({ "watching": 1 }))
+    }
+    async fn owner(State(s): State<Service>, Json(b): Json<Value>) -> Json<Value> {
+        s.1.lock().unwrap().insert("owner".into(), b);
+        Json(json!({ "reachable": true }))
+    }
+    async fn kept(State(s): State<Service>) -> Json<Value> {
+        let all = s.1.lock().unwrap();
+        Json(json!({ "setup": all.get("owner").map(|o| o["setup"].clone()) }))
+    }
+    async fn send_code(State(s): State<Service>) -> StatusCode {
+        match s.1.lock().unwrap().contains_key("owner") {
+            true => StatusCode::NO_CONTENT,
+            false => StatusCode::NOT_FOUND,
+        }
+    }
+    async fn use_code(State(s): State<Service>, Json(b): Json<Value>) -> Response {
+        match (b["code"] == "12345678", s.1.lock().unwrap().get("owner")) {
+            (true, Some(o)) => Json(json!({ "key": KEY, "setup": o["setup"] })).into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    async fn visits(UrlPath(t): UrlPath<String>) -> Json<Value> {
+        let seen = json!([{ "path": "a.txt", "opened": 1, "downloads": 2, "at": 5 }]);
+        Json(
+            json!([{ "id": t, "device": "d", "at": 1, "last": 9, "spent": 8, "here": true, "files": seen, "city": "Pune" }]),
+        )
+    }
     async fn used(State(s): State<Service>) -> Json<Value> {
         let tokens: Vec<String> = s.0.lock().unwrap().keys().cloned().collect();
         let all = tokens.iter().flat_map(|t| s.shown(t)).flat_map(|i| i.1);
@@ -126,6 +161,10 @@ async fn serve(s: Service) -> String {
         .route("/api/state", get(state))
         .route("/api/used", get(used))
         .route("/api/links/{t}", put(write).get(items).delete(remove))
+        .route("/api/owner", put(owner).get(kept))
+        .route("/login", post(send_code).put(use_code))
+        .route("/api/links/{t}/progress", put(progress))
+        .route("/api/links/{t}/visits", get(visits))
         .route("/api/pair/{t}", put(offer).get(answered).delete(ended))
         .route("/pair/{t}", get(offered).put(answer))
         .with_state(s);
@@ -191,6 +230,44 @@ impl World {
         let l = self.e.share(Some(&self.drive), path, set).await?;
         self.e.follow_files().await.unwrap();
         Ok(l)
+    }
+
+    /// Shares something that is not on a drive.
+    async fn share_pc(&self, path: &Path, set: LinkSettings) -> Result<SharedLink, TdError> {
+        self.e.share(Some(""), &path.to_string_lossy(), set).await
+    }
+
+    /// Waits for the work on links to files of this PC.
+    async fn until(&self, what: &str, done: impl AsyncFn() -> bool) {
+        for _ in 0..600 {
+            self.e.follow_local_files().await;
+            if done().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{what}");
+    }
+
+    /// Starts the work and waits until some blocks were sent.
+    async fn begin(&self, blocks: u64) -> u64 {
+        let (e, start) = (self.e.clone(), self.telegram.blocks_received());
+        tokio::spawn(async move { e.follow_local_files().await });
+        for _ in 0..800 {
+            if self.telegram.blocks_received() >= start + blocks {
+                return start;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("nothing was sent");
+    }
+
+    async fn shows(&self, token: &str, name: &str, data: &[u8]) {
+        let there = async || match self.service.shown(token).into_iter().find(|i| i.0 == name) {
+            Some((_, copies)) => self.content(&copies).await.as_deref() == Some(data),
+            None => false,
+        };
+        self.until(&format!("{name} is not shown"), there).await;
     }
 
     async fn content(&self, copies: &[(String, i32)]) -> Option<Vec<u8>> {
@@ -511,4 +588,297 @@ async fn another_pc_gets_the_set_up_with_a_code() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the other PC was not let in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_pc_signs_in_with_a_code_from_the_chat() {
+    let w = World::new(None).await;
+    w.e.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
+    let name = w.e.sharing_status().url.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let new = DriveEngine::open(dir.path().into(), true).await.unwrap();
+    assert!(matches!(
+        new.request_login_code(&name).await,
+        Err(TdError::InvalidInput(_))
+    ));
+    w.e.tell_owner().await.unwrap();
+    let kept = w.service.1.lock().unwrap()["owner"].to_string();
+    assert!(!kept.contains(&"ab".repeat(16)), "the set-up is locked");
+
+    new.request_login_code(&name).await.unwrap();
+    assert!(new.join_pairing(&name, "0000 0000").await.is_err());
+    new.join_pairing(&name, "1234 5678").await.unwrap();
+    assert_eq!(new.snapshot().await.api_id, 4711);
+    assert!(new.sharing_status().ready && !new.sharing_status().managed);
+}
+
+const TOKEN: &str = "token-of-cloudflare-with-some-length";
+
+/// Another PC of the same user, which is a second engine at the same Telegram.
+async fn second_pc(w: &World, dir: &Path) -> Arc<DriveEngine> {
+    DriveEngine::open_on(dir.into(), Some(w.telegram.clone()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_sign_in_brings_everything_back() {
+    let w = World::new(Some("correct horse")).await;
+    w.e.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
+    w.e.update_settings(SettingsPatch {
+        theme: Some(ThemeMode::Dark),
+        ..Default::default()
+    })
+    .unwrap();
+    w.save("/a.txt", b"secret").await;
+    w.uploaded().await;
+    w.e.sync_now(None).await.unwrap();
+    w.e.tell_owner().await.unwrap();
+
+    // Without a token for Cloudflare nothing is shared, and nobody was asked about the keys.
+    let d = tempfile::tempdir().unwrap();
+    let new = second_pc(&w, d.path()).await;
+    assert!(
+        new.follow_account(true).await.unwrap().is_empty(),
+        "its passphrase is missing"
+    );
+    assert_eq!(new.config().theme, ThemeMode::Dark);
+    assert!(!new.sharing_status().ready);
+
+    w.e.keep_cloudflare(TOKEN, "1.0.0").unwrap();
+    w.e.update_settings(SettingsPatch {
+        keep_keys: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    w.e.tell_owner().await.unwrap();
+    let kept = w.service.1.lock().unwrap()["owner"].to_string();
+    assert!(!kept.contains(TOKEN), "the service sees only locked data");
+
+    let d = tempfile::tempdir().unwrap();
+    let new = second_pc(&w, d.path()).await;
+    let added = new.follow_account(true).await.unwrap();
+    assert_eq!(added.len(), 1);
+    assert!(added[0].encryption_enabled, "nobody had to type the passphrase");
+    assert_eq!(new.list_folder(None, "/").await.unwrap()[0].path, "/a.txt");
+    assert!(new.sharing_status().ready && new.sharing_status().managed);
+    assert!(new.config().keep_keys.on);
+    let raw = std::fs::read_to_string(d.path().join("config.json")).unwrap();
+    assert!(!raw.contains(TOKEN) && !raw.contains("drive_keys"));
+
+    // The second PC has no token of its own, and the one of the first PC stays.
+    new.disconnect_sharing().unwrap();
+    let url = w.e.sharing_status().url.unwrap();
+    new.connect_sharing(&url, KEY).await.unwrap();
+    new.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
+    new.tell_owner().await.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let third = second_pc(&w, d.path()).await;
+    assert!(third.bring_back_setup().await.unwrap());
+    assert!(third.sharing_status().managed);
+
+    // Switched off on one PC, the keys are gone for all.
+    new.update_settings(SettingsPatch {
+        keep_keys: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    new.tell_owner().await.unwrap();
+    w.e.tell_owner().await.unwrap();
+    assert!(!w.e.config().keep_keys.on);
+    let d = tempfile::tempdir().unwrap();
+    let fourth = second_pc(&w, d.path()).await;
+    assert!(fourth.follow_account(true).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_file_opens_encrypted_drives() {
+    let w = World::new(Some("correct horse")).await;
+    w.e.set_credentials(4711, &"ab".repeat(16)).await.unwrap();
+    w.save("/a.txt", b"secret").await;
+    w.uploaded().await;
+    w.e.sync_now(None).await.unwrap();
+    let file = w.e.export_setup("password of the file").await.unwrap();
+
+    let d = tempfile::tempdir().unwrap();
+    let new = second_pc(&w, d.path()).await;
+    assert!(new.import_setup(&file, "another password").await.is_err());
+    new.import_setup(&file, "password of the file").await.unwrap();
+    assert_eq!(new.follow_account(true).await.unwrap().len(), 1);
+    assert_eq!(new.list_folder(None, "/").await.unwrap()[0].path, "/a.txt");
+}
+
+/// A file that was not changed just now, so that nothing waits for it.
+fn put_file(path: &Path, data: &[u8], age: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, data).unwrap();
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_outside_the_drives_is_shared_at_once_and_opens_when_it_is_sent() {
+    let w = World::new(None).await;
+    let pc = tempfile::tempdir().unwrap();
+    let file = pc.path().join("film.mkv");
+    let big: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    put_file(&file, &big, 60);
+    w.telegram.set_block_delay(Duration::from_millis(40));
+    let l = w.share_pc(&file, open()).await.unwrap();
+    assert!(l.here && l.pc.is_some() && l.drive_id.is_none() && l.waiting == 1);
+    assert!(w.service.shown(&l.token).is_empty(), "the link exists before the file");
+    w.shows(&l.token, "film.mkv", &big).await;
+    let told = w.service.2.lock().unwrap().clone();
+    assert!(told.iter().any(|p| p["path"] == "film.mkv" && p["total"] == 5_000_000));
+    let info = w.e.shareable(Some(""), &file.to_string_lossy()).await.unwrap();
+    assert_eq!(info.link.unwrap().token, l.token);
+
+    // Changed: the same address, and the old copy goes.
+    let (_, _, old) = w.file(&l.token).await;
+    put_file(&file, b"new cut", 30);
+    w.shows(&l.token, "film.mkv", b"new cut").await;
+    w.until("the old copy stays", async || w.content(&old).await.is_none())
+        .await;
+
+    // Deleted: visitors keep the last version. A new file with that name is not shared by accident.
+    std::fs::remove_file(&file).unwrap();
+    w.until("not noticed", async || w.e.shared_links().await.unwrap()[0].deleted)
+        .await;
+    assert_eq!(w.file(&l.token).await.1, b"new cut");
+    put_file(&file, b"private", 20);
+    w.until("no problem shown", async || {
+        w.e.shared_links().await.unwrap()[0].problem.is_some()
+    })
+    .await;
+    assert_eq!(w.file(&l.token).await.1, b"new cut");
+    w.share_pc(&file, open()).await.unwrap();
+    w.shows(&l.token, "film.mkv", b"private").await;
+
+    let visits = w.e.link_visits(&l.token).await.unwrap();
+    assert_eq!(
+        (visits[0].city.as_deref(), visits[0].files[0].downloads),
+        (Some("Pune"), 2)
+    );
+    assert!(w.e.link_visits("unknown").await.is_err());
+
+    let (_, _, last) = w.file(&l.token).await;
+    w.e.remove_link(&l.token).await.unwrap();
+    assert!(w.content(&last).await.is_none());
+    assert!(file.exists(), "the file itself is not touched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_outside_the_drives_is_followed() {
+    let w = World::new(None).await;
+    let pc = tempfile::tempdir().unwrap();
+    let dir = pc.path().join("Trip");
+    for (f, d) in [
+        ("a.txt", "one"),
+        ("Day 2/b.txt", "two"),
+        ("desktop.ini", "x"),
+        ("empty", ""),
+    ] {
+        put_file(&dir.join(f), d.as_bytes(), 60);
+    }
+    let l = w.share_pc(&dir, open()).await.unwrap();
+    assert_eq!((l.files, l.waiting), (3, 2));
+    w.shows(&l.token, "a.txt", b"one").await;
+    w.shows(&l.token, "Day 2/b.txt", b"two").await;
+    let sent = w.telegram.blocks_received();
+    std::fs::create_dir(dir.join("Later")).unwrap();
+    std::fs::rename(dir.join("a.txt"), dir.join("Later/a.txt")).unwrap();
+    w.shows(&l.token, "Later/a.txt", b"one").await;
+    assert_eq!(w.telegram.blocks_received(), sent, "a moved file is not sent again");
+    std::fs::remove_file(dir.join("Day 2/b.txt")).unwrap();
+    std::fs::write(dir.join("now.txt"), "just saved").unwrap();
+    w.shows(&l.token, "now.txt", b"just saved").await;
+    let names: Vec<String> = w.service.shown(&l.token).into_iter().map(|i| i.0).collect();
+    assert!(!names.contains(&"Day 2/b.txt".to_string()), "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_a_file_survives_pauses_errors_and_a_deleted_channel() {
+    let w = World::new(None).await;
+    let pc = tempfile::tempdir().unwrap();
+    let file = pc.path().join("big.bin");
+    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i % 249) as u8).collect();
+    put_file(&file, &big, 60);
+    w.telegram.set_block_delay(Duration::from_millis(20));
+    let l = w.share_pc(&file, open()).await.unwrap();
+    let start = w.begin(5).await;
+    // Other settings do not stop it.
+    assert_eq!(w.share_pc(&file, open()).await.unwrap().token, l.token);
+    w.shows(&l.token, "big.bin", &big).await;
+    let blocks = (big.len() as u64).div_ceil(512 * 1024);
+    assert_eq!(
+        w.telegram.blocks_received() - start,
+        blocks,
+        "every block was sent once"
+    );
+
+    let second = pc.path().join("second.bin");
+    put_file(&second, &big, 60);
+    let s = w.share_pc(&second, open()).await.unwrap();
+    let start = w.begin(5).await;
+    w.e.pause_uploads(true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let held = w.telegram.blocks_received();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(held > start && held < start + blocks, "{held} of {start} + {blocks}");
+    assert_eq!(w.telegram.blocks_received(), held, "nothing is sent while paused");
+    assert!(w.e.shared_links().await.unwrap().iter().all(|l| l.problem.is_none()));
+    w.e.pause_uploads(false).await;
+    w.shows(&s.token, "second.bin", &big).await;
+    assert!(
+        w.telegram.blocks_received() <= start + blocks + 1,
+        "it goes on where it stopped"
+    );
+
+    // The channel is deleted on Telegram: a new one is made.
+    let (_, _, copies) = {
+        let (n, c) = w.service.shown(&s.token)[0].clone();
+        (n, (), c)
+    };
+    w.telegram.delete_channel_remotely(&copies[0].0);
+    let third = pc.path().join("third.txt");
+    put_file(&third, b"third", 60);
+    let t = w.share_pc(&third, open()).await.unwrap();
+    w.shows(&t.token, "third.txt", b"third").await;
+    w.e.follow_files().await.unwrap();
+    w.shows(&s.token, "second.bin", &big).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_must_not_be_shared_is_refused() {
+    let w = World::new(None).await;
+    for p in [
+        w._dir.path(),
+        &w._dir.path().join("sharing"),
+        Path::new("C:\\"),
+        Path::new("a.txt"),
+    ] {
+        assert!(w.share_pc(p, open()).await.is_err(), "{p:?}");
+    }
+    let pc = tempfile::tempdir().unwrap();
+    let none = w.share_pc(&pc.path().join("none.txt"), open()).await;
+    assert!(matches!(none, Err(TdError::NotFound(_))));
+
+    // An ended link is emptied, also while its file is being sent.
+    let file = pc.path().join("a.bin");
+    put_file(&file, &vec![7; 20_000_000], 60);
+    w.telegram.set_block_delay(Duration::from_millis(30));
+    let l = w.share_pc(&file, open()).await.unwrap();
+    w.begin(3).await;
+    w.share_pc(&file, LinkSettings::default()).await.unwrap();
+    w.telegram.set_block_delay(Duration::from_millis(0));
+    for _ in 0..20 {
+        w.e.follow_local_files().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(w.service.shown(&l.token).is_empty());
+    let left = std::fs::read_to_string(w._dir.path().join("sharing-uploads.json"));
+    assert_eq!(left.unwrap(), "{}", "nothing is kept of a closed link");
+    w.share_pc(&file, open()).await.unwrap();
+    w.shows(&l.token, "a.bin", &vec![7; 20_000_000]).await;
 }

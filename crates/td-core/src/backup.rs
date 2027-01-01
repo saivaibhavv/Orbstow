@@ -170,7 +170,7 @@ impl DriveRuntime {
     pub async fn needs_backup(&self) -> bool {
         let done: Option<u64> = self.db.get("backed_up_rev").and_then(|s| s.parse().ok());
         let idx = self.index.read().await;
-        let empty = idx.iter().next().is_none() && idx.meta().home.is_none();
+        let empty = idx.iter().next().is_none() && idx.meta().home.is_none() && idx.meta().look.is_none();
         !empty && done != Some(idx.rev())
     }
 
@@ -197,6 +197,17 @@ impl DriveRuntime {
     /// Merges changes from other PCs and saves a snapshot if anything here changed.
     pub async fn sync_index(&self) -> TdResult<SyncOutcome> {
         let _one_at_a_time = self.sync_lock.lock().await;
+        let outcome = self.sync_index_now().await?;
+        self.synced.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(outcome)
+    }
+
+    /// Everything that other PCs have saved until now is known here.
+    pub(crate) fn synced_since_start(&self) -> bool {
+        self.synced.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn sync_index_now(&self) -> TdResult<SyncOutcome> {
         let mut outcome = SyncOutcome::default();
         let dirty = self.needs_backup().await;
         // Read first: a `match` on the guard itself would hold the lock while creating the channel.
@@ -356,6 +367,7 @@ impl DriveRuntime {
         let ours = self.index.read().await.export(None);
         ours.nodes.len() == theirs.nodes.len()
             && ours.meta.folders.len() == theirs.meta.folders.len()
+            && ours.meta.look == theirs.meta.look
             && ours.nodes.iter().zip(&theirs.nodes).all(|(a, b)| {
                 let copies = |n: &Node| n.parts.iter().filter(|p| p.copy.is_some()).count();
                 a.path == b.path && a.mtime == b.mtime && same_parts(a, b) && copies(a) == copies(b)
@@ -510,10 +522,16 @@ impl DriveRuntime {
             found.sort_by_key(|s| s.msg_id);
             if let Some(newest) = found.last() {
                 if let Some(meta) = &newest.crypto {
-                    let phrase = passphrase
-                        .ok_or_else(|| TdError::AuthRequired("Enter the passphrase of this encrypted drive".into()))?;
                     self.index.write().await.update_meta(|m| m.crypto = Some(meta.clone()));
-                    self.enable_encryption(phrase).await?;
+                    match (passphrase, self.take_spare_key(meta)) {
+                        (Some(phrase), _) => self.enable_encryption(phrase).await?,
+                        (None, Some(key)) => self.store_key(key)?,
+                        (None, None) => {
+                            return Err(TdError::AuthRequired(
+                                "Enter the passphrase of this encrypted drive".into(),
+                            ))
+                        }
+                    }
                 }
                 let d = self.download_snapshot(home, newest).await?;
                 self.save_base(newest.msg_id, 0, &d)?;

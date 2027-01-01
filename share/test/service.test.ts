@@ -1,6 +1,6 @@
 import { SELF } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
-import type { Item, LinkInput, LinkState } from "../src/types";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Item, LinkInput, LinkState, Visit } from "../src/types";
 import { zip, zipSize } from "../src/zip";
 import { content } from "./telegram.fake";
 
@@ -79,7 +79,8 @@ describe("files that are not ready", () => {
     expect((await info(t)).state).toBe("open");
 
     const folder = await share({ kind: "folder", name: "F", items: [film, { ...film, path: "b.mp4", parts: [] }] });
-    expect((await info(folder)).items).toHaveLength(1);
+    expect((await info(folder)).items.map((i: { ready: boolean }) => i.ready)).toEqual([true, false]);
+    expect((await get(folder, "b.mp4")).status).toBe(404);
     const deleted = await share({ items: [] });
     expect((await info(deleted)).state).toBe("gone");
   });
@@ -114,6 +115,22 @@ describe("a visitor", () => {
     const etag = r.headers.get("etag")!;
     expect((await get(t, film.path, "", { "if-none-match": etag })).status).toBe(304);
     expect((await get(t, film.path, "", { range: "bytes=0-1", "if-range": '"old"' })).status).toBe(200);
+  });
+
+  it("never mixes two versions of a large file", async () => {
+    // Twenty parts, and only the last one is new.
+    const parts = Array.from({ length: 20 }, (_, i) => ({ c: `-100123456789${i}`, m: 1000 + i, size: 50_000 }));
+    const big = { ...film, size: 1_000_000, parts };
+    const t = await share({ items: [big] });
+    const old = await get(t);
+    const etag = old.headers.get("etag")!;
+    const middle = await get(t, film.path, "", { range: "bytes=949990-950009", "if-range": etag });
+    expect(middle.status).toBe(206);
+    expect(new Uint8Array(await middle.arrayBuffer())).toEqual(new Uint8Array(await old.arrayBuffer()).subarray(949_990, 950_010));
+    const last = { ...parts[19]!, m: 5000 };
+    await share({ items: [{ ...big, parts: [...parts.slice(0, 19), last] }] }, t);
+    const now = await get(t, film.path, "", { range: "bytes=900000-", "if-range": etag });
+    expect([now.status, now.headers.get("content-length")]).toEqual([200, "1000000"]);
   });
 
   it("is counted once an hour, and per download", async () => {
@@ -191,6 +208,176 @@ describe("a visitor", () => {
       expect(r.headers.get("content-security-policy")).toContain("sandbox");
       await r.arrayBuffer();
     }
+  });
+});
+
+describe("an open page", () => {
+  const open = async (t: string, origin = AT) => {
+    const r = await SELF.fetch(`${AT}/s/${t}/live`, { headers: { upgrade: "websocket", origin } });
+    const got: string[] = [];
+    r.webSocket?.accept();
+    r.webSocket?.addEventListener("message", (e) => void got.push(e.data as string));
+    return { status: r.status, ws: r.webSocket!, got };
+  };
+
+  it("is told about every change of its link, and of no other", async () => {
+    const [t, other] = [await share(), await share()];
+    const page = await open(t);
+    expect(page.status).toBe(101);
+    expect((await state(t))!.watching).toBe(1);
+    await share({}, other);
+    await share({ viewOnly: true }, t);
+    await expect.poll(() => page.got).toEqual(["changed"]);
+    const before = (await info(t)).items[0].version;
+    await share({ items: [{ ...film, parts: [{ c: "1", m: 9, size }] }] }, t);
+    expect((await info(t)).items[0].version).not.toBe(before);
+    await SELF.fetch(`${AT}/api/links/${t}`, { method: "DELETE", headers: auth });
+    await expect.poll(() => page.got).toHaveLength(3);
+    page.ws.send("ping");
+    await expect.poll(() => page.got.at(-1)).toBe("pong");
+    page.ws.close();
+    await expect.poll(async () => (await share({}, t), (await state(t))!.watching)).toBe(0);
+  });
+
+  it("sees how far the app is", async () => {
+    const t = await share({ items: [{ ...film, parts: [] }] });
+    const report = (body: object) => SELF.fetch(`${AT}/api/links/${t}/progress`, { method: "PUT", headers: auth, body: JSON.stringify(body) });
+    const step = { path: film.path, done: 5, total: 10 };
+    expect((await info(t)).progress).toBeNull();
+    const page = await open(t);
+    expect(await (await report(step)).json()).toEqual({ watching: 1 });
+    await expect.poll(() => page.got.map((m) => JSON.parse(m))).toEqual([step]);
+    expect(await info(t)).toMatchObject({ state: "soon", size, type: "video/mp4", progress: step });
+    await share({}, t);
+    await expect.poll(() => page.got.at(-1)).toBe("changed");
+    expect(await info(t)).toMatchObject({ state: "open", progress: null });
+    page.ws.close();
+  });
+
+  it("is told when the last allowed download starts", async () => {
+    const t = await share({ maxDownloads: 1 });
+    const page = await open(t);
+    await (await get(t, film.path, "?dl=1")).body?.cancel();
+    await expect.poll(() => page.got).toEqual(["changed"]);
+    page.ws.close();
+  });
+
+  it("is only served to its own address", async () => {
+    const t = await share();
+    expect((await open(t, "https://elsewhere.test")).status).toBe(403);
+    expect((await SELF.fetch(`${AT}/s/${t}/live`)).status).toBe(426);
+  });
+});
+
+describe("visits", () => {
+  const visits = async (t: string) => (await SELF.fetch(`${AT}/api/links/${t}/visits`, { headers: auth })).json<Visit[]>();
+  const come = async (t: string, cookie = "", agent = "Phone") => {
+    const r = await SELF.fetch(`${AT}/s/${t}/info?screen=1080x2400&model=Pixel%209&from=chat.example`, {
+      headers: { cookie, "user-agent": agent, "accept-language": "de-DE,de;q=0.9", "cf-connecting-ip": "203.0.113.77" },
+    });
+    const cookies = r.headers.getSetCookie().map((c) => c.split(";")[0]!);
+    return { ...(await r.json<Record<string, any>>()), cookies };
+  };
+
+  it("show the app who came with which device, and what was opened and downloaded", async () => {
+    const t = await share();
+    const first = await come(t);
+    expect(first.visit).toMatch(/^\w{32}$/);
+    const again = await come(t, first.cookies.join("; "));
+    expect(again.visit).toBe(first.visit);
+    const later = await come(t, first.cookies.find((c) => c.startsWith("d_"))!);
+    expect(later.visit).not.toBe(first.visit);
+
+    const r = await SELF.fetch(`${AT}/s/${t}/live`, { headers: { upgrade: "websocket", origin: AT } });
+    const ws = r.webSocket!;
+    ws.accept();
+    ws.send(JSON.stringify({ visit: first.visit, file: film.path }));
+    ws.send(JSON.stringify({ file: "not in the link" }));
+    const mine = async () => (await visits(t)).find((v) => v.id === first.visit)!;
+    await expect.poll(async () => (await mine()).here).toBe(true);
+    await new Promise((d) => setTimeout(d, 60));
+    await (await get(t, film.path, "?dl", { cookie: first.cookies.join("; ") })).arrayBuffer();
+    ws.close();
+    await expect.poll(async () => (await mine()).here).toBe(false);
+    const v = await mine();
+    expect(v).toMatchObject({ model: "Pixel 9", agent: "Phone", screen: "1080x2400", from: "chat.example", language: "de-DE", ip: "203.0.113.x" });
+    expect(v.spent).toBeGreaterThan(40);
+    expect(v.files).toMatchObject([{ path: film.path, opened: 1, downloads: 1 }]);
+
+    const all = await visits(t);
+    expect(all).toHaveLength(2);
+    expect(new Set(all.map((x) => x.device)).size).toBe(1);
+    expect(await state(t)).toMatchObject({ opens: 2, downloads: 1 });
+  });
+
+  it("count programs that download directly, and go with the link", async () => {
+    const t = await share();
+    await (await get(t, film.path, "?dl", { "user-agent": "curl/8" })).arrayBuffer();
+    expect(await visits(t)).toMatchObject([{ agent: "curl/8", files: [{ downloads: 1, opened: 0 }] }]);
+    await SELF.fetch(`${AT}/api/links/${t}`, { method: "DELETE", headers: auth });
+    expect(await visits(t)).toEqual([]);
+    expect((await SELF.fetch(`${AT}/api/links/${t}/visits`)).status).toBe(404);
+  });
+
+  it("cannot be read or changed with the number of another link's visit", async () => {
+    const [t, other] = [await share(), await share()];
+    const foreign = await come(other);
+    const r = await SELF.fetch(`${AT}/s/${t}/live`, { headers: { upgrade: "websocket", origin: AT } });
+    const ws = r.webSocket!;
+    let closed = false;
+    ws.accept();
+    ws.addEventListener("close", () => void (closed = true));
+    ws.send(JSON.stringify({ visit: foreign.visit, file: film.path }));
+    await expect.poll(() => closed).toBe(true);
+    expect((await visits(other))[0]!.files).toEqual([]);
+    expect((await come(t, `v_${t}=${foreign.visit}`)).visit).not.toBe(foreign.visit);
+  });
+});
+
+describe("a code in the owner's chat", () => {
+  const said: { method: string; body: Record<string, any> }[] = [];
+  const real = globalThis.fetch;
+  const telegram = () =>
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (to, init) => {
+      if (!String(to).startsWith("https://api.telegram.org/")) return real(to as RequestInfo, init);
+      said.push({ method: String(to).split("/").at(-1)!, body: JSON.parse(init!.body as string) });
+      return Response.json({ ok: true });
+    });
+  afterEach(() => vi.restoreAllMocks());
+  const own = () => SELF.fetch(`${AT}/api/owner`, { method: "PUT", headers: auth, body: JSON.stringify({ chat: 42, setup: "locked" }) });
+  const ask = () => SELF.fetch(`${AT}/login`, { method: "POST" });
+  const enter = (code: string) => SELF.fetch(`${AT}/login`, { method: "PUT", body: JSON.stringify({ code }) });
+  const last = () => (said.at(-1)!.body.text as string).match(/(\d{4}) (\d{4})/)!.slice(1).join("");
+
+  it("lets one PC in, and not for guessing", async () => {
+    telegram();
+    expect((await ask()).status).toBe(404);
+    expect((await SELF.fetch(`${AT}/api/owner`, { method: "PUT", body: "{}" })).status).toBe(404);
+    const kept = (headers = {}) => SELF.fetch(`${AT}/api/owner`, { headers });
+    expect(await (await kept(auth)).json()).toEqual({ setup: null });
+    expect(await (await own()).json()).toEqual({ reachable: true });
+    expect(await (await kept(auth)).json()).toEqual({ setup: "locked" });
+    expect((await kept()).status).toBe(404);
+    expect((await ask()).status).toBe(204);
+    expect(said.at(-1)).toMatchObject({ method: "sendMessage", body: { chat_id: 42 } });
+    const first = last();
+    expect((await ask()).status).toBe(204);
+    const second = last();
+    expect((await enter(first)).status).toBe(404); // the newer one counts
+    expect(await (await enter(second)).json()).toEqual({ key: "test-key", setup: "locked" });
+    expect((await enter(second)).status).toBe(404);
+
+    expect((await ask()).status).toBe(204);
+    const third = last();
+    const wrong = third === "00000000" ? "11111111" : "00000000";
+    for (let i = 0; i < 5; i++) expect((await enter(wrong)).status).toBe(404);
+    expect((await enter(third)).status).toBe(404); // too many wrong ones
+    expect((await ask()).status).toBe(429); // three an hour
+
+    expect((await SELF.fetch(`${AT}/api/owner`, { method: "DELETE" })).status).toBe(404);
+    expect((await SELF.fetch(`${AT}/api/owner`, { method: "DELETE", headers: auth })).status).toBe(204);
+    expect(await (await kept(auth)).json()).toEqual({ setup: null });
+    expect((await ask()).status).toBe(404);
   });
 });
 

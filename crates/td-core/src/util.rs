@@ -152,6 +152,11 @@ pub fn is_temp_name(name: &str) -> bool {
         .any(|e| n.ends_with(e))
 }
 
+/// Files that Windows and macOS put into folders for themselves. They do not belong in a link.
+pub fn is_system_file(name: &str) -> bool {
+    ["desktop.ini", "thumbs.db", "ehthumbs.db", ".ds_store"].contains(&name.to_lowercase().as_str())
+}
+
 /// RFC 9110 HTTP date, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
 pub fn http_date(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)

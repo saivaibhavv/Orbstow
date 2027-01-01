@@ -4,7 +4,7 @@
 //! one deleted in the app behave the same.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::crypto::DriveKey;
+use crate::crypto::{CryptoMetadata, DriveKey};
 use crate::db::DriveDb;
 use crate::drives::DriveProfile;
 use crate::error::{TdError, TdResult};
@@ -80,6 +80,9 @@ pub struct DriveRuntime {
     pub telemetry: Mutex<TelemetryStore>,
     pub events: EventBus,
     key: StdRwLock<Option<Arc<DriveKey>>>,
+    spare_key: Mutex<Option<DriveKey>>,
+    /// The index was compared with Telegram since the start.
+    pub(crate) synced: AtomicBool,
     pub(crate) uploads: UploadQueue,
     pub(crate) folder_state: FolderState,
     pub(crate) safety: SafetyState,
@@ -136,6 +139,8 @@ impl DriveRuntime {
             storage,
             events,
             key: StdRwLock::new(key),
+            spare_key: Mutex::default(),
+            synced: Default::default(),
             uploads: UploadQueue::new(limiter),
             sync_lock: Default::default(),
             last_change_ms: AtomicI64::new(0),
@@ -182,7 +187,16 @@ impl DriveRuntime {
         self.key.read().unwrap().clone()
     }
 
-    fn store_key(&self, key: DriveKey) -> TdResult<()> {
+    /// A key that the user's other PC has left. It is used if the drive turns out to be encrypted.
+    pub(crate) fn offer_key(&self, key: DriveKey) {
+        *self.spare_key.lock().unwrap() = Some(key);
+    }
+
+    pub(crate) fn take_spare_key(&self, meta: &CryptoMetadata) -> Option<DriveKey> {
+        self.spare_key.lock().unwrap().take().filter(|k| k.matches(meta))
+    }
+
+    pub(crate) fn store_key(&self, key: DriveKey) -> TdResult<()> {
         crate::secrets::write_secret(&self.dir.join("key.dat"), &key.to_bytes())?;
         *self.key.write().unwrap() = Some(Arc::new(key));
         Ok(())

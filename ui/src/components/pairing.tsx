@@ -1,4 +1,4 @@
-import { Check, KeyRound } from "lucide-react";
+import { Check, KeyRound, Send } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Alert } from "@/knowns/ui/alert";
 import { Button } from "@/knowns/ui/button";
@@ -109,7 +109,26 @@ export function JoinPc() {
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
-  const ready = name.trim() !== "" && code.replace(/[^a-z0-9]/gi, "").length === 10;
+  const [asking, setAsking] = useState(false);
+  const [sent, setSent] = useState(false);
+  const plain = code.replace(/[^a-z0-9]/gi, "");
+  // Ten letters and digits from the other PC, or eight digits from the chat.
+  const ready = name.trim() !== "" && (plain.length === 10 || /^\d{8}$/.test(plain));
+
+  const send = async () => {
+    setAsking(true);
+    setError(null);
+    try {
+      await api.requestLoginCode(name);
+      setSent(true);
+      setCode("");
+      document.getElementById("join-code")?.focus();
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setAsking(false);
+    }
+  };
 
   const join = async () => {
     setWorking(true);
@@ -133,8 +152,9 @@ export function JoinPc() {
         open={open}
         onOpenChange={() => setOpen(false)}
         size="sm"
-        title="Sign in with your other PC"
-        description="Open Settings, Accounts there and choose “Show a code”."
+        className="text-left"
+        title="Sign in with a code"
+        description="On a PC where you are signed in, open Settings, Accounts and choose “Show a code”. Or let your bot send a code to your Telegram."
         footer={
           <Button size="md" type="submit" form="join-form" loading={working} disabled={!ready}>
             Continue
@@ -149,7 +169,7 @@ export function JoinPc() {
             if (ready && !working) void join();
           }}
         >
-          <Field id="join-name" label="Name">
+          <Field id="join-name" label="Name" hint="The part of your links after “orbstow-share.”, for example anna.">
             <Input id="join-name" size="lg" autoComplete="off" autoCapitalize="none" spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} data-autofocus />
           </Field>
           <Field id="join-code" label="Code">
@@ -158,13 +178,23 @@ export function JoinPc() {
               size="lg"
               autoComplete="off"
               spellCheck={false}
-              placeholder="ABCDE-FGHJK"
+              placeholder={sent ? "1234 5678" : "ABCDE-FGHJK"}
+              inputMode={sent ? "numeric" : undefined}
               className="font-mono"
               value={code}
               onChange={(e) => setCode(e.target.value.toUpperCase().slice(0, 14))}
             />
           </Field>
+          {sent && !error && (
+            <p role="status" className="flex gap-2 text-[12.5px] leading-relaxed text-muted-foreground">
+              <Check className="mt-0.5 size-4 flex-none text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              Sent. Open Telegram on your phone: the code is in the chat with your bot, “Orbstow sharing”. It works for 10 minutes.
+            </p>
+          )}
           {error && <Alert tone="danger">{error}</Alert>}
+          <Button type="button" size="md" variant="secondary" icon={<Send />} loading={asking} disabled={name.trim() === "" || working} onClick={() => void send()}>
+            {sent ? "Send a new code" : "Send a code to my Telegram"}
+          </Button>
         </form>
       </Dialog>
     </>

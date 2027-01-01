@@ -9,6 +9,7 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - One suite: `cargo test -p td-core --test drive_behaviour`
 - Real drive letters through rclone and WinFsp, no Telegram: `cargo test -p td-core --test explorer -- --ignored --test-threads=1`
 - Real Telegram, in its own test channels: `cargo run --release -p td-core --example live_check -- <data folder with a sign-in>`
+- A file of 4.6 GB in parts of the real size: `cargo test -p td-core --test large_files -- --ignored`
 - UI: in `ui/`, `npm run build` (type-checks too)
 - Service for links: in `share/`, `npm run check`, `npm test`, `npm run build` (packs it into `src-tauri/vendor/share.json.gz`).
   For the sandbox: `npx wrangler dev --port 8799 --var KEY:test-key --var 'ACCESS:{"username":"test_bot"}'`, then connect
@@ -49,6 +50,16 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - Bots cannot be added to a channel by id. The service reads copies in the `#td-shared` channel; the message `#td-service`
   there tells other PCs of the user where the service is.
 - `*\shell\Orbstow.Share` in the registry is written only by the installed app (`src-tauri/src/share.rs`), never by test copies.
+- A link to a file outside the drives belongs to the PC in `Source.pc`. Only that PC sends it, from `sharing/local.rs`, and its
+  pieces in the channel for copies carry `#td-piece` until the file is complete.
+- Folder backup (`pc_folders.rs`) is one way and compares size and time, without a list of its own. The list in `pc-folders/` only
+  says which files this PC sent: nothing else is ever moved or deleted in the backup.
+- The service never stores a whole IP address (`visitors.ts`), and the page tells visitors what the sender sees.
+- Sign-in codes come from the user's own bot. The set-up (`setup.rs`) is kept in the user's own service, locked with the service key, and has
+  the Cloudflare token. Keys of encrypted drives are in it only if the user switched that on, because the bot's chat opens it.
+- The `#td-service` note leads a plain sign-in to that set-up. PCs complete each other's set-up instead of replacing it.
+- Name and colour of a drive are in its index (`DriveLook` in `devices.rs`), so all PCs show the same. Letters belong to one PC.
+- PCs add drives of the account on their own, except for those in `left_out` (removed here, or not wanted before 1.0) and `#td-td-test-`.
 - Films that browsers cannot play are converted with Windows' own `MediaTranscoder` (`transcode.rs`). It is missing on Windows Server.
 - The public name must not contain "Telegram" (Telegram API terms 2.3), and sign-in must say the app is unofficial (2.2).
 

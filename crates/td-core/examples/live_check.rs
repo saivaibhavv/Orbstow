@@ -5,6 +5,9 @@
 //! With `ORBSTOW_SHARE_URL` and `ORBSTOW_SHARE_KEY` it also checks links with a sharing service,
 //! and with `ORBSTOW_FILM` (an AVI or WMV file) a film that is converted for the browser.
 //!
+//! With `--large` it only stores and reads a file with a part of 1900 MiB, and with `--setup` it only
+//! checks how another PC gets the set-up.
+//!
 //! It works in a temporary data folder with a *copy* of the sign-in. It creates two drives called
 //! "TD-TEST …" and at the end deletes exactly the channels that carry the tags of such drives.
 
@@ -14,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
+use futures_util::StreamExt;
 use grammers_client::tl;
 use td_core::config::AppConfig;
 use td_core::engine::{DriveEngine, DrivePatch, NewDrive};
@@ -23,6 +27,7 @@ use td_core::storage::StorageBackend;
 use td_core::telegram::{AccountClient, DriveStorage};
 
 const MIB: usize = 1 << 20;
+const SHARED: &str = "#td-td-test-shared";
 const HELLO: &str = "hello from the live check";
 
 fn copy_sign_in(from: &Path, to: &Path) -> Result<()> {
@@ -246,6 +251,8 @@ async fn run(e: &Arc<DriveEngine>, tags: &mut Vec<String>) -> Result<()> {
     );
     println!("sync incl. remote deletion   {:?}", t.elapsed());
 
+    folder_backup(e, &b.id, "/PC/Work").await?;
+
     // Another PC: remove the drive here and restore it from Telegram.
     let t = Instant::now();
     e.remove_drive(&a.id, false).await?;
@@ -356,6 +363,8 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<Str
             == 404
     );
     println!("switch a link off            {:?}", t.elapsed());
+    pc_file(e, links).await?;
+    code_from_the_chat(e).await?;
 
     if let Ok(film) = std::env::var("ORBSTOW_FILM") {
         let (name, data) = (Path::new(&film).file_name().context("no name")?, fs::read(&film)?);
@@ -410,6 +419,221 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<Str
     Ok(())
 }
 
+/// A folder of this PC: everything arrives, and a renamed file is not sent again.
+async fn folder_backup(e: &Arc<DriveEngine>, drive: &str, target: &str) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (photo, inner) = (noise(3 * MIB + 5), dir.path().join("2026"));
+    fs::create_dir(&inner)?;
+    fs::write(inner.join("photo.jpg"), &photo)?;
+    fs::write(dir.path().join("note.txt"), HELLO)?;
+    let t = Instant::now();
+    let f = e.add_pc_folder(dir.path(), drive, Some(target), false).await?;
+    let rt = e.runtime(Some(drive)).await?;
+    let wait = async |path: String| -> Result<Node> {
+        let t = Instant::now();
+        loop {
+            let n = rt.index.read().await.get(&path).cloned();
+            if let Some(n) = n.filter(|n| n.pending.is_none()) {
+                return Ok(n);
+            }
+            ensure!(
+                t.elapsed() < Duration::from_secs(90),
+                "{path} is not in the backup: {:?}",
+                e.pc_folder_views().await
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let first = wait(format!("{target}/2026/photo.jpg")).await?;
+    wait(format!("{target}/note.txt")).await?;
+    println!("a folder is backed up        {:?}", t.elapsed());
+    let t = Instant::now();
+    fs::rename(inner.join("photo.jpg"), dir.path().join("renamed.jpg"))?;
+    let moved = wait(format!("{target}/renamed.jpg")).await?;
+    ensure!(
+        moved
+            .parts
+            .iter()
+            .map(FilePart::tag)
+            .eq(first.parts.iter().map(FilePart::tag)),
+        "a renamed file was sent again"
+    );
+    println!("a renamed file in there      {:?}", t.elapsed());
+    let mut data = rt.read(&moved, 0, moved.size).await?;
+    let mut got = Vec::new();
+    while let Some(piece) = data.next().await {
+        got.extend_from_slice(&piece?);
+    }
+    ensure!(got == photo, "the backup differs");
+    e.remove_pc_folder(&f.id)?;
+    Ok(())
+}
+
+/// A file outside the drives, and what the service tells about the visitor.
+async fn pc_file(e: &Arc<DriveEngine>, links: &mut Vec<String>) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = noise(5 * MIB + 3);
+    let path = dir.path().join("from this pc.bin");
+    fs::write(&path, &data)?;
+    let t = Instant::now();
+    let open = LinkSettings {
+        open: true,
+        ..Default::default()
+    };
+    let l = e.share(Some(""), &path.to_string_lossy(), open).await?;
+    links.push(l.token.clone());
+    let web = td_core::sharing::http_client()?;
+    loop {
+        let r = web.get(format!("{}/f/from%20this%20pc.bin?dl=1", l.url)).send().await?;
+        if r.status().is_success() {
+            ensure!(r.bytes().await? == data, "the shared file of this PC differs");
+            break;
+        }
+        ensure!(t.elapsed() < Duration::from_secs(120), "the file never arrived");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("a file of this PC by link    {:?}", t.elapsed());
+    visit(&l.url, "from this pc.bin").await?;
+    let visits = e.link_visits(&l.token).await?;
+    let v = visits.first().context("the visit is not listed")?;
+    let known = [&v.agent, &v.country, &v.network, &v.ip].map(Option::is_some);
+    println!(
+        "visits with program, country, network, address: {} {known:?}",
+        visits.len()
+    );
+    Ok(())
+}
+
+/// The user's bot sends a code to their chat, and an empty data folder signs in with it.
+async fn code_from_the_chat(e: &Arc<DriveEngine>) -> Result<()> {
+    let url = e.sharing_status().url.context("no service")?;
+    let web = td_core::sharing::http_client()?;
+    let key = std::env::var("ORBSTOW_SHARE_KEY")?;
+    let state = web.get(format!("{url}/api/state")).bearer_auth(key).send().await?;
+    let state: serde_json::Value = serde_json::from_str(&state.text().await?)?;
+    let bot = state["bot"].as_str().context("the service has no bot")?;
+    let t = Instant::now();
+    e.tell_owner().await?;
+    let client = e
+        .accounts()
+        .get(&e.config().accounts[0].id)
+        .context("signed out")?
+        .raw();
+    let chat = client.resolve_username(bot).await?.context("the bot was not found")?;
+    let chat = chat.to_ref().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let chat = chat.context("the bot cannot be addressed")?;
+    let last = client.iter_messages(chat).next().await?.map_or(0, |m| m.id());
+
+    let dir = tempfile::tempdir()?;
+    let new = DriveEngine::open(dir.path().into(), false).await?;
+    new.request_login_code(&url).await?;
+    let code = loop {
+        let m = client.iter_messages(chat).next().await?.filter(|m| m.id() > last);
+        let digits = |t: &str| t.split(|c: char| !c.is_ascii_digit()).collect::<String>();
+        if let Some(c) = m.map(|m| digits(m.text())).and_then(|d| d.get(..8).map(String::from)) {
+            break c;
+        }
+        ensure!(t.elapsed() < Duration::from_secs(60), "no code in the chat");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    println!("a code in the chat           {:?}", t.elapsed());
+    ensure!(
+        new.join_pairing(&url, "0000 0000").await.is_err(),
+        "a wrong code was accepted"
+    );
+    new.join_pairing(&url, &code).await?;
+    ensure!(new.join_pairing(&url, &code).await.is_err(), "a code works only once");
+    let s = new.snapshot().await;
+    ensure!(!s.needs_credentials && s.sharing.ready, "the set-up did not arrive");
+    println!("a new PC has the set-up      {:?}", t.elapsed());
+    new.shutdown().await;
+    Ok(())
+}
+
+/// A new PC that only signed in with a phone number: its Telegram account leads to the set-up.
+async fn setup_after_a_plain_sign_in(from: &Path) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    copy_sign_in(from, dir.path())?;
+    let new = DriveEngine::open(dir.path().into(), false).await?;
+    new.use_test_channel(SHARED);
+    let t = Instant::now();
+    let back = new.bring_back_setup().await;
+    let c = new.config();
+    new.shutdown().await;
+    ensure!(back?, "the account did not lead to the set-up");
+    ensure!(!c.known_phone.is_empty(), "the set-up is not complete");
+    println!("set-up after a plain sign-in {:?}", t.elapsed());
+    Ok(())
+}
+
+/// Only what concerns other PCs of the user.
+async fn other_pcs(e: &Arc<DriveEngine>, from: &Path) -> Result<()> {
+    e.accounts().all().first().context("signed out")?.1.me().await?;
+    let var = |n: &str| std::env::var(n).with_context(|| format!("set {n}"));
+    e.connect_sharing(&var("ORBSTOW_SHARE_URL")?, &var("ORBSTOW_SHARE_KEY")?)
+        .await?;
+    code_from_the_chat(e).await?;
+    setup_after_a_plain_sign_in(from).await
+}
+
+/// A file with a part of the largest size. Takes a while: 2 GB up and down.
+async fn largest_part(e: &Arc<DriveEngine>, tags: &mut Vec<String>) -> Result<()> {
+    const PERIOD: usize = 1_048_573;
+    let (part, size) = (1900 * MIB as u64, 1900 * MIB as u64 + 7 * MIB as u64 + 11);
+    let d = e
+        .create_drive(NewDrive {
+            label: "TD-TEST Large".into(),
+            letter: "Y".into(),
+            ..Default::default()
+        })
+        .await?;
+    tags.push(d.marker_tag.clone());
+    let patch = DrivePatch {
+        part_size_mib: Some(1900),
+        ..Default::default()
+    };
+    e.update_drive(&d.id, patch).await?;
+    let pattern = bytes::Bytes::from(noise(PERIOD));
+    let p = pattern.clone();
+    let body = futures_util::stream::iter(0..size.div_ceil(PERIOD as u64)).map(move |i| {
+        let n = (size - i * PERIOD as u64).min(PERIOD as u64) as usize;
+        Ok::<_, std::io::Error>(p.slice(..n))
+    });
+    let rt = e.runtime(Some(&d.id)).await?;
+    rt.write_file("/large.bin", body, Some(size), None).await?;
+    let t = Instant::now();
+    while e.pending_uploads().await.0 > 0 {
+        ensure!(
+            t.elapsed() < Duration::from_secs(3600),
+            "{:?}",
+            e.snapshot().await.queue
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    println!("upload of 1907 MiB           {}", rate(size as usize, t.elapsed()));
+    let n = rt.index.read().await.get("/large.bin").cloned().context("large.bin")?;
+    let sizes: Vec<u64> = n.parts.iter().map(|p| p.size).collect();
+    ensure!(sizes == [part, size - part], "{sizes:?}");
+    let all = (0, size);
+    for (from, to) in [(part - 700_001, part + 900_001), (size - 5, size), all] {
+        let (t, mut at) = (Instant::now(), from);
+        let mut data = rt.read(&n, from, to).await?;
+        while let Some(piece) = data.next().await {
+            let piece = piece?;
+            let mut done = 0;
+            while done < piece.len() {
+                let p = (at % PERIOD as u64) as usize;
+                let n = (PERIOD - p).min(piece.len() - done);
+                ensure!(piece[done..done + n] == pattern[p..p + n], "wrong data at {at}");
+                (at, done) = (at + n as u64, done + n);
+            }
+        }
+        ensure!(at == to, "the end is missing");
+        println!("read {:>10} bytes        {:.1?}", to - from, t.elapsed());
+    }
+    Ok(())
+}
+
 async fn delete_test_channels(client: &AccountClient, storage: &DriveStorage, tags: &[String]) -> Result<()> {
     for (chat, about) in storage.discover_tagged_channels().await? {
         let mine = about
@@ -455,6 +679,8 @@ async fn main() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     copy_sign_in(&from, tmp.path())?;
     let e = DriveEngine::open(tmp.path().into(), false).await?;
+    // Never the channel with the real copies, nor its note about the real service.
+    e.use_test_channel(SHARED);
     e.start();
     // `--clean <tag>…` only deletes what other tests of the app left behind.
     let mut tags: Vec<String> = std::env::args().skip_while(|a| a != "--clean").skip(1).collect();
@@ -463,6 +689,8 @@ async fn main() -> Result<()> {
         "only drives called TD-TEST can be cleaned up"
     );
     let result = match tags.is_empty() {
+        true if std::env::args().any(|a| a == "--large") => largest_part(&e, &mut tags).await,
+        true if std::env::args().any(|a| a == "--setup") => other_pcs(&e, &from).await,
         true => run(&e, &mut tags).await,
         false => Ok(()),
     };

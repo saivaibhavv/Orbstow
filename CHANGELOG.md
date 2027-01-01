@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+**Folder backup**
+
+- Choose folders of this PC, such as Pictures or Documents. New and changed files go to your drive on their own, within seconds.
+- Files you delete on the PC stay in the backup, unless you choose that they go to the Trash of the drive as well.
+- Moved, renamed and copied files are not uploaded again. Changed files keep their older versions.
+- Files that are in use or not readable are listed with the reason and tried again.
+
+**Sharing**
+
+- Share any file or folder of this PC, not only files on a drive. The link works at once: its page shows the progress and opens the file when the upload is done.
+- **Share with Orbstow** is now in the right-click menu of every file and folder. Version 0.4.0 showed it only on your drives.
+- Windows 11 puts such entries under "Show more options". The new switch **Full right-click menu** under Settings, Sharing shows them at once.
+- See who opened a link: when and for how long, with which device and browser, from about where, and what was watched or downloaded. Visitors are told about it on the page, and only a shortened IP address is kept.
+- The page has a new look, with a new player, new viewers for photos, PDF files and text, and folders with previews, search and sorting.
+- Changes appear on open pages without reloading.
+- The share window is new, with a calendar and time for the end of a link, and a QR code.
+- New addresses use your Telegram name. The app asks before you change to another Cloudflare account, because old links would stop working. Your saved set-up is deleted from the account you leave.
+- Helper files of Windows and macOS no longer appear in shared folders.
+- A download that continues never mixes two versions of a very large file.
+- Long downloads go on when Telegram does not answer in time once, instead of stopping with an error.
+
+**Sign in without your other PC**
+
+- Your own bot can send a code to your Telegram. With it, a new PC gets everything you have set up.
+
+**The same on all your PCs**
+
+- Every PC with your account shows the same drives with the same names and colours. A new name reaches the other PCs on its own.
+- If a letter is already taken on a PC, the drive gets the next free one there. Drives you remove from a PC stay away from it.
+- You type your Telegram app, Cloudflare token and settings only once. They are kept locked in your own Cloudflare account and come back with every sign-in: with a code, a setup file, a phone number or a QR code.
+- A code from another PC and a setup file also open encrypted drives. For the other ways to sign in, you can switch that on under Settings, Accounts.
 
 ## 0.4.0
 

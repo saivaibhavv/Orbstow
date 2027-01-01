@@ -104,6 +104,11 @@ impl UploadLimiter {
 }
 
 impl UploadPermit {
+    pub(crate) fn for_bytes(mut self, bytes: u64) -> Self {
+        self.weigh(bytes);
+        self
+    }
+
     /// Big files take more units. The limit may be passed for a moment, which only delays the next.
     fn weigh(&mut self, bytes: u64) {
         let units = match bytes >> 20 {
@@ -898,6 +903,22 @@ impl DriveRuntime {
         let g = self.uploads.slots.lock().unwrap();
         let left = |s: &Slot| s.job.total - s.job.parts.iter().map(|p| p.size).sum::<u64>().min(s.job.total);
         (g.len() as u32, g.values().map(left).sum())
+    }
+
+    /// Files below a folder that are not on Telegram yet.
+    pub async fn pending_below(&self, folder: &str) -> (u32, u64) {
+        let inside = format!("{}/", key_of(folder));
+        let idx = self.index.read().await;
+        let g = self.uploads.slots.lock().unwrap();
+        let mut out = (0, 0);
+        for s in g.values() {
+            let files = idx.waiting_for(&s.job.id);
+            if files.iter().any(|p| key_of(p).starts_with(&inside)) {
+                out.0 += 1;
+                out.1 += s.job.total - s.job.parts.iter().map(|p| p.size).sum::<u64>().min(s.job.total);
+            }
+        }
+        out
     }
 
     pub async fn queue_items(&self, limit: usize) -> Vec<QueueItem> {

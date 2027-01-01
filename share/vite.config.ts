@@ -1,4 +1,6 @@
-import { cpSync, createReadStream, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, createReadStream, existsSync, readdirSync, readFileSync, statSync, watch } from "node:fs";
+import type { Duplex } from "node:stream";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
@@ -6,14 +8,30 @@ import { parseRange, typeOf } from "./src/http.ts";
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
-/** `SHARE_DEV=<folder> npx vite`: shows the files of a folder on this PC as shared links, /s/<file> or /s/all. */
+/** `SHARE_DEV=<folder> npx vite`: shows the files of a folder on this PC as shared links, /s/<file> or /s/all.
+ *  Open pages follow changes in the folder. `.link.json` in it sets the rules, for example {"viewOnly":true}. */
 function localFiles(folder: string): Plugin {
   const items = (only: string) =>
     (readdirSync(folder, { recursive: true }) as string[])
       .map((f) => f.replaceAll("\\", "/"))
-      .filter((f) => statSync(join(folder, f)).isFile() && (only === "all" || f === only))
-      .map((path) => ({ path, size: statSync(join(folder, path)).size, mtime: statSync(join(folder, path)).mtimeMs, type: typeOf(path) }));
-  const serve = (server: { middlewares: ViteDevServer["middlewares"] }) => {
+      .filter((f) => f !== ".link.json" && statSync(join(folder, f)).isFile() && (only === "all" || f === only))
+      .map((path) => ({ path, size: statSync(join(folder, path)).size, mtime: statSync(join(folder, path)).mtimeMs, type: typeOf(path), playable: false, version: String(statSync(join(folder, path)).mtimeMs), ready: !path.endsWith(".part") }));
+  const rules = () => (existsSync(join(folder, ".link.json")) ? JSON.parse(readFileSync(join(folder, ".link.json"), "utf8")) : {});
+  const open = new Set<Duplex>();
+  const serve = (server: Pick<ViteDevServer, "middlewares" | "httpServer">) => {
+      server.httpServer?.on("upgrade", (req, socket: Duplex) => {
+        if (!req.url?.endsWith("/live")) return;
+        const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        open.add(socket);
+        socket.on("close", () => open.delete(socket));
+        socket.on("error", () => open.delete(socket));
+      });
+      let soon: NodeJS.Timeout | undefined;
+      watch(folder, { recursive: true }, () => {
+        clearTimeout(soon);
+        soon = setTimeout(() => open.forEach((s) => s.write(Buffer.concat([Buffer.from([0x81, 7]), Buffer.from("changed")]))), 150);
+      });
       server.middlewares.use((req, res, next) => {
         const url = new URL(req.url!, "http://x");
         const m = url.pathname.match(/^\/s\/([^/]+)(?:\/(info|f)(?:\/(.*))?)?$/);
@@ -26,7 +44,7 @@ function localFiles(folder: string): Plugin {
         if (m[2] === "info") {
           res.setHeader("content-type", "application/json");
           const state = ["gone", "expired", "used-up", "password"].includes(token) ? { state: token } : null;
-          const open = { state: "open", kind: token === "all" ? "folder" : "file", name: token === "all" ? "Shared folder" : token, viewOnly: url.searchParams.has("v"), limited: token.startsWith("limited"), expires: null, items: items(token) };
+          const open = { state: "open", visit: null, kind: token === "all" ? "folder" : "file", name: token === "all" ? "Shared folder" : token, viewOnly: url.searchParams.has("v"), limited: token.startsWith("limited"), expires: null, progress: null, items: items(token), ...rules() };
           return res.end(JSON.stringify(state ?? open));
         }
         const file = join(folder, decodeURIComponent(m[3]!));

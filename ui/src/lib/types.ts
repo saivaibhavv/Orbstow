@@ -42,6 +42,10 @@ export interface AppConfig {
   max_concurrent_uploads: number;
   /** From an imported setup file, until the drives are restored. */
   known_drives?: { tag: string; label: string }[];
+  /** From an imported set-up, to fill in the sign-in. */
+  known_phone?: string;
+  /** Keys of encrypted drives are kept with the set-up in the user's own service. */
+  keep_keys: { on: boolean; at: number };
   drives: DriveProfile[];
   accounts: Account[];
 }
@@ -245,10 +249,15 @@ export interface Snapshot {
   sandbox: boolean;
   app_version: string;
   sharing: SharingStatus;
+  pc_folders: PcFolder[];
   /** The code that lets another PC in, while it is valid. */
   pairing: Pairing | null;
   /** This PC waits for another one to let it in. */
   joining: boolean;
+  /** The drives of a new account are being looked for. */
+  finding_drives: boolean;
+  /** The user's own service has the latest set-up. */
+  setup_saved: boolean;
 }
 
 export interface Pairing {
@@ -267,6 +276,47 @@ export interface SharingStatus {
   /** What the set-up does right now. */
   setup: string | null;
   jobs: SharingJob[];
+}
+
+/** A folder of this PC and its backup on a drive. */
+export interface PcFolder {
+  id: string;
+  source: string;
+  drive_id: string;
+  target: string;
+  /** What is deleted on the PC also goes to the Trash of the drive. */
+  delete_too: boolean;
+  paused: boolean;
+  status: {
+    state: "waiting" | "checking" | "sending" | "done" | "missing" | "problem";
+    files: number;
+    bytes: number;
+    /** New or changed files of this round, and how many of them are read. */
+    todo_files: number;
+    todo_bytes: number;
+    done_files: number;
+    done_bytes: number;
+    name: string;
+    checked_ms: number | null;
+    problem: string | null;
+    left_out: { name: string; reason: string }[];
+    left_out_count: number;
+    online_only: number;
+  };
+  /** Files that are read but not on Telegram yet. */
+  waiting_files: number;
+  waiting_bytes: number;
+}
+
+export interface PcPlace {
+  kind: "pictures" | "documents" | "desktop" | "videos" | "music" | "downloads";
+  path: string;
+}
+
+export interface PcFolderSize {
+  files: number;
+  bytes: number;
+  online_only: number;
 }
 
 export interface SharingJob {
@@ -296,16 +346,52 @@ export interface SharedLink {
   downloads: number;
   last_opened: number | null;
   days: Record<string, number>;
-  /** Null when the drive is not on this PC. */
+  /** Null when the drive is not on this PC, or the file is not on a drive. */
   drive_id: string | null;
   path: string;
   deleted: boolean;
   /** Films that browsers do not play get an MP4 copy. */
   playable: boolean;
   problem: string | null;
+  /** Name of the PC the file lies on, when it is not on a drive. */
+  pc: string | null;
+  /** That PC is this one. */
+  here: boolean;
+  /** Pages that show the link right now. */
+  watching: number;
+}
+
+/** One visit of a link. Cloudflare estimates the place from the address. */
+export interface Visit {
+  id: string;
+  /** The same browser has the same one on its next visit to this link. */
+  device: string;
+  at: number;
+  last: number;
+  /** How long the page was open, in milliseconds. */
+  spent: number;
+  /** The page is open right now. */
+  here: boolean;
+  /** An empty path stands for the whole folder as an archive. */
+  files: { path: string; opened: number; downloads: number; at: number }[];
+  agent: string | null;
+  model: string | null;
+  system: string | null;
+  screen: string | null;
+  from: string | null;
+  language: string | null;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  zone: string | null;
+  network: string | null;
+  ip: string | null;
+  edge: string | null;
+  protocol: string | null;
 }
 
 export interface Shareable {
+  /** Empty for a file of this PC that is not on a drive. Then the path is one in Windows. */
   drive_id: string;
   path: string;
   name: string;
@@ -409,7 +495,7 @@ export type SettingsPatch = Partial<
     AppConfig,
     "theme" | "start_on_login" | "check_updates" | "install_updates" | "automatic" | "auto_sync_interval_min" | "max_concurrent_uploads"
   >
->;
+> & { keep_keys?: boolean };
 
 export interface UpdateInfo {
   version: string;

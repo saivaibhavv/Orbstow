@@ -49,6 +49,6 @@ export const age = (points: { ts_ms: number }[]) => (ts: string) => {
   return s < 1 ? "now" : `-${s} s`;
 };
 
-export const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+export const baseName = (path: string) => path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 export const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
 export const joinPath = (dir: string, name: string) => (dir === "/" ? `/${name}` : `${dir}/${name}`);

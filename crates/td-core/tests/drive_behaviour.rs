@@ -333,8 +333,12 @@ async fn moving_between_folders_moves_the_messages() {
         b.is_some() && at == b
     })
     .await;
-    while rt.collect_garbage().await.unwrap() > 0 {}
-    assert_eq!(mem.part_count(), 1);
+    // The old message is given up right after the file is at its new place.
+    until("the old message to be deleted", async || {
+        rt.collect_garbage().await.unwrap();
+        mem.part_count() == 1
+    })
+    .await;
     assert_eq!(get(&rt, "/B/x.txt").await, b"hello");
 }
 

@@ -2,6 +2,7 @@ import { Check, CloudDownload, HardDrive, LockKeyhole, Plus } from "lucide-react
 import { useState, type ReactNode } from "react";
 import { cn } from "@/knowns/lib/utils";
 import { Button } from "@/knowns/ui/button";
+import { Spinner } from "@/knowns/ui/spinner";
 import { Stepper } from "@/knowns/ui/stepper";
 import { useNav } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
@@ -54,6 +55,7 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
   const needsApp = useSnap((s) => s.needs_credentials);
   const known = useSnap((s) => s.config.known_drives?.length ?? 0);
   const signedIn = useSnap((s) => s.signed_in);
+  const finding = useSnap((s) => s.finding_drives);
   const returning = useSnap((s) => s.config.drives.length > 0);
   const tools = useSnap((s) => s.tools);
   const toolsReady = tools.rclone_available && tools.winfsp_installed;
@@ -118,7 +120,12 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
             </div>
           </Panel>
         )}
-        {step === 3 && (
+        {step === 3 && finding && (
+          <Panel title="Looking for your drives" text="If you use Orbstow on another PC, your drives and settings appear here on their own.">
+            <Spinner className="mx-auto size-6" />
+          </Panel>
+        )}
+        {step === 3 && !finding && (
           <Panel
             title="Set up your first drive"
             text={

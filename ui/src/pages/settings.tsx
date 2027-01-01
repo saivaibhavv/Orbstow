@@ -1,4 +1,4 @@
-import { Download, ExternalLink, FileUp, Gauge, KeyRound, HardDrive, Heart, Info, LogOut, Monitor, MonitorSmartphone, Moon, Paintbrush, Plus, Power, Puzzle, RefreshCw, SlidersHorizontal, Sparkles, Sun, Trash2, UserRound, Wrench } from "lucide-react";
+import { Download, ExternalLink, FileUp, Gauge, KeyRound, DatabaseBackup, LockKeyhole, HardDrive, Heart, Info, LogOut, Monitor, MonitorSmartphone, Moon, Paintbrush, Plus, Power, Puzzle, RefreshCw, SlidersHorizontal, Sparkles, Sun, Trash2, UserRound, Wrench } from "lucide-react";
 import { useState } from "react";
 import { Fold } from "@/knowns/lib/motion";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/knowns/ui/accordion";
@@ -292,6 +292,12 @@ function Accounts() {
   const accounts = useSnap((s) => s.config.accounts);
   const apiId = useSnap((s) => s.api_id);
   const { addAccount } = useNav();
+  const sharing = useSnap((s) => s.sharing.ready);
+  const saved = useSnap((s) => s.setup_saved);
+  const encrypted = useSnap((s) => s.config.drives.some((d) => d.encryption_enabled));
+  const keepKeys = useSnap((s) => s.config.keep_keys.on);
+  const { run } = useAction();
+  const saveKeys = (keep_keys: boolean) => run("keys", () => api.updateSettings({ keep_keys }));
   const [exporting, setExporting] = useState(false);
   const [changing, setChanging] = useState(false);
   return (
@@ -315,7 +321,7 @@ function Accounts() {
         <Row
           icon={<MonitorSmartphone />}
           title="Set up another PC"
-          description="Show a code here and type it there, and the other PC is signed in with your settings and the list of drives. Without sharing, use a setup file."
+          description="Show a code here and type it there. The other PC is signed in and gets your settings and the same drives. Without sharing, use a setup file."
           below={
             <div className="flex flex-wrap gap-2">
               <ShowCode />
@@ -326,6 +332,25 @@ function Accounts() {
             </div>
           }
         />
+        {sharing && (
+          <Row
+            icon={<DatabaseBackup />}
+            title={saved ? "Your set-up is saved" : "Saving your set-up"}
+            description="Your Telegram app, Cloudflare access, settings and list of drives are kept locked in your own Cloudflare account. Any sign-in on another PC brings them back."
+          />
+        )}
+        {sharing && encrypted && (
+          <Row
+            icon={<LockKeyhole />}
+            title="Save the keys of encrypted drives too"
+            description={
+              keepKeys
+                ? "Other PCs open your encrypted drives without the passphrase. Whoever gets into your Telegram account can open them as well."
+                : "Other PCs ask for the passphrase of encrypted drives once."
+            }
+            control={<Switch checked={keepKeys} onCheckedChange={(keep_keys) => void saveKeys(keep_keys)} aria-label="Save the keys of encrypted drives too" />}
+          />
+        )}
         <Row
           icon={<KeyRound />}
           title="Your Telegram app"
