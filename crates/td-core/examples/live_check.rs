@@ -677,6 +677,16 @@ async fn named(e: &Arc<DriveEngine>, url: &str) -> Result<String> {
     println!("a name, works: {works}          {:?}", t.elapsed());
     ensure!(e.check_name(&name).await? == NameState::Yours);
     let named = e.sharing_status().url.context("no address")?;
+    let fresh = td_core::sharing::http_client()?;
+    let mut missed = 0;
+    for _ in 0..40 {
+        // Each over a new connection, so it can reach another server of Cloudflare.
+        let r = fresh.get(format!("{named}/name-check")).header("connection", "close");
+        missed += usize::from(r.send().await?.status() != 204);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    println!("new visitors who find it     {} of 40", 40 - missed);
+    ensure!(missed == 0, "the name does not work everywhere yet");
     ensure!(named != url && named.contains(&name));
     let web = td_core::sharing::http_client()?;
     for path in ["api/state", "login", "name-check"] {
@@ -1182,8 +1192,15 @@ async fn on_drive_in(e: &Arc<DriveEngine>, id: &str, dir: &str, url: &str, key: 
     if with_name {
         let name = e.sharing_status().url.unwrap_or_default();
         e.give_up_name().await?;
-        let status = td_core::sharing::http_client()?.get(&name).send().await?.status();
-        println!("the name is given up         it answers {status}");
+        let (t, web) = (Instant::now(), td_core::sharing::http_client()?);
+        while web.get(&name).send().await?.status() != 404 {
+            ensure!(
+                t.elapsed() < Duration::from_secs(60),
+                "the old name still leads somewhere"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        println!("the name is given up, over   {:?}", t.elapsed());
     }
     r
 }

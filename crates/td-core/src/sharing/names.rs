@@ -23,8 +23,10 @@ use crate::util::now_ms;
 const PLACE: &str = "https://{}.orbstow-share.workers.dev";
 const ROOT: &str = ".orbstow-share.workers.dev";
 /// Cloudflare needs a moment until a new address works.
-const PATIENCE: Duration = Duration::from_secs(60);
-const ENOUGH: u32 = 3;
+const PATIENCE: Duration = Duration::from_secs(90);
+/// It has many servers, and the first ones that know the address are not all of them.
+const ENOUGH: u32 = 10;
+const GAP: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +59,14 @@ impl Names {
             .0
             .get_or_init(|| std::env::var("ORBSTOW_NAMES").unwrap_or_else(|_| PLACE.into()));
         place.replace("{}", name)
+    }
+
+    /// Names of this PC, in tests, work at once.
+    fn gap(&self) -> Duration {
+        match self.address("names").starts_with("https:") {
+            true => GAP,
+            false => Duration::from_millis(10),
+        }
     }
 
     fn desk(&self, name: &str) -> String {
@@ -197,17 +207,14 @@ impl DriveEngine {
         }
         let check = format!("{}/name-check", self.sharing.names.address(name));
         let works = async {
-            // Cloudflare has many servers, and the first one that knows the name is not all of them.
             let mut in_a_row = 0;
             while in_a_row < ENOUGH {
                 let res = self.sharing.http.get(&check).header("connection", "close").send().await;
                 match res.is_ok_and(|r| r.status() == StatusCode::NO_CONTENT) {
                     true => in_a_row += 1,
-                    false => {
-                        in_a_row = 0;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
+                    false => in_a_row = 0,
                 }
+                tokio::time::sleep(self.sharing.names.gap()).await;
             }
         };
         Ok(tokio::time::timeout(PATIENCE, works).await.is_ok())

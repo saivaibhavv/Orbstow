@@ -45,13 +45,13 @@ function facts(req: Request, name: string, origin: string): string {
 }
 
 const known = new Map<string, { owner: Owner | null; until: number }>();
-/** Kept for a minute, because a page asks for many things at once. */
+/** Kept for a moment, because a page asks for many things at once. */
 async function ownerOf(env: Env, name: string): Promise<Owner | null> {
   const k = known.get(name);
   if (k && k.until > Date.now()) return k.owner;
   const owner = await book(env).find(name);
   if (known.size > 500) known.clear();
-  known.set(name, { owner, until: Date.now() + (owner ? 60_000 : 5_000) });
+  known.set(name, { owner, until: Date.now() + (owner ? 15_000 : 5_000) });
   return owner;
 }
 
@@ -107,8 +107,11 @@ async function names(req: Request, env: Env, name: string): Promise<Response> {
   if (!TARGET.test(o.target) || !FRONT.test(o.front)) return json({ state: "invalid" }, 400);
   if (KEPT.has(name)) return json({ state: "taken" }, 409);
   if (!(await belongs(name, o))) return json({ state: "unknown" }, 403);
-  known.delete(name);
-  if (req.method === "DELETE") return (await b.leave(name, o)) ? json({ state: "free" }) : json({ state: "taken" }, 403);
+  if (req.method === "DELETE") {
+    const left = await b.leave(name, o);
+    known.delete(name); // not before, because a visitor may come in between
+    return left ? json({ state: "free" }) : json({ state: "taken" }, 403);
+  }
   if (!(await b.find(name)) && (await isAddress(name, o.target))) return json({ state: "taken" }, 409);
   const state = await b.take(name, o);
   known.clear(); // also the names it had before
