@@ -69,10 +69,27 @@ pub enum JobOp<'a> {
 #[derive(Clone)]
 pub struct DriveDb {
     conn: Arc<Mutex<Connection>>,
+    /// The file was damaged and replaced by yesterday's copy.
+    rescued: bool,
 }
 
 fn sql(e: rusqlite::Error) -> TdError {
     TdError::Storage(format!("Local database error: {e}"))
+}
+
+/// False only when SQLite says the content is damaged. Other problems are errors.
+fn is_intact(path: &Path) -> TdResult<bool> {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let check = || -> rusqlite::Result<String> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+    };
+    match check() {
+        Ok(answer) => Ok(answer == "ok"),
+        Err(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)) => Ok(false),
+        Err(e) => Err(sql(e)),
+    }
 }
 
 impl DriveDb {
@@ -80,7 +97,45 @@ impl DriveDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Self::init(Connection::open(path).map_err(sql)?)
+        if is_intact(path)? {
+            return Self::init(Connection::open(path).map_err(sql)?);
+        }
+        tracing::error!("The database {} is damaged", path.display());
+        let copy = path.with_extension("bak");
+        if !copy.exists() || !is_intact(&copy)? {
+            return Err(TdError::Storage(
+                "The list of files on this PC is damaged. Remove this drive here and use “Restore a drive”. \
+                 The files are still on Telegram."
+                    .into(),
+            ));
+        }
+        // Kept for the case that something can still be read from it.
+        std::fs::rename(path, path.with_extension("damaged"))?;
+        for side in ["db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(path.with_extension(side));
+        }
+        std::fs::copy(&copy, path)?;
+        let mut db = Self::init(Connection::open(path).map_err(sql)?)?;
+        db.rescued = true;
+        Ok(db)
+    }
+
+    pub fn was_rescued(&self) -> bool {
+        self.rescued
+    }
+
+    /// Writes a checked copy next to the database. Uses its own connection, so nobody has to wait.
+    pub fn copy_file(path: &Path) -> TdResult<()> {
+        let new = path.with_extension("bak.new");
+        let _ = std::fs::remove_file(&new);
+        let from = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
+        from.execute("VACUUM INTO ?1", params![new.to_string_lossy()])
+            .map_err(sql)?;
+        if !is_intact(&new)? {
+            return Err(TdError::Storage("The copy of the database is not usable".into()));
+        }
+        std::fs::File::options().write(true).open(&new)?.sync_all()?;
+        Ok(std::fs::rename(&new, path.with_extension("bak"))?)
     }
 
     pub fn in_memory() -> TdResult<Self> {
@@ -110,6 +165,7 @@ impl DriveDb {
         .map_err(sql)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            rescued: false,
         })
     }
 
@@ -282,8 +338,9 @@ impl DriveDb {
         tx.commit().map_err(sql)
     }
 
-    pub fn due_garbage(&self, limit: u32) -> TdResult<Vec<FilePart>> {
-        self.garbage_until(now_ms(), limit)
+    /// What was due at least `grace_ms` ago.
+    pub fn due_garbage(&self, grace_ms: i64, limit: u32) -> TdResult<Vec<FilePart>> {
+        self.garbage_until(now_ms() - grace_ms, limit)
     }
 
     pub fn all_garbage(&self) -> TdResult<Vec<FilePart>> {

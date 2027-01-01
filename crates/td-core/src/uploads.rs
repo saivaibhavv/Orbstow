@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use crate::drive::DriveRuntime;
 use crate::drives::{QueueItem, QueueItemStatus};
 use crate::error::{TdError, TdResult};
 use crate::index::{FilePart, Node, Removed};
-use crate::storage::{ChannelProbe, PartSource, UploadRequest};
+use crate::storage::{ChannelProbe, PartSource, UploadRequest, UPLOAD_BLOCK};
 use crate::util::{
     base_of, free_disk_space, is_in_trash, is_system_path, is_temp_name, key_of, norm_path, now_ms, parent_of,
 };
@@ -33,6 +33,8 @@ use crate::util::{
 /// Pause before a new file is sent, so quick rename or delete sequences cost no traffic.
 const SETTLE_MS: i64 = 1_500;
 /// Applications usually rename or delete their temporary files well within this time.
+/// Files above this size wait longer after they were replaced.
+const BIG_REPLACED: u64 = 64 * 1024 * 1024;
 const TEMP_SETTLE_MS: i64 = 90_000;
 const MAX_BACKOFF_MS: i64 = 5 * 60_000;
 /// Disk space that always stays free.
@@ -42,25 +44,41 @@ const RESUME_EVERY_BLOCKS: u32 = 16;
 
 /// Limits simultaneous uploads across all drives. The limit can change while uploads run.
 pub struct UploadLimiter {
+    /// 0 chooses by file size.
     max: AtomicUsize,
     active: AtomicUsize,
+    paused: AtomicBool,
     freed: Notify,
 }
 
-pub struct UploadPermit(Arc<UploadLimiter>);
+/// Automatic: one huge file fills the line, many small ones spend their time waiting for answers.
+const AUTO_UNITS: usize = 8;
+
+/// A place in the queue, and how many units it takes.
+pub struct UploadPermit(Arc<UploadLimiter>, usize);
 
 impl UploadLimiter {
     pub fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
-            max: AtomicUsize::new(max.max(1)),
+            max: AtomicUsize::new(max),
             active: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
             freed: Notify::new(),
         })
     }
 
     pub fn set_max(&self, max: usize) {
-        self.max.store(max.max(1), Ordering::SeqCst);
+        self.max.store(max, Ordering::SeqCst);
         self.freed.notify_waiters();
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+        self.freed.notify_waiters();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
     }
 
     pub async fn acquire(self: &Arc<Self>) -> UploadPermit {
@@ -69,21 +87,39 @@ impl UploadLimiter {
             tokio::pin!(freed);
             // Register before checking, or a release in between would be missed.
             freed.as_mut().enable();
-            let max = self.max.load(Ordering::SeqCst);
+            let max = match (self.is_paused(), self.max.load(Ordering::SeqCst)) {
+                (true, _) => 0,
+                (_, 0) => AUTO_UNITS,
+                (_, n) => n,
+            };
             let got = self
                 .active
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |a| (a < max).then_some(a + 1));
             if got.is_ok() {
-                return UploadPermit(self.clone());
+                return UploadPermit(self.clone(), 1);
             }
             freed.await;
         }
     }
 }
 
+impl UploadPermit {
+    /// Big files take more units. The limit may be passed for a moment, which only delays the next.
+    fn weigh(&mut self, bytes: u64) {
+        let units = match bytes >> 20 {
+            _ if self.0.max.load(Ordering::SeqCst) != 0 => 1,
+            0..=7 => 1,
+            8..=63 => 2,
+            _ => 4,
+        };
+        self.0.active.fetch_add(units - self.1, Ordering::SeqCst);
+        self.1 = units;
+    }
+}
+
 impl Drop for UploadPermit {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::SeqCst);
+        self.0.active.fetch_sub(self.1, Ordering::SeqCst);
         self.0.freed.notify_waiters();
     }
 }
@@ -190,6 +226,11 @@ enum Outcome {
     Obsolete,
 }
 
+/// Enough of a SHA-256 to recognise damage; the index has one for every part.
+pub(crate) fn short_sum(sha256: &str) -> String {
+    sha256[..32].to_string()
+}
+
 impl DriveRuntime {
     // ── Accepting files ──────────────────────────────────────────────────────
 
@@ -278,7 +319,9 @@ impl DriveRuntime {
 
         let now = now_ms();
         let mut node = Node::file(&path, total, Vec::new(), mtime.unwrap_or(now));
-        let etag = node.etag();
+        let replaces = self.index.read().await.get(&path).is_some();
+        // A big file that is saved again and again is sent once it has been quiet for a while.
+        let quiet = if replaces && total > BIG_REPLACED { 40 } else { 1 };
         // Telegram rejects empty files; an empty file is fully described by its index entry.
         let job = (total > 0).then(|| UploadJob {
             id: id.clone(),
@@ -295,18 +338,25 @@ impl DriveRuntime {
                 + if is_temp_name(&base_of(&path)) {
                     TEMP_SETTLE_MS
                 } else {
-                    self.uploads.settle_ms.load(Ordering::Relaxed)
+                    self.uploads.settle_ms.load(Ordering::Relaxed) * quiet
                 },
             error: None,
             created_ms: now,
         });
         node.pending = job.as_ref().map(|j| j.id.clone());
 
-        let removed = {
+        let (removed, etag) = {
             let mut idx = self.index.write().await;
+            let asked = node.mtime;
+            node.mtime = idx.distinct_mtime(&path, total, asked);
+            self.remember_time(&path, asked, node.mtime);
+            let etag = node.etag();
+            if !is_temp_name(&base_of(&path)) {
+                idx.keep_version(&path, &path, Some(total))?;
+            }
             let removed = idx.put_file(node)?;
             idx.flush_with(job.as_ref().map_or(JobOp::None, JobOp::Put))?;
-            removed
+            (removed, etag)
         };
         let replaced = !removed.parts.is_empty() || !removed.jobs.is_empty();
         if let Some(job) = job {
@@ -314,6 +364,9 @@ impl DriveRuntime {
             self.uploads.insert(job, false);
         }
         self.dispose(removed, 10 * 60_000).await?;
+        if replaces && total > 0 {
+            self.note_replaced(&path, total);
+        }
         self.touch();
         Ok(Written { replaced, etag })
     }
@@ -341,6 +394,18 @@ impl DriveRuntime {
             job.not_before_ms = 0;
             job.error = blocked.then(|| "The local copy is missing, so this file cannot be uploaded".to_string());
             let id = job.id.clone();
+            if blocked && self.db.was_rescued() {
+                // Yesterday's list still waits for it. The newest backup has the uploaded file.
+                let mut idx = self.index.write().await;
+                for p in idx.waiting_for(&id) {
+                    idx.remove(&p)?;
+                }
+                idx.flush()?;
+                drop(idx);
+                self.uploads.insert(job, true);
+                self.discard_job(&id).await?;
+                continue;
+            }
             self.uploads.insert(job, blocked);
             if !wanted {
                 self.discard_job(&id).await?;
@@ -350,6 +415,13 @@ impl DriveRuntime {
         for e in std::fs::read_dir(self.staging_dir())?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.ends_with(".bin") && !known.contains(&name) {
+                if self.db.was_rescued() {
+                    // Accepted after the copy of the database was made. Its name is lost, not its data.
+                    let to = self.dir.join("rescued");
+                    std::fs::create_dir_all(&to)?;
+                    std::fs::rename(e.path(), to.join(&name))?;
+                    continue;
+                }
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -400,7 +472,7 @@ impl DriveRuntime {
     pub(crate) async fn run_uploads(self: Arc<Self>) {
         loop {
             // Take the permit first: a job picked while waiting could be obsolete by its turn.
-            let permit = tokio::select! {
+            let mut permit = tokio::select! {
                 _ = self.shutdown.cancelled() => return,
                 p = self.uploads.limiter.acquire() => p,
             };
@@ -417,6 +489,7 @@ impl DriveRuntime {
                     continue;
                 }
             };
+            permit.weigh(job.total);
             let me = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -475,9 +548,9 @@ impl DriveRuntime {
                     (2_000i64 << s.job.attempts.min(8)).min(MAX_BACKOFF_MS)
                 }
             };
-            if matches!(e, TdError::Io(_)) && !self.staging_dir().join(&s.job.staging).exists() {
-                s.blocked = true;
-            }
+            let gone = matches!(e, TdError::Io(_)) && !self.staging_dir().join(&s.job.staging).exists();
+            // The second time it is not a hiccup but the disk. Sending it again would not help.
+            s.blocked |= gone || (matches!(e, TdError::LocalCopyDamaged) && s.job.attempts >= 2);
             s.job.not_before_ms = now_ms() + delay;
             s.job.error = Some(e.user_message());
             (s.job.clone(), s.blocked)
@@ -597,6 +670,7 @@ impl DriveRuntime {
         if let Some(h) = &hash {
             if let Some(mut same) = self.db.find_chunk(h, chat, key.is_some()).filter(|p| p.size == size) {
                 same.chat = Some(chat.clone());
+                same.sum = Some(short_sum(h));
                 if self.index.read().await.is_part_referenced(&same.tag()) {
                     return self.add_part(job, same, None, true).await;
                 }
@@ -627,6 +701,7 @@ impl DriveRuntime {
             mtime: node.mtime,
             encrypted: key.is_some(),
             upload_id: upload_id.clone(),
+            sum: hash.as_deref().map(short_sum),
         }
         .encode(key);
         // Encrypted drives must not reveal names, not even in the document title.
@@ -635,7 +710,9 @@ impl DriveRuntime {
             (None, 1) => node.name(),
             (None, _) => format!("{}.part{:03}", node.name(), n + 1),
         };
+        let reached = AtomicU32::new(resume.blocks);
         let progress = |done: u64, blocks: u32| {
+            reached.store(blocks, Ordering::Relaxed);
             self.telemetry
                 .lock()
                 .unwrap()
@@ -649,7 +726,7 @@ impl DriveRuntime {
                 self.log_failure("Saving upload progress", r.map(drop));
             }
         };
-        let msg_id = self
+        let sent = self
             .storage
             .upload_part(UploadRequest {
                 chat,
@@ -662,14 +739,31 @@ impl DriveRuntime {
                 progress: &progress,
                 cancel,
             })
-            .await?;
+            .await;
+        if sent.is_err() {
+            // Nothing that Telegram has already received is sent again after a pause or an error.
+            let blocks = reached.load(Ordering::Relaxed);
+            job.resume = Some(PartResume { blocks, ..resume });
+            self.store_progress(job, |s| s.resume = job.resume.clone())?;
+        }
+        let msg_id = sent?;
+        let sum = source.digest().await?;
         let part = FilePart {
             msg_id,
             size,
             chat: Some(chat.clone()),
             owned: true,
             encrypted: key.is_some(),
+            copy: None,
+            sum: Some(short_sum(&sum)),
         };
+        if hash.as_ref().is_some_and(|h| *h != sum) {
+            tracing::error!("The local copy changed on disk before it was sent");
+            self.db.add_garbage(&[part], 0)?;
+            job.resume = None;
+            self.store_progress(job, |s| s.resume = None)?;
+            return Err(TdError::LocalCopyDamaged);
+        }
         self.add_part(job, part, hash.as_deref(), false).await
     }
 
@@ -786,6 +880,15 @@ impl DriveRuntime {
         any
     }
 
+    /// Stops running uploads. They continue at the same place once the limiter lets them.
+    pub fn interrupt_uploads(&self) {
+        for s in self.uploads.slots.lock().unwrap().values() {
+            if let Some(t) = &s.running {
+                t.cancel();
+            }
+        }
+    }
+
     pub fn has_pending_uploads(&self) -> bool {
         !self.uploads.is_empty()
     }
@@ -816,7 +919,8 @@ impl DriveRuntime {
                     .next()
                     .unwrap_or_else(|| format!("/{}", j.name));
                 let count = j.total.div_ceil(j.part_size) as u32;
-                let sent: u64 = j.parts.iter().map(|p| p.size).sum();
+                let begun = j.resume.as_ref().map_or(0, |r| r.blocks as u64 * UPLOAD_BLOCK);
+                let sent = (j.parts.iter().map(|p| p.size).sum::<u64>() + begun).min(j.total);
                 QueueItem {
                     id: j.id.clone(),
                     drive_id: p.id.clone(),
@@ -860,5 +964,43 @@ impl DriveRuntime {
             .active
             .iter()
             .any(|t| key_of(&t.path) == k && t.done_bytes > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn starts(l: &Arc<UploadLimiter>) -> Option<UploadPermit> {
+        tokio::time::timeout(Duration::from_millis(30), l.acquire()).await.ok()
+    }
+
+    #[tokio::test]
+    async fn the_limiter_weighs_big_files_and_can_be_paused() {
+        let l = UploadLimiter::new(0);
+        let mut running = Vec::new();
+        for _ in 0..2 {
+            let mut p = starts(&l).await.unwrap();
+            p.weigh(500 << 20);
+            running.push(p);
+        }
+        assert!(starts(&l).await.is_none(), "two huge files fill the line");
+        running.clear();
+        for _ in 0..8 {
+            let mut p = starts(&l).await.unwrap();
+            p.weigh(1000);
+            running.push(p);
+        }
+        assert!(starts(&l).await.is_none());
+
+        l.set_max(2);
+        running.clear();
+        let mut one = starts(&l).await.unwrap();
+        one.weigh(500 << 20);
+        assert!(starts(&l).await.is_some(), "a number set by hand counts files");
+        l.set_paused(true);
+        assert!(starts(&l).await.is_none());
+        l.set_paused(false);
+        assert!(starts(&l).await.is_some());
     }
 }

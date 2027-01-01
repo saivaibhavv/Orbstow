@@ -1,7 +1,7 @@
 # Orbstow
 
 Windows app that shows Telegram accounts as drive letters. `crates/td-core` is the engine (no UI),
-`src-tauri` the window and tray, `ui` the React front end.
+`src-tauri` the window and tray, `ui` the React front end, `share` the Cloudflare Worker and web page behind links.
 
 ## Commands
 
@@ -10,11 +10,14 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - Real drive letters through rclone and WinFsp, no Telegram: `cargo test -p td-core --test explorer -- --ignored --test-threads=1`
 - Real Telegram, in its own test channels: `cargo run --release -p td-core --example live_check -- <data folder with a sign-in>`
 - UI: in `ui/`, `npm run build` (type-checks too)
+- Service for links: in `share/`, `npm run check`, `npm test`, `npm run build` (packs it into `src-tauri/vendor/share.json.gz`).
+  For the sandbox: `npx wrangler dev --port 8799 --var KEY:test-key --var 'ACCESS:{"username":"test_bot"}'`, then connect
+  `http://127.0.0.1:8799` under Settings, Sharing.
 - Run the app: `npm --prefix ui run dev`, then
   `cargo run -p orbstow --no-default-features -- --sandbox --data-dir <empty folder>`.
   The sandbox is the real engine with real drive letters, but Telegram is replaced by memory.
   `ORBSTOW_SANDBOX_DELAY=150` slows it down to the pace of a real connection.
-- Installer: `./scripts/fetch-tools.ps1`, then `npx @tauri-apps/cli@2 build --config src-tauri/tauri.release.json`. Needs
+- Installer: `./scripts/fetch-tools.ps1` and the build in `share/`, then `npx @tauri-apps/cli@2 build --config src-tauri/tauri.release.json`. Needs
   `TAURI_SIGNING_PRIVATE_KEY`; without that config there is no signing and rclone and WinFsp are missing.
 
 ## Rules
@@ -26,7 +29,7 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - Never create or mount a drive the user did not ask for.
 - UI texts are short, plain sentences. Rust errors reach the user through `TdError::user_message`.
 - `ui/src/knowns` is vendored from Knowns UI. Do not edit it; wrap its parts in `ui/src/components`.
-- `ui/src/lib/types.ts` mirrors the Rust structs by hand. Change both together.
+- `ui/src/lib/types.ts` mirrors the Rust structs by hand, and `crates/td-core/src/sharing.rs` mirrors `share/src/types.ts`. Change both together.
 - Check a UI change in the real window: narrow (380 px) and wide, dark and light, by mouse and by keyboard.
 
 ## Facts that are not obvious
@@ -41,6 +44,12 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - `reconcile` drops files whose channel vanished only after a second check. One failed check is often the network.
 - `custom-protocol` is on by default and embeds `ui/dist`. Without it the window loads the Vite server.
 - Channels carry `#td-` tags and backups say `telegram-drive`, the app's old name. Changing either breaks existing drives.
+- The sharing service holds the list of links, not the PC. A link finds its file by content, so a new file with an old
+  name never appears in an old link.
+- Bots cannot be added to a channel by id. The service reads copies in the `#td-shared` channel; the message `#td-service`
+  there tells other PCs of the user where the service is.
+- `*\shell\Orbstow.Share` in the registry is written only by the installed app (`src-tauri/src/share.rs`), never by test copies.
+- Films that browsers cannot play are converted with Windows' own `MediaTranscoder` (`transcode.rs`). It is missing on Windows Server.
 - The public name must not contain "Telegram" (Telegram API terms 2.3), and sign-in must say the app is unofficial (2.2).
 
 ## Website
@@ -49,6 +58,6 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 
 ## Git
 
-- Commit, push or release only when asked. Then: branch from `main`, raise the version in `Cargo.toml` and
-  `ui/package.json`, update `CHANGELOG.md`, run all checks, open a pull request. After the merge, pushing the tag `vX.Y.Z` publishes the release.
+- Commit, push or release only when asked. Then: branch from `main`, raise the version in `Cargo.toml`,
+  `ui/package.json` and `share/package.json`, update `CHANGELOG.md`, run all checks, open a pull request. After the merge, pushing the tag `vX.Y.Z` publishes the release.
 - No `Co-Authored-By` or "Generated with" lines.

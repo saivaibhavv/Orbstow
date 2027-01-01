@@ -1,9 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Orbstow main window",
+  "description": "What the window, the panel at the tray icon and the share window may use",
   "windows": [
-    "main"
+    "main",
+    "panel",
+    "share"
   ],
   "permissions": [
     "core:default"

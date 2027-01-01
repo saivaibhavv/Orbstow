@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::drives::{DriveProfile, TelegramAccount};
 use crate::error::{TdError, TdResult};
+use crate::setup::KnownDrive;
 use crate::util::write_atomic_utf8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -24,11 +25,7 @@ pub enum MountEngineMode {
     NativeWebdav,
 }
 
-/// Telegram application credentials built into the app. Users can supply their own in Settings.
-const APP_API_ID: i32 = 30583630;
-const APP_API_HASH: &str = "40c7825c5013b06ac15fcccc4becefa2";
-
-const CONFIG_VERSION: u32 = 2;
+const CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,12 +36,20 @@ pub struct AppConfig {
     /// Minutes between checks for changes made elsewhere; 0 turns them off.
     pub auto_sync_interval_min: u32,
     pub max_concurrent_uploads: u32,
+    /// Lets the app choose the two values above.
+    pub automatic: bool,
     /// Looks for new versions of the app on GitHub.
     pub check_updates: bool,
-    /// The user's own Telegram API id; 0 uses the built-in one.
-    pub api_id: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_hash_secret: Option<String>,
+    /// Installs them on its own while nothing is going on.
+    pub install_updates: bool,
+    /// Read from earlier versions only, see `setup.rs`.
+    #[serde(skip_serializing)]
+    pub(crate) api_id: i32,
+    #[serde(skip_serializing)]
+    pub(crate) api_hash_secret: Option<String>,
+    /// Drives of an imported setup file, to suggest the same names and letters.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known_drives: Vec<KnownDrive>,
     pub drives: Vec<DriveProfile>,
     pub accounts: Vec<TelegramAccount>,
     /// Drive shown in the Files, Media and Sync views.
@@ -63,7 +68,10 @@ impl Default for AppConfig {
             start_on_login: false,
             auto_sync_interval_min: 15,
             max_concurrent_uploads: 3,
+            automatic: true,
             check_updates: true,
+            install_updates: true,
+            known_drives: Vec::new(),
             api_id: 0,
             api_hash_secret: None,
             drives: Vec::new(),
@@ -88,7 +96,15 @@ impl AppConfig {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut cfg: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+        let mut cfg: Self = match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+            Ok(c) => c,
+            Err(e) => {
+                let copy = std::fs::read_to_string(path.with_extension("bak")).ok();
+                let copy = copy.and_then(|t| serde_json::from_str(&t).ok()).ok_or(e)?;
+                let _ = std::fs::rename(path, path.with_extension("damaged"));
+                copy
+            }
+        };
         if cfg.version < 2 {
             // The old "auto-mount" switch was saved but never did anything. Honour what was asked.
             if cfg.auto_mount {
@@ -96,32 +112,24 @@ impl AppConfig {
             }
             // Accounts used to be stored with placeholder phone numbers in demo builds.
             cfg.accounts.retain(|a| !a.phone.contains('\u{2022}'));
-            // The built-in credentials were typed in by hand before they shipped with the app.
-            if cfg.api_id == APP_API_ID {
-                cfg.api_id = 0;
-                cfg.api_hash_secret = None;
-            }
-            cfg.version = CONFIG_VERSION;
         }
+        cfg.version = CONFIG_VERSION;
         Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> TdResult<()> {
-        write_atomic_utf8(path, &serde_json::to_string_pretty(self)?)
+        let text = serde_json::to_string_pretty(self)?;
+        write_atomic_utf8(path, &text)?;
+        // Without this list the drives would have to be set up again.
+        write_atomic_utf8(&path.with_extension("bak"), &text)
     }
 
-    pub fn api_credentials(&self) -> (i32, String) {
-        match &self.api_hash_secret {
-            Some(h) if self.api_id > 0 && !h.is_empty() => (self.api_id, h.clone()),
-            _ => (APP_API_ID, APP_API_HASH.to_string()),
-        }
-    }
-
-    /// Copy for the UI, without the stored API hash.
-    pub fn redacted(&self) -> Self {
-        Self {
-            api_hash_secret: None,
-            ..self.clone()
+    /// Uploads at the same time; 0 lets the app decide.
+    pub fn upload_limit(&self) -> usize {
+        if self.automatic {
+            0
+        } else {
+            self.max_concurrent_uploads.max(1) as usize
         }
     }
 
@@ -219,19 +227,29 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_and_hides_the_api_hash() {
+    fn credentials_move_out_of_the_config_file() {
+        use crate::setup::Credentials;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.json");
-        let cfg = AppConfig {
-            api_id: 12345,
-            api_hash_secret: Some("super-secret-hash".into()),
-            ..AppConfig::load(&file).unwrap()
-        };
+        std::fs::write(
+            &file,
+            r#"{"version":2,"api_id":12345,"api_hash_secret":"super-secret-hash"}"#,
+        )
+        .unwrap();
+        let mut cfg = AppConfig::load(&file).unwrap();
+        let c = Credentials::load(dir.path(), &mut cfg).unwrap();
+        assert_eq!(c.telegram(), Some((12345, "super-secret-hash")));
         cfg.save(&file).unwrap();
-        let loaded = AppConfig::load(&file).unwrap();
-        assert_eq!(loaded.api_credentials(), (12345, "super-secret-hash".into()));
-        assert!(loaded.redacted().api_hash_secret.is_none());
-        assert_eq!(AppConfig::default().api_credentials().0, APP_API_ID);
+        for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let raw = std::fs::read(f.path()).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&raw).contains("super-secret"),
+                "{:?}",
+                f.path()
+            );
+        }
+        let mut cfg = AppConfig::load(&file).unwrap();
+        assert!(Credentials::load(dir.path(), &mut cfg).unwrap() == c);
     }
 
     #[test]
@@ -240,6 +258,13 @@ mod tests {
         let file = dir.path().join("config.json");
         std::fs::write(&file, "{ broken").unwrap();
         assert!(AppConfig::load(&file).is_err());
+        let cfg = AppConfig {
+            max_concurrent_uploads: 7,
+            ..Default::default()
+        };
+        cfg.save(&file).unwrap();
+        std::fs::write(&file, [0; 300]).unwrap(); // what a power cut can leave behind
+        assert_eq!(AppConfig::load(&file).unwrap().max_concurrent_uploads, 7);
     }
 
     #[test]
@@ -259,7 +284,7 @@ mod tests {
         let cfg = AppConfig::load(&file).unwrap();
         assert!(cfg.drives[0].auto_mount);
         assert_eq!(cfg.drives[0].tg_folder_id, Some(4));
-        assert_eq!((cfg.accounts.len(), cfg.version), (1, 2));
+        assert_eq!((cfg.accounts.len(), cfg.version), (1, CONFIG_VERSION));
         cfg.save(&file).unwrap();
         let again = AppConfig::load(&file).unwrap();
         assert_eq!(again.drives[0].marker_tag, "#td-testt");

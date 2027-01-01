@@ -93,6 +93,12 @@ pub struct FilePart {
     pub owned: bool,
     #[serde(default)]
     pub encrypted: bool,
+    /// Tag of a second message with the same data, see `safety.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+    /// Start of the SHA-256 of the plaintext, to notice damaged data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<String>,
 }
 
 impl FilePart {
@@ -101,6 +107,11 @@ impl FilePart {
             Some(c) => format!("{}:{}", c.key(), self.msg_id),
             None => format!("self:{}", self.msg_id),
         }
+    }
+
+    /// Tags of all messages that hold this data.
+    fn tags(&self) -> impl Iterator<Item = String> {
+        [Some(self.tag()), self.copy.clone()].into_iter().flatten()
     }
 }
 
@@ -128,6 +139,14 @@ pub struct Node {
     /// Original path of an item in the Trash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_at: Option<i64>,
+    /// An older version of `trashed_from`, kept when that file was saved again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
+    /// Name before an application renamed the file to a temporary one, as Office does when saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl Node {
@@ -142,6 +161,9 @@ impl Node {
             ctime: now,
             pending: None,
             trashed_from: None,
+            trashed_at: None,
+            replaced: false,
+            origin: None,
         }
     }
 
@@ -155,6 +177,9 @@ impl Node {
             ctime: now_ms(),
             pending: None,
             trashed_from: None,
+            trashed_at: None,
+            replaced: false,
+            origin: None,
         }
     }
 
@@ -201,6 +226,9 @@ pub struct SyncChatEntry {
     pub updated_at: i64,
 }
 
+/// At most one older version of a file is kept per minute.
+const VERSION_GAP_MS: i64 = 60_000;
+
 /// Key under which older builds stored the index backup channel among the synced chats.
 const LEGACY_HOME_KEY: &str = "__index_backup__";
 
@@ -214,8 +242,28 @@ pub struct IndexMeta {
     /// Channel for files in the drive root and for index backups.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<ChatRef>,
+    /// Channel that holds a second copy of every file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety: Option<ChatRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crypto: Option<CryptoMetadata>,
+}
+
+impl IndexMeta {
+    /// The safety copy of a part as a part of its own.
+    pub fn copy_of(&self, p: &FilePart) -> Option<FilePart> {
+        let chat = self.safety.as_ref()?;
+        let id = p.copy.as_ref()?.strip_prefix(&chat.key())?.strip_prefix(':')?;
+        Some(FilePart {
+            msg_id: id.parse().ok()?,
+            size: p.size,
+            chat: Some(chat.clone()),
+            owned: true,
+            encrypted: p.encrypted,
+            copy: None,
+            sum: p.sum.clone(),
+        })
+    }
 }
 
 /// Portable form used for backups and for syncing between PCs.
@@ -230,6 +278,9 @@ pub struct IndexData {
     /// Messages about to be deleted. Without this list a restore could take them for lost files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<FilePart>,
+    /// Snapshots whose content is part of this one. Finds the right common ancestor for a merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,8 +400,8 @@ impl IndexStore {
     pub fn replace_all(&mut self, data: IndexData) {
         let mut holds: HashMap<String, u32> = self.refs.clone();
         for n in self.nodes.values() {
-            for p in &n.parts {
-                if let Some(c) = holds.get_mut(&p.tag()) {
+            for t in n.parts.iter().flat_map(FilePart::tags) {
+                if let Some(c) = holds.get_mut(&t) {
                     *c -= 1;
                 }
             }
@@ -447,8 +498,8 @@ impl IndexStore {
         if self.nodes.contains_key(&k) {
             self.take_raw(&k);
         }
-        for p in &node.parts {
-            *self.refs.entry(p.tag()).or_insert(0) += 1;
+        for t in node.parts.iter().flat_map(FilePart::tags) {
+            *self.refs.entry(t).or_insert(0) += 1;
         }
         if let Some(job) = &node.pending {
             self.waiting.entry(job.clone()).or_default().insert(k.clone());
@@ -465,8 +516,8 @@ impl IndexStore {
     /// Removes one entry. A folder's child set is left in place for the caller to walk.
     fn take_raw(&mut self, k: &str) -> Option<Node> {
         let node = self.nodes.remove(k)?;
-        for p in &node.parts {
-            self.unref(&p.tag());
+        for t in node.parts.iter().flat_map(FilePart::tags) {
+            self.unref(&t);
         }
         if let Some(job) = &node.pending {
             if let Some(set) = self.waiting.get_mut(job) {
@@ -495,11 +546,15 @@ impl IndexStore {
 
     /// Protects a message from cleanup while an upload that uses it is not yet committed.
     pub fn hold(&mut self, part: &FilePart) {
-        *self.refs.entry(part.tag()).or_insert(0) += 1;
+        for t in part.tags() {
+            *self.refs.entry(t).or_insert(0) += 1;
+        }
     }
 
     pub fn release(&mut self, part: &FilePart) {
-        self.unref(&part.tag());
+        for t in part.tags() {
+            self.unref(&t);
+        }
     }
 
     // ── Reading ──────────────────────────────────────────────────────────────
@@ -780,6 +835,8 @@ impl IndexStore {
         for mut n in items {
             n.path = format!("{dst}{}", &n.path[src.path.len()..]);
             n.trashed_from = None;
+            n.trashed_at = None;
+            n.replaced = false;
             self.insert_raw(n);
         }
         self.rev += 1;
@@ -795,11 +852,92 @@ impl IndexStore {
         self.mkdirp(TRASH_ROOT)?;
         let dst = self.free_path(&join_path(TRASH_ROOT, &base_of(&original)));
         self.move_node(&original, &dst, false)?;
-        self.update(&dst, |n| n.trashed_from = Some(original));
+        self.update(&dst, |n| {
+            n.trashed_from = Some(original);
+            n.trashed_at = Some(now_ms());
+        });
         Ok(dst)
     }
 
-    /// Puts a trashed item back, next to any newer item with the same name.
+    /// Keeps the stored content of the file `p` as an older version of `original`, before `p` is
+    /// replaced or deleted. Costs nothing: the version uses the messages that are already there.
+    /// `new_size` is the size of what replaces it, if known.
+    pub fn keep_version(&mut self, p: &str, original: &str, new_size: Option<u64>) -> TdResult<bool> {
+        let Some(node) = self.get(p).cloned() else {
+            return Ok(false);
+        };
+        if node.is_dir() || node.parts.is_empty() || node.pending.is_some() || is_in_trash(&node.path) {
+            return Ok(false);
+        }
+        let newest = self.versions(original).first().and_then(|v| v.trashed_at);
+        // Programs that save every few seconds would push out everything older. But a file that
+        // suddenly lost most of its content may be damaged, so the good one is always kept.
+        let shrunk = new_size.is_some_and(|s| s < node.size / 2);
+        if !shrunk && newest.is_some_and(|t| now_ms() - t < VERSION_GAP_MS) {
+            return Ok(false);
+        }
+        self.mkdirp(TRASH_ROOT)?;
+        let path = self.free_path(&join_path(TRASH_ROOT, &base_of(original)));
+        self.insert_raw(Node {
+            path,
+            trashed_from: Some(norm_path(original)),
+            trashed_at: Some(now_ms()),
+            replaced: true,
+            origin: None,
+            ..node
+        });
+        self.rev += 1;
+        Ok(true)
+    }
+
+    /// Other PCs notice a change by size and time in seconds. Some programs keep the time on purpose
+    /// (encrypted containers do), so different content of the same size gets another second.
+    pub fn distinct_mtime(&self, p: &str, size: u64, mtime: i64) -> i64 {
+        let second = |ms: i64| ms.div_euclid(1000);
+        let current = self.get(p).filter(|n| !n.is_dir() && n.size == size).map(|n| n.mtime);
+        let old = self.versions(p).into_iter().filter(|n| n.size == size).map(|n| n.mtime);
+        let taken: HashSet<i64> = old.chain(current).map(second).collect();
+        let mut t = mtime;
+        while taken.contains(&second(t)) {
+            t += 1000;
+        }
+        t
+    }
+
+    /// Older versions of a file, newest first.
+    pub fn versions(&self, original: &str) -> Vec<Node> {
+        let k = key_of(original);
+        let mut out = self.list(TRASH_ROOT);
+        out.retain(|n| n.replaced && n.trashed_from.as_deref().is_some_and(|f| key_of(f) == k));
+        out.sort_by_key(|n| std::cmp::Reverse(n.trashed_at));
+        out
+    }
+
+    /// Drops versions that are too old, too many, or the same as the current file.
+    pub fn expire_versions(&mut self, before_ms: i64, keep: usize) -> TdResult<Removed> {
+        let mut by_file: HashMap<String, Vec<Node>> = HashMap::new();
+        for n in self.list(TRASH_ROOT).into_iter().filter(|n| n.replaced) {
+            let k = key_of(n.trashed_from.as_deref().unwrap_or("/"));
+            by_file.entry(k).or_default().push(n);
+        }
+        let mut removed = Removed::default();
+        for (file, mut versions) in by_file {
+            versions.sort_by_key(|n| std::cmp::Reverse(n.trashed_at));
+            let current = self.get(&file).cloned();
+            for (i, v) in versions.iter().enumerate() {
+                let same = current
+                    .as_ref()
+                    .is_some_and(|c| c.pending.is_none() && same_parts(c, v));
+                if i >= keep || same || v.trashed_at.unwrap_or(0) < before_ms {
+                    removed.parts.extend(self.remove(&v.path)?.parts);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Puts a trashed item back, next to any newer item with the same name. An older version takes
+    /// the place of the current file, which becomes a version itself.
     pub fn untrash(&mut self, p: &str) -> TdResult<String> {
         let node = self.get(p).cloned().ok_or_else(|| TdError::NotFound(norm_path(p)))?;
         if key_of(&parent_of(&node.path)) != key_of(TRASH_ROOT) {
@@ -807,9 +945,26 @@ impl IndexStore {
         }
         let wanted = node.trashed_from.clone().unwrap_or_else(|| format!("/{}", node.name()));
         self.mkdirp(&parent_of(&wanted))?;
-        let target = self.free_path(&wanted);
+        let swap = self.get(&wanted).filter(|n| node.replaced && !n.is_dir()).cloned();
+        let target = match &swap {
+            Some(c) if c.pending.is_none() => c.path.clone(),
+            _ => self.free_path(&wanted),
+        };
+        if let Some(current) = swap.filter(|c| c.path == target) {
+            let kept = self.free_path(&join_path(TRASH_ROOT, &base_of(&wanted)));
+            self.move_node(&current.path, &kept, false)?;
+            self.update(&kept, |n| {
+                n.trashed_from = Some(wanted.clone());
+                n.trashed_at = Some(now_ms());
+                n.replaced = true;
+            });
+        }
         self.move_node(&node.path, &target, false)?;
-        self.update(&target, |n| n.trashed_from = None);
+        self.update(&target, |n| {
+            n.trashed_from = None;
+            n.trashed_at = None;
+            n.replaced = false;
+        });
         Ok(target)
     }
 
@@ -883,6 +1038,7 @@ impl IndexStore {
             nodes,
             meta: self.meta.clone(),
             discarded: Vec::new(),
+            history: Vec::new(),
         }
     }
 }
@@ -901,8 +1057,23 @@ pub struct Conflict {
 }
 
 /// Compares message ids only: two PCs may hold different access hashes for the same chat.
-fn same_parts(a: &Node, b: &Node) -> bool {
+pub(crate) fn same_parts(a: &Node, b: &Node) -> bool {
     a.size == b.size && a.parts.len() == b.parts.len() && a.parts.iter().zip(&b.parts).all(|(x, y)| x.tag() == y.tag())
+}
+
+/// The same bytes, maybe in other messages: two PCs can move a file to a new channel at the same time.
+pub(crate) fn same_data(a: &Node, b: &Node) -> bool {
+    let same = |x: &FilePart, y: &FilePart| match (&x.sum, &y.sum) {
+        (Some(s), Some(t)) => x.size == y.size && s == t,
+        _ => x.tag() == y.tag() || (x.size == y.size && a.mtime == b.mtime),
+    };
+    a.size == b.size && a.parts.len() == b.parts.len() && a.parts.iter().zip(&b.parts).all(|(x, y)| same(x, y))
+}
+
+/// Decides between two changes, on every PC in the same way.
+fn rank(n: &Node) -> (bool, i64, Vec<(i32, String)>, &str) {
+    let parts = n.parts.iter().map(|p| (p.msg_id, p.tag())).collect();
+    (n.is_dir(), n.mtime, parts, &n.path)
 }
 
 fn same_content(a: &Node, b: &Node) -> bool {
@@ -920,18 +1091,118 @@ fn conflict_path(taken: &HashMap<String, Node>, path: &str) -> String {
         _ => (base.as_str(), ""),
     };
     let dir = parent_of(path);
+    let trash = is_in_trash(path);
     (1u32..)
         .map(|i| {
             let n = if i == 1 { String::new() } else { format!(" {i}") };
-            join_path(&dir, &format!("{stem} (conflict copy{n}){ext}"))
+            let name = match trash {
+                true => format!("{stem} ({}){ext}", i + 1),
+                false => format!("{stem} (conflict copy{n}){ext}"),
+            };
+            join_path(&dir, &name)
         })
         .find(|p| !taken.contains_key(&key_of(p)))
         .expect("the counter is unbounded")
 }
 
+/// Replays the renames one PC made (`mine`, compared with `base`) on `base` and on the other PC's
+/// files. Without this, a change made on the other PC would bring back the old name.
+fn follow_renames(base: &mut [Node], mine: &[Node], other: &mut [Node]) {
+    let keys = |nodes: &[Node]| -> HashSet<String> { nodes.iter().map(|n| key_of(&n.path)).collect() };
+    let (in_base, in_mine, in_other) = (keys(base), keys(mine), keys(other));
+    // New names, found by the message that holds the start of the file.
+    let mut moved_to: HashMap<String, Vec<&Node>> = HashMap::new();
+    for n in mine {
+        if let Some(p) = n.parts.first() {
+            if !in_base.contains(&key_of(&n.path)) && !is_in_trash(&n.path) {
+                moved_to.entry(p.tag()).or_default().push(n);
+            }
+        }
+    }
+    let usable = |from: &str, to: &str| in_other.contains(&key_of(from)) && !in_other.contains(&key_of(to));
+    let (mut dirs, mut files) = (BTreeMap::<String, String>::new(), HashMap::<String, String>::new());
+    for b in base.iter() {
+        let k = key_of(&b.path);
+        if b.parts.is_empty() || in_mine.contains(&k) || is_in_trash(&b.path) {
+            continue;
+        }
+        let Some([to]) = moved_to.get(&b.parts[0].tag()).map(Vec::as_slice) else {
+            continue;
+        };
+        if !same_parts(b, to) {
+            continue;
+        }
+        // Equal endings belong to the part that did not change: /A/x/f and /B/x/f mean /A became /B.
+        let (mut old, mut new) = (b.path.clone(), to.path.clone());
+        while parent_of(&old) != "/" && parent_of(&new) != "/" && key_of(&base_of(&old)) == key_of(&base_of(&new)) {
+            (old, new) = (parent_of(&old), parent_of(&new));
+        }
+        let (old_k, new_k) = (key_of(&old), key_of(&new));
+        let whole_dir = old_k != k && !in_mine.contains(&old_k) && !in_base.contains(&new_k);
+        if whole_dir {
+            if usable(&old, &new) {
+                dirs.entry(old_k).or_insert(new);
+            }
+        } else if usable(&b.path, &to.path) {
+            files.insert(k, to.path.clone());
+        }
+    }
+    if dirs.is_empty() && files.is_empty() {
+        return;
+    }
+    let target = |path: &str| -> Option<String> {
+        if let Some(to) = files.get(&key_of(path)) {
+            return Some(to.clone());
+        }
+        let (mut dir, mut rest) = (path.to_string(), String::new());
+        while dir != "/" {
+            if let Some(to) = dirs.get(&key_of(&dir)) {
+                return Some(format!("{to}{rest}"));
+            }
+            rest = format!("/{}{rest}", base_of(&dir));
+            dir = parent_of(&dir);
+        }
+        None
+    };
+    // Two files must never end up at one path, or one of them would be lost. They stay where they
+    // are, and the merge then treats them like any other change.
+    let mut stay: HashSet<String> = HashSet::new();
+    loop {
+        let before = stay.len();
+        for nodes in [&*base, &*other] {
+            let mut at: HashMap<String, Vec<&Node>> = HashMap::new();
+            for n in nodes {
+                let to = target(&n.path).filter(|_| !stay.contains(&key_of(&n.path)));
+                at.entry(key_of(to.as_deref().unwrap_or(&n.path))).or_default().push(n);
+            }
+            let clash = at
+                .into_values()
+                .filter(|g| g.len() > 1 && g.iter().any(|n| !n.is_dir()));
+            let moved: Vec<String> = clash
+                .flatten()
+                .filter(|n| target(&n.path).is_some())
+                .map(|n| key_of(&n.path))
+                .collect();
+            stay.extend(moved);
+        }
+        if stay.len() == before {
+            break;
+        }
+    }
+    for n in base.iter_mut().chain(other.iter_mut()) {
+        if let Some(to) = target(&n.path).filter(|_| !stay.contains(&key_of(&n.path))) {
+            n.path = to;
+        }
+    }
+}
+
 /// Merges changes made here (`local`) and on another PC (`remote`) since `base`.
-/// An edit always beats a delete, and two edits of one file are both kept.
+/// An edit always beats a delete, a change follows a rename, and two edits of one file are both kept.
 pub fn merge_indices(base: &IndexData, local: &IndexData, remote: &IndexData) -> (IndexData, Vec<Conflict>) {
+    let (mut base, mut local, mut remote) = (base.clone(), local.clone(), remote.clone());
+    follow_renames(&mut base.nodes, &local.nodes, &mut remote.nodes);
+    follow_renames(&mut base.nodes, &remote.nodes, &mut local.nodes);
+    let (base, local, remote) = (&base, &local, &remote);
     let map = |d: &IndexData| -> HashMap<String, Node> {
         d.nodes
             .iter()
@@ -952,21 +1223,25 @@ pub fn merge_indices(base: &IndexData, local: &IndexData, remote: &IndexData) ->
             _ => false,
         };
         let pick = match (nl, nr) {
+            // Folders differ in their date or in upper and lower case, which a rename may change.
+            (Some(a), Some(c)) if a.is_dir() && c.is_dir() => {
+                let renamed = |x: &Node| nb.is_some_and(|b| b.path != x.path);
+                let take_a = match (renamed(a), renamed(c)) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => rank(a) >= rank(c),
+                };
+                Some(if take_a { a } else { c }.clone())
+            }
             (Some(a), Some(c)) if same_content(a, c) => Some(a.clone()),
             _ if unchanged(nl) => nr.cloned(),
             _ if unchanged(nr) => nl.cloned(),
             (Some(a), None) => Some(a.clone()),
             (None, Some(c)) => Some(c.clone()),
-            (Some(a), Some(c)) if a.is_dir() && c.is_dir() => Some(a.clone()),
             (Some(a), Some(c)) => {
-                let keep_local = if a.is_dir() != c.is_dir() {
-                    a.is_dir()
-                } else {
-                    a.mtime >= c.mtime
-                };
-                let (win, lose) = if keep_local { (a, c) } else { (c, a) };
+                let (win, lose) = if rank(a) >= rank(c) { (a, c) } else { (c, a) };
                 // Same data with a different timestamp is not a conflict worth showing.
-                if lose.is_dir() || same_parts(win, lose) {
+                if same_data(win, lose) && !win.is_dir() {
                     Some(win.clone())
                 } else {
                     losers.push((win.path.clone(), lose.clone()));
@@ -975,17 +1250,29 @@ pub fn merge_indices(base: &IndexData, local: &IndexData, remote: &IndexData) ->
             }
             (None, None) => None,
         };
-        if let Some(n) = pick {
+        if let Some(mut n) = pick {
+            // Whichever side is taken, a safety copy the other one made is still good.
+            for (i, p) in n.parts.iter_mut().enumerate() {
+                let parts = [nl, nr].into_iter().flatten().filter_map(|x| x.parts.get(i));
+                let tag = p.tag();
+                for x in parts.filter(|x| x.tag() == tag) {
+                    p.copy = p.copy.take().or_else(|| x.copy.clone());
+                    p.sum = p.sum.take().or_else(|| x.sum.clone());
+                }
+            }
             out.insert(k, n);
         }
     }
 
-    // A kept edit may sit in a folder the other side deleted.
-    let paths: Vec<String> = out.values().map(|n| n.path.clone()).collect();
+    // A kept edit may sit in a folder the other side deleted, or replaced with a file.
+    let mut paths: Vec<String> = out.values().map(|n| n.path.clone()).collect();
+    paths.sort();
     for p in paths {
         let mut d = parent_of(&p);
-        while d != "/" && !out.contains_key(&key_of(&d)) {
-            out.insert(key_of(&d), Node::dir(d.clone()));
+        while d != "/" && !out.get(&key_of(&d)).is_some_and(Node::is_dir) {
+            if let Some(file) = out.insert(key_of(&d), Node::dir(d.clone())) {
+                losers.push((d.clone(), file));
+            }
             d = parent_of(&d);
         }
     }
@@ -994,7 +1281,14 @@ pub fn merge_indices(base: &IndexData, local: &IndexData, remote: &IndexData) ->
     for (path, mut node) in losers {
         let copy = conflict_path(&out, &path);
         node.path = copy.clone();
+        if is_in_trash(&path) {
+            // Two deleted items with one name. They keep their origin and date; nobody must decide.
+            out.insert(key_of(&copy), node);
+            continue;
+        }
         node.trashed_from = None;
+        node.trashed_at = None;
+        node.replaced = false;
         out.insert(key_of(&copy), node);
         conflicts.push(Conflict {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1014,8 +1308,23 @@ pub fn merge_indices(base: &IndexData, local: &IndexData, remote: &IndexData) ->
         nodes,
         meta: merge_meta(&base.meta, &local.meta, &remote.meta),
         discarded: Vec::new(),
+        history: Vec::new(),
     };
     (merged, conflicts)
+}
+
+/// A channel one side replaced or removed wins over the one both knew. Of two new ones all PCs take
+/// the same.
+fn merge_channel(
+    base: &IndexMeta,
+    a: &IndexMeta,
+    b: &IndexMeta,
+    of: fn(&IndexMeta) -> &Option<ChatRef>,
+) -> Option<ChatRef> {
+    let key = |m: &IndexMeta| of(m).as_ref().map(ChatRef::key);
+    let (ka, kb) = (key(a), key(b));
+    let take_b = ka.is_none() || ka == key(base) || (kb.is_some() && kb != key(base) && kb < ka);
+    if take_b { of(b) } else { of(a) }.clone()
 }
 
 fn merge_meta(base: &IndexMeta, local: &IndexMeta, remote: &IndexMeta) -> IndexMeta {
@@ -1043,7 +1352,7 @@ fn merge_meta(base: &IndexMeta, local: &IndexMeta, remote: &IndexMeta) -> IndexM
             .or_insert_with(|| e.clone());
     }
     let mut entries: Vec<ChannelEntry> = by_channel.into_values().collect();
-    entries.sort_by_key(|e| (e.detached, e.updated_at));
+    entries.sort_by_key(|e| (e.detached, e.updated_at, e.chat.key()));
     let mut folders: BTreeMap<String, ChannelEntry> = BTreeMap::new();
     for e in entries {
         // Two PCs may each have created a channel for the same folder name. The oldest active one
@@ -1068,7 +1377,8 @@ fn merge_meta(base: &IndexMeta, local: &IndexMeta, remote: &IndexMeta) -> IndexM
     IndexMeta {
         folders,
         sync_chats,
-        home: local.home.clone().or_else(|| remote.home.clone()),
+        home: merge_channel(base, local, remote, |m| &m.home).or_else(|| local.home.clone()),
+        safety: merge_channel(base, local, remote, |m| &m.safety),
         crypto: local.crypto.clone().or_else(|| remote.crypto.clone()),
     }
 }
@@ -1084,6 +1394,8 @@ mod tests {
             chat: Some(ChatRef::channel("100", None, None)),
             owned: true,
             encrypted: false,
+            copy: None,
+            sum: None,
         }
     }
 
@@ -1100,11 +1412,73 @@ mod tests {
             nodes,
             meta: IndexMeta::default(),
             discarded: Vec::new(),
+            history: Vec::new(),
         }
     }
 
     fn names(d: &IndexData) -> Vec<&str> {
         d.nodes.iter().map(|n| n.path.as_str()).collect()
+    }
+
+    #[test]
+    fn two_renames_to_one_name_keep_both_files() {
+        let (x, z) = (|p| file(p, 1, 5), |p| file(p, 2, 6));
+        let photo = |p| file(p, 3, 7);
+        let base = data(vec![x("/x"), z("/z"), Node::dir("/A"), photo("/A/p")]);
+        // Here a file went into the folder. The other PC renamed it and moved another file to that name.
+        let here = data(vec![
+            z("/z"),
+            Node::dir("/A"),
+            photo("/A/p"),
+            x("/A/f"),
+            file("/x", 4, 8),
+        ]);
+        let there = data(vec![x("/x"), Node::dir("/B"), photo("/B/p"), z("/B/f")]);
+        for (a, b) in [(&here, &there), (&there, &here)] {
+            let (m, _) = merge_indices(&base, a, b);
+            for id in 1..=4 {
+                let tag = part(id).tag();
+                let there = m.nodes.iter().any(|n| n.parts.iter().any(|p| p.tag() == tag));
+                assert!(there, "file {id} is lost: {:?}", names(&m));
+            }
+        }
+    }
+
+    #[test]
+    fn two_deleted_files_with_one_name_both_stay_in_the_trash() {
+        let old = |id, from: &str| Node {
+            trashed_from: Some(from.into()),
+            trashed_at: Some(now_ms()),
+            replaced: true,
+            ..file("/.Trash/a.txt", id, id as i64)
+        };
+        let base = data(vec![Node::dir("/.Trash")]);
+        let here = data(vec![Node::dir("/.Trash"), old(1, "/a.txt")]);
+        let there = data(vec![Node::dir("/.Trash"), old(2, "/Work/a.txt")]);
+        let (m, conflicts) = merge_indices(&base, &here, &there);
+        assert!(conflicts.is_empty());
+        let mut s = IndexStore::in_memory();
+        s.replace_all(m);
+        s.expire_versions(now_ms() - 1000, 10).unwrap();
+        let kept: Vec<Option<String>> = s
+            .list(TRASH_ROOT)
+            .into_iter()
+            .inspect(|n| assert!(n.trashed_at.is_some()))
+            .map(|n| n.trashed_from)
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_file_makes_room_for_a_folder_with_the_same_name() {
+        let base = data(vec![Node::dir("/A"), file("/A/f", 1, 5)]);
+        let here = data(vec![file("/A", 2, 6)]);
+        let there = data(vec![Node::dir("/A"), file("/A/f", 3, 9)]);
+        let (m, conflicts) = merge_indices(&base, &here, &there);
+        assert_eq!(names(&m), ["/A", "/A (conflict copy)", "/A/f"]);
+        assert!(m.nodes[0].is_dir());
+        assert_eq!(conflicts.len(), 1);
     }
 
     #[test]
@@ -1262,5 +1636,74 @@ mod tests {
         let out = s.export(Some(&base));
         assert_eq!(names(&out), ["/a"]);
         assert_eq!(out.nodes[0].parts, [part(1)]);
+    }
+
+    #[test]
+    fn changes_follow_a_rename_made_on_the_other_pc() {
+        let base = data(vec![
+            Node::dir("/Trip"),
+            file("/Trip/a.jpg", 1, 1),
+            file("/Trip/b.jpg", 2, 1),
+            file("/note.txt", 3, 1),
+        ]);
+        // Here: the folder and the note got new names. There: a new picture, an edit and a deletion.
+        let local = data(vec![
+            Node::dir("/Italy"),
+            file("/Italy/a.jpg", 1, 1),
+            file("/Italy/b.jpg", 2, 1),
+            file("/plan.txt", 3, 1),
+        ]);
+        let remote = data(vec![
+            Node::dir("/Trip"),
+            file("/Trip/a.jpg", 1, 1),
+            file("/Trip/c.jpg", 4, 2),
+            file("/note.txt", 5, 9),
+        ]);
+        for (l, r) in [(&local, &remote), (&remote, &local)] {
+            let (m, c) = merge_indices(&base, l, r);
+            assert_eq!(names(&m), ["/Italy", "/Italy/a.jpg", "/Italy/c.jpg", "/plan.txt"]);
+            assert_eq!(m.nodes[3].parts[0].msg_id, 5);
+            assert!(c.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rename_never_loses_to_a_deletion_or_another_rename() {
+        let base = data(vec![file("/a", 1, 1), file("/b", 2, 1)]);
+        let local = data(vec![file("/a2", 1, 1), file("/b", 2, 1)]);
+        let (m, _) = merge_indices(&base, &local, &data(vec![file("/b", 2, 1)]));
+        assert_eq!(names(&m), ["/a2", "/b"]);
+        let (m, _) = merge_indices(&base, &local, &data(vec![file("/a3", 1, 1), file("/b", 2, 1)]));
+        assert_eq!(names(&m), ["/a2", "/a3", "/b"]);
+        // An edit there must not vanish into the Trash here.
+        let mut gone = file("/.Trash/a", 1, 1);
+        gone.trashed_from = Some("/a".into());
+        let local = data(vec![Node::dir("/.Trash"), gone, file("/b", 2, 1)]);
+        let (m, _) = merge_indices(&base, &local, &data(vec![file("/a", 9, 5), file("/b", 2, 1)]));
+        assert!(names(&m).contains(&"/a"));
+    }
+
+    #[test]
+    fn older_versions_are_kept_swapped_and_expire() {
+        let mut s = IndexStore::in_memory();
+        s.put_file(file("/a.txt", 1, 1)).unwrap();
+        assert!(s.keep_version("/a.txt", "/a.txt", None).unwrap());
+        s.put_file(file("/a.txt", 2, 2)).unwrap();
+        assert!(
+            !s.keep_version("/a.txt", "/a.txt", None).unwrap(),
+            "only one per minute"
+        );
+        let old = s.versions("/A.TXT");
+        assert_eq!(old[0].parts, [part(1)]);
+
+        // Restoring swaps the two contents.
+        assert_eq!(s.untrash(&old[0].path).unwrap(), "/a.txt");
+        assert_eq!(s.get("/a.txt").unwrap().parts, [part(1)]);
+        let old = s.versions("/a.txt");
+        assert_eq!((old.len(), &old[0].parts[0]), (1, &part(2)));
+
+        assert!(s.expire_versions(0, 10).unwrap().parts.is_empty());
+        assert_eq!(s.expire_versions(now_ms() + 1, 10).unwrap().parts, [part(2)]);
+        assert!(s.versions("/a.txt").is_empty());
     }
 }

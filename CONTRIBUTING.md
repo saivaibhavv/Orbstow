@@ -9,7 +9,7 @@ data folder shown under **Settings → About**. **Never attach other files from 
 
 ## Development setup
 
-You need Windows 10 or 11, [Rust](https://rustup.rs) with the MSVC build tools, Node.js 20 or newer, and
+You need Windows 10 or 11, [Rust](https://rustup.rs) with the MSVC build tools, Node.js 22 or newer, and
 [WinFsp](https://winfsp.dev) and [rclone](https://rclone.org) for real drive letters.
 
 ```powershell
@@ -31,9 +31,11 @@ Always use `--sandbox` or `--data-dir` for development, so that it never touches
 | Check against real Telegram | `cargo run --release -p td-core --example live_check -- <data folder>` |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all --check` |
 | User interface | `npm --prefix ui run build` |
+| Service for links | in `share/`: `npm ci`, then `npm run check`, `npm test` and `npm run build` (packs it for the app) |
 | Installer | `./scripts/fetch-tools.ps1`, then `npx @tauri-apps/cli@2 build` with `--config src-tauri/tauri.release.json` |
 
-`crates/td-core` is the engine, `src-tauri` the window and the tray icon, `ui` the interface. If you publish your own
+`crates/td-core` is the engine, `src-tauri` the window and the tray icon, `ui` the interface,
+`share` the Cloudflare Worker behind links. If you publish your own
 version, please use [your own Telegram API ID](https://core.telegram.org/api/obtaining_api_id) and your own update key.
 
 ## Pull requests
@@ -45,8 +47,8 @@ version, please use [your own Telegram API ID](https://core.telegram.org/api/obt
 
 ## Releasing (maintainers)
 
-1. Raise the version in `Cargo.toml` and `ui/package.json` and complete `CHANGELOG.md`, in a pull request.
-2. After the merge: `git tag v0.3.0 && git push origin v0.3.0`.
+1. Raise the version in `Cargo.toml`, `ui/package.json` and `share/package.json` and complete `CHANGELOG.md`, in a pull request.
+2. After the merge: `git tag v0.4.0 && git push origin v0.4.0`.
 3. The **Release** workflow builds, signs and publishes everything. It needs the repository secret
    `TAURI_SIGNING_PRIVATE_KEY`. Without that key no installed copy accepts an update, so keep a backup of it.
 

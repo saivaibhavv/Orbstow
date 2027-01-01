@@ -239,7 +239,14 @@ impl TelemetryStore {
         let ended: Vec<String> = self
             .live
             .iter()
-            .filter(|(_, l)| l.t.kind == TransferKind::Download && now - l.last_ms > DOWNLOAD_IDLE_MS)
+            .filter(|(_, l)| {
+                // A file that was read completely is most likely copied, so nothing more follows.
+                let idle = match l.t.done_bytes >= l.t.total_bytes {
+                    true => 500,
+                    false => DOWNLOAD_IDLE_MS,
+                };
+                l.t.kind == TransferKind::Download && now - l.last_ms > idle
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for k in ended {

@@ -14,15 +14,17 @@ struct Fixture {
     drive: Arc<DriveRuntime>,
     server: WebDavServer,
     http: Client,
+    telegram: MemoryStorage,
 }
 
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let telegram = MemoryStorage::new();
         let drive = DriveRuntime::open(
             DriveProfile::new("T", "My drive", "#fff", None),
             dir.path().into(),
-            Arc::new(MemoryStorage::new()),
+            Arc::new(telegram.clone()),
             UploadLimiter::new(3),
             EventBus::default(),
         )
@@ -35,7 +37,8 @@ impl Fixture {
             _dir: dir,
             drive,
             server,
-            http: Client::new(),
+            http: td_core::sharing::http_client().unwrap(),
+            telegram,
         }
     }
 
@@ -176,4 +179,25 @@ async fn modification_time_can_be_changed() {
         f.drive.index.read().await.get("/a.txt").unwrap().mtime,
         1_700_000_000_000
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_are_gone_from_telegram_are_refused_clearly() {
+    let f = Fixture::new().await;
+    f.send("PUT", "/a.bin", &[], "0123456789").await;
+    let part = loop {
+        if let Some(p) = f.drive.index.read().await.get("/a.bin").unwrap().parts.first() {
+            break p.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    f.telegram.set_offline(true);
+    assert_eq!(f.status("GET", "/a.bin", &[], "").await, 503);
+    f.telegram.set_offline(false);
+    assert_eq!(
+        f.send("GET", "/a.bin", &[], "").await.text().await.unwrap(),
+        "0123456789"
+    );
+    f.telegram.delete_message_remotely(&part);
+    assert_eq!(f.status("GET", "/a.bin", &[], "").await, 410);
 }

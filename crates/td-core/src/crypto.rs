@@ -88,6 +88,16 @@ impl DriveKey {
         Self { key }
     }
 
+    /// For messages between two PCs. The code is random, so the same salt for everyone is enough.
+    pub fn from_code(code: &str) -> Self {
+        Self::derive(code, b"orbstow pairing", PBKDF2_ITERS)
+    }
+
+    /// Where the messages are left. Says nothing about the key.
+    pub fn room(&self) -> String {
+        hex::encode(&mac(&self.key, b"td-room", b"")[..16])
+    }
+
     fn verifier(&self) -> [u8; 32] {
         mac(&self.key, b"td-verify", b"")
     }

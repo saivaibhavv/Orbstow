@@ -18,11 +18,12 @@ use crate::drives::DriveProfile;
 use crate::error::{TdError, TdResult};
 use crate::folders::FolderState;
 use crate::index::{IndexStore, Node, NodeKind, Removed};
+use crate::safety::SafetyState;
 use crate::storage::StorageBackend;
 use crate::telemetry::TelemetryStore;
 use crate::uploads::{UploadLimiter, UploadQueue};
 use crate::util::{
-    is_in_trash, is_system_path, is_temp_name, key_of, norm_path, now_ms, top_channel_folder, TRASH_ROOT,
+    base_of, is_in_trash, is_system_path, is_temp_name, key_of, norm_path, now_ms, top_channel_folder, TRASH_ROOT,
 };
 
 /// Replaced or deleted data stays on Telegram this long, in case an application writes, checks and
@@ -81,6 +82,7 @@ pub struct DriveRuntime {
     key: StdRwLock<Option<Arc<DriveKey>>>,
     pub(crate) uploads: UploadQueue,
     pub(crate) folder_state: FolderState,
+    pub(crate) safety: SafetyState,
     pub(crate) sync_lock: tokio::sync::Mutex<()>,
     pub(crate) last_change_ms: AtomicI64,
     pub(crate) shutdown: CancellationToken,
@@ -96,6 +98,16 @@ impl DriveRuntime {
     ) -> TdResult<Arc<Self>> {
         std::fs::create_dir_all(dir.join("staging"))?;
         let db = DriveDb::open(&dir.join("drive.db"))?;
+        if db.was_rescued() {
+            events.emit(
+                "warning",
+                Some(&profile.id),
+                format!(
+                    "The list of files of “{}” was damaged on this PC. It was repaired from a copy and your backup on Telegram.",
+                    profile.label
+                ),
+            );
+        }
         let mut index = IndexStore::open(db.clone(), Some(&dir.join("index.json")))?;
         if let Some(account) = &profile.account_id {
             index.assign_account(account);
@@ -116,6 +128,7 @@ impl DriveRuntime {
         let rt = Arc::new(Self {
             id: profile.id.clone(),
             folder_state: FolderState::load(&db, profile.tg_folder_id),
+            safety: SafetyState::load(&db),
             telemetry: Mutex::new(TelemetryStore::new(&profile.id)),
             profile: StdRwLock::new(profile),
             index: RwLock::new(index),
@@ -246,6 +259,10 @@ impl DriveRuntime {
             node.size == 0 || is_temp_name(&node.name())
         };
         let removed = if disposable {
+            if let Some(original) = &node.origin {
+                // Office moves the old file aside under a temporary name and then deletes it.
+                idx.keep_version(path, original, None)?;
+            }
             idx.remove(path)?
         } else {
             idx.trash(path)?;
@@ -316,17 +333,33 @@ impl DriveRuntime {
             let mut idx = self.index.write().await;
             let same = key_of(from) == key_of(to);
             let replaced = !same && idx.get(to).is_some();
-            let src = idx
+            let (src, size, mtime) = idx
                 .get(from)
-                .map(|n| n.path.clone())
+                .map(|n| (n.path.clone(), n.size, n.mtime))
                 .ok_or_else(|| TdError::NotFound(norm_path(from)))?;
+            let other_mtime = (replaced && overwrite).then(|| idx.distinct_mtime(to, size, mtime));
+            if replaced && overwrite {
+                // What was there is kept: files as an older version, folders in the Trash.
+                if idx.has_children(to) && !key_of(from).starts_with(&format!("{}/", key_of(to))) {
+                    idx.trash(to)?;
+                } else if !is_temp_name(&base_of(to)) {
+                    idx.keep_version(to, to, Some(size))?;
+                }
+            }
             let removed = if copy {
                 idx.copy_node(from, to, overwrite)?
             } else {
                 idx.move_node(from, to, overwrite)?
             };
+            if let Some(t) = other_mtime.filter(|t| *t != mtime) {
+                idx.update(to, |n| n.mtime = t);
+            }
             if !copy {
                 Self::rename_folder_entry(&mut idx, &src, &norm_path(to));
+                let aside = (!is_temp_name(&base_of(&src)) && is_temp_name(&base_of(to))).then_some(src);
+                if idx.get(to).is_some_and(|n| !n.is_dir() && n.origin != aside) {
+                    idx.update(to, |n| n.origin = aside);
+                }
             }
             idx.flush()?;
             (replaced, removed)
@@ -335,6 +368,9 @@ impl DriveRuntime {
         if top_channel_folder(from) != top_channel_folder(to) {
             self.mark_misplaced(to);
         }
+        if !copy {
+            self.caption_outdated(to).await;
+        }
         self.folders_changed();
         self.touch();
         Ok(replaced)
@@ -342,6 +378,7 @@ impl DriveRuntime {
 
     pub async fn set_mtime(&self, path: &str, mtime: i64) -> TdResult<()> {
         let mut idx = self.index.write().await;
+        let mtime = self.remembered_time(path, mtime).unwrap_or(mtime);
         if !idx.update(path, |n| n.mtime = mtime) {
             return Err(TdError::NotFound(norm_path(path)));
         }
@@ -366,17 +403,23 @@ impl DriveRuntime {
 
     /// Deletes messages that no file uses. Anything still referenced is simply forgotten here.
     pub async fn collect_garbage(&self) -> TdResult<usize> {
-        let due = self.db.due_garbage(100)?;
+        if self.db.due_garbage(self.garbage_grace_ms(), 1)?.is_empty() {
+            return Ok(0);
+        }
+        self.check_clock().await?;
+        let due = self.db.due_garbage(self.garbage_grace_ms(), 100)?;
         if due.is_empty() {
             return Ok(0);
         }
         let unused: Vec<_> = {
             // The write lock keeps an upload from reusing a message we are about to delete.
             let idx = self.index.write().await;
+            let copies = due.iter().filter_map(|p| idx.meta().copy_of(p));
             let unused: Vec<_> = due
                 .iter()
-                .filter(|p| !idx.is_part_referenced(&p.tag()))
                 .cloned()
+                .chain(copies)
+                .filter(|p| !idx.is_part_referenced(&p.tag()))
                 .collect();
             self.db.forget_chunks(&unused)?;
             unused
@@ -408,6 +451,10 @@ impl DriveRuntime {
                 _ = tokio::time::sleep(Duration::from_secs(20)) => {}
             }
             self.log_failure("Channel upkeep", self.sync_folders().await);
+            if !self.has_pending_uploads() || now_ms() >= next_garbage {
+                self.log_failure("Protecting files", self.protect().await);
+            }
+            self.log_failure("Copying the database", self.copy_database().await);
             if now_ms() >= next_garbage {
                 next_garbage = now_ms() + 60_000;
                 loop {

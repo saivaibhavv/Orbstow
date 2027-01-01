@@ -1,8 +1,11 @@
-import { Download, ExternalLink, Gauge, HardDrive, Heart, Info, LogOut, Monitor, Moon, Paintbrush, Plus, Power, Puzzle, RefreshCw, Sparkles, Sun, Trash2, UserRound, Wrench } from "lucide-react";
+import { Download, ExternalLink, FileUp, Gauge, KeyRound, HardDrive, Heart, Info, LogOut, Monitor, MonitorSmartphone, Moon, Paintbrush, Plus, Power, Puzzle, RefreshCw, SlidersHorizontal, Sparkles, Sun, Trash2, UserRound, Wrench } from "lucide-react";
 import { useState } from "react";
+import { Fold } from "@/knowns/lib/motion";
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/knowns/ui/accordion";
 import { Badge } from "@/knowns/ui/badge";
 import { Button } from "@/knowns/ui/button";
 import { Card } from "@/knowns/ui/card";
+import { Dialog } from "@/knowns/ui/dialog";
 import { Empty } from "@/knowns/ui/empty";
 import { RadioGroup } from "@/knowns/ui/radio-group";
 import { SegmentedControl } from "@/knowns/ui/segmented-control";
@@ -11,9 +14,12 @@ import { TabPanelTransition, Tabs, TabsContent, TabsList, TabsTrigger } from "@/
 import { DriveTile, PageHeader, Row, useAction, useConfirm } from "@/components/common";
 import { StopSlider } from "@/components/drive-settings";
 import { Logo } from "@/components/logo";
+import { CredentialsForm, ExportSetupDialog, ImportSetup } from "@/components/setup-file";
+import { ShowCode } from "@/components/pairing";
+import { SharingSettings } from "@/components/sharing-setup";
 import { api, ApiError } from "@/lib/api";
 import { setEffects, useChosenEffects, useEffects, type Effects } from "@/lib/effects";
-import { bytes, plural } from "@/lib/format";
+import { ago, bytes, plural } from "@/lib/format";
 import { useNav } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
 import { SOURCE, useUpdate, WEBSITE } from "@/lib/update";
@@ -23,6 +29,8 @@ const TABS = [
   { id: "general", label: "General" },
   { id: "drives", label: "Drives" },
   { id: "accounts", label: "Accounts" },
+  { id: "sharing", label: "Sharing" },
+  { id: "updates", label: "Updates" },
   { id: "about", label: "About" },
 ] as const;
 
@@ -77,38 +85,63 @@ function General() {
         description="Opens next to the clock, so your drives are there after you sign in."
         control={<Switch aria-label="Start with Windows" checked={config.start_on_login} onCheckedChange={(start_on_login) => save({ start_on_login })} />}
       />
-      <Row
-        icon={<Gauge />}
-        title="Uploads at the same time"
-        description="More is quicker for many small files. Big files already use the whole connection."
-        below={
-          <div className="px-1 pb-1">
-            <StopSlider
-              label="Uploads at the same time"
-              stops={UPLOADS}
-              value={config.max_concurrent_uploads}
-              format={String}
-              onCommit={(max_concurrent_uploads) => save({ max_concurrent_uploads })}
-            />
-          </div>
-        }
-      />
-      <Row
-        icon={<RefreshCw />}
-        title="Look for changes from other PCs"
-        description="Most changes arrive at once. This is the regular check on top."
-        below={
-          <div className="px-1 pb-1">
-            <StopSlider
-              label="Look for changes"
-              stops={SYNC}
-              value={config.auto_sync_interval_min}
-              format={(n) => (n === 0 ? "Off" : n === 60 ? "1 h" : `${n} min`)}
-              onCommit={(auto_sync_interval_min) => save({ auto_sync_interval_min })}
-            />
-          </div>
-        }
-      />
+      <Accordion collapsible className="px-5">
+        <AccordionItem value="advanced" className="border-b-0">
+          <AccordionTrigger className="text-[13.5px]">
+            <span className="flex items-center gap-3.5">
+              <span className="grid size-8 flex-none place-items-center rounded-[9px] border bg-field text-muted-foreground">
+                <SlidersHorizontal className="size-4" />
+              </span>
+              Advanced
+            </span>
+          </AccordionTrigger>
+          <AccordionContent>
+            <div className="-mx-5 border-t text-foreground">
+              <Row
+                title="Choose the best values automatically"
+                description="Orbstow sends many small files at once and big files one after another, and looks for changes more often while another PC uses the drive."
+                control={
+                  <Switch aria-label="Choose the best values automatically" checked={config.automatic} onCheckedChange={(automatic) => save({ automatic })} />
+                }
+              />
+              <Fold open={!config.automatic}>
+                <Row
+                  icon={<Gauge />}
+                  title="Uploads at the same time"
+                  description="More is quicker for many small files. Big files already use the whole connection."
+                  below={
+                    <div className="px-1 pb-1">
+                      <StopSlider
+                        label="Uploads at the same time"
+                        stops={UPLOADS}
+                        value={config.max_concurrent_uploads}
+                        format={String}
+                        onCommit={(max_concurrent_uploads) => save({ max_concurrent_uploads })}
+                      />
+                    </div>
+                  }
+                />
+                <Row
+                  icon={<RefreshCw />}
+                  title="Look for changes from other PCs"
+                  description="Most changes arrive at once. This is the regular check on top."
+                  below={
+                    <div className="px-1 pb-1">
+                      <StopSlider
+                        label="Look for changes"
+                        stops={SYNC}
+                        value={config.auto_sync_interval_min}
+                        format={(n) => (n === 0 ? "Off" : n === 60 ? "1 h" : `${n} min`)}
+                        onCommit={(auto_sync_interval_min) => save({ auto_sync_interval_min })}
+                      />
+                    </div>
+                  }
+                />
+              </Fold>
+            </div>
+          </AccordionContent>
+        </AccordionItem>
+      </Accordion>
     </Card>
   );
 }
@@ -120,7 +153,7 @@ function Drives() {
   const { newDrive, editDrive, installTools, installing } = useNav();
   const { busy, run } = useAction();
   return (
-    <div className="grid gap-5">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
       <Card className="overflow-hidden">
         {drives.length === 0 ? (
           <Empty size="sm" icon={<HardDrive />} title="No drives yet" />
@@ -257,32 +290,138 @@ function AccountRow({ account: a }: { account: Account }) {
 
 function Accounts() {
   const accounts = useSnap((s) => s.config.accounts);
+  const apiId = useSnap((s) => s.api_id);
   const { addAccount } = useNav();
+  const [exporting, setExporting] = useState(false);
+  const [changing, setChanging] = useState(false);
   return (
-    <Card className="overflow-hidden">
-      <ul className="divide-y">
-        {accounts.map((a) => (
-          <AccountRow key={a.id} account={a} />
-        ))}
-      </ul>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5 border-t bg-muted/30 px-5 py-3.5">
-        <Button size="md" icon={<UserRound />} onClick={addAccount}>
-          Add account
-        </Button>
-        <p className="min-w-[200px] flex-1 text-[12.5px] text-muted-foreground">
-          A new drive can use one account, or spread its folders over all of them.
-        </p>
-      </div>
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
+      <Card className="overflow-hidden">
+        <ul className="divide-y">
+          {accounts.map((a) => (
+            <AccountRow key={a.id} account={a} />
+          ))}
+        </ul>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5 border-t bg-muted/30 px-5 py-3.5">
+          <Button size="md" icon={<UserRound />} onClick={addAccount}>
+            Add account
+          </Button>
+          <p className="min-w-[200px] flex-1 text-[12.5px] text-muted-foreground">
+            A new drive can use one account, or spread its folders over all of them.
+          </p>
+        </div>
+      </Card>
+      <Card className="divide-y overflow-hidden">
+        <Row
+          icon={<MonitorSmartphone />}
+          title="Set up another PC"
+          description="Show a code here and type it there, and the other PC is signed in with your settings and the list of drives. Without sharing, use a setup file."
+          below={
+            <div className="flex flex-wrap gap-2">
+              <ShowCode />
+              <Button size="md" variant="secondary" icon={<FileUp />} onClick={() => setExporting(true)}>
+                Save setup file
+              </Button>
+              <ImportSetup size="md">Open setup file</ImportSetup>
+            </div>
+          }
+        />
+        <Row
+          icon={<KeyRound />}
+          title="Your Telegram app"
+          description={apiId > 0 ? `App ${apiId} from my.telegram.org` : "Not set up"}
+          control={
+            <Button size="md" variant="secondary" onClick={() => setChanging(true)}>
+              Change
+            </Button>
+          }
+        />
+      </Card>
+      <ExportSetupDialog open={exporting} onClose={() => setExporting(false)} />
+      <Dialog
+        open={changing}
+        onOpenChange={() => setChanging(false)}
+        size="sm"
+        title="Your Telegram app"
+        description="Both values come from my.telegram.org."
+        bodyClassName="px-5 pt-3 pb-6"
+        sheet
+      >
+        {changing && <CredentialsForm button="Save" onDone={() => setChanging(false)} />}
+      </Dialog>
+    </div>
+  );
+}
+
+function Updates() {
+  const update = useUpdate();
+  const { busy, run } = useAction();
+  const version = useSnap((s) => s.app_version);
+  const checks = useSnap((s) => s.config.check_updates);
+  const installs = useSnap((s) => s.config.install_updates);
+  const [checked, setChecked] = useState<number | null>(null);
+  const save = (patch: SettingsPatch) => void run("save", () => api.updateSettings(patch));
+  return (
+    <Card className="divide-y overflow-hidden">
+      <Row
+        icon={<Download />}
+        title={update ? `Orbstow ${update.version} is available` : `Orbstow ${version}`}
+        description={
+          update
+            ? update.can_install
+              ? "Your drives disconnect for a moment while it is installed."
+              : "Download it and replace this copy."
+            : checked
+              ? `The newest version. Checked ${ago(checked)}.`
+              : "Installed on this PC"
+        }
+        control={
+          update ? (
+            <Button
+              size="md"
+              loading={busy === "update"}
+              onClick={() => void run("update", () => (update.can_install ? api.installUpdate() : api.openUrl(update.url)))}
+            >
+              {update.can_install ? "Update now" : "Download"}
+            </Button>
+          ) : (
+            <Button
+              size="md"
+              variant="secondary"
+              loading={busy === "check"}
+              onClick={() => void run("check", api.checkUpdate).then((r) => r !== undefined && setChecked(Date.now()))}
+            >
+              Check now
+            </Button>
+          )
+        }
+      />
+      <Row
+        title="Look for new versions"
+        description="Asks GitHub a few times a day. Nothing about you is sent."
+        control={<Switch aria-label="Look for new versions" checked={checks} onCheckedChange={(check_updates) => save({ check_updates })} />}
+      />
+      <Row
+        title="Install them automatically"
+        description="When Orbstow starts, before your drives connect, so no open file is interrupted."
+        control={
+          <Switch
+            aria-label="Install them automatically"
+            checked={checks && installs}
+            disabled={!checks}
+            onCheckedChange={(install_updates) => save({ install_updates })}
+          />
+        }
+      />
     </Card>
   );
 }
 
 function About() {
-  const update = useUpdate();
-  const { busy, run } = useAction();
-  const checks = useSnap((s) => s.config.check_updates);
+  const { run } = useAction();
   const open = (url: string) => void run("open", () => api.openUrl(url));
   const [version, dir, stats] = [useSnap((s) => s.app_version), useSnap((s) => s.data_dir), useSnap((s) => s.stats)];
+  const drive = useSnap((s) => s.drives.find((d) => d.drive.id === s.active_drive_id)?.drive.label);
   return (
     <Card className="divide-y overflow-hidden">
       <div className="flex items-center gap-4 px-5 py-5">
@@ -291,27 +430,7 @@ function About() {
           <div className="text-[15px] font-semibold tracking-tight">Orbstow</div>
           <div className="text-[12.5px] text-muted-foreground tabular-nums">Version {version}</div>
         </div>
-        <Button
-          size="md"
-          variant="secondary"
-          loading={busy === "check"}
-          onClick={() => void run("check", api.checkUpdate, (u) => (u ? undefined : "You have the newest version"))}
-        >
-          {update ? "Check again" : "Check for updates"}
-        </Button>
       </div>
-      <Row
-        icon={<Download />}
-        title="Tell me about new versions"
-        description="Asks GitHub a few times a day. Nothing about you is sent."
-        control={
-          <Switch
-            aria-label="Tell me about new versions"
-            checked={checks}
-            onCheckedChange={(check_updates) => void run("save", () => api.updateSettings({ check_updates }))}
-          />
-        }
-      />
       <Row
         icon={<Info />}
         title="Data on this PC"
@@ -321,11 +440,13 @@ function About() {
           </span>
         }
       />
-      <Row
-        icon={<HardDrive />}
-        title="Selected drive"
-        description={`${plural(stats.files, "file")} in ${plural(stats.folders, "folder")}, ${bytes(stats.bytes)} in ${plural(stats.total_parts, "part")}`}
-      />
+      {drive && (
+        <Row
+          icon={<HardDrive />}
+          title={drive}
+          description={`${plural(stats.files, "file")} in ${plural(stats.folders, "folder")}, ${bytes(stats.bytes)} in ${plural(stats.total_parts, "part")}`}
+        />
+      )}
       <Row
         icon={<Heart />}
         title="Free and open source"
@@ -348,7 +469,7 @@ function About() {
   );
 }
 
-const PANEL = { general: General, drives: Drives, accounts: Accounts, about: About };
+const PANEL = { general: General, drives: Drives, accounts: Accounts, sharing: SharingSettings, updates: Updates, about: About };
 
 export function SettingsPage() {
   const [tab, setTab] = useState<keyof typeof PANEL>("general");

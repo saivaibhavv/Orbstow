@@ -1,4 +1,4 @@
-import { ArrowDownToLine, ArrowUpToLine, Check, RotateCw, X } from "lucide-react";
+import { ArrowDownToLine, ArrowUpToLine, Check, Pause, Play, RotateCw, X } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/knowns/lib/utils";
 import { RowShell, useMotionList } from "@/knowns/lib/motion";
@@ -9,6 +9,7 @@ import { Card } from "@/knowns/ui/card";
 import { Chart } from "@/knowns/ui/chart/chart";
 import { Empty } from "@/knowns/ui/empty";
 import { Progress } from "@/knowns/ui/progress";
+import { SegmentedControl } from "@/knowns/ui/segmented-control";
 import { PageHeader, useAction, useConfirm } from "@/components/common";
 import { FileIcon } from "@/components/media-tiles";
 import { api } from "@/lib/api";
@@ -136,6 +137,7 @@ function Queue() {
   const several = useSnap((s) => s.config.drives.length > 1);
   const [all, setAll] = useState(false);
   const rows = useMotionList(all ? queue : queue.slice(0, LIMIT), (q) => q.id);
+  const paused = useSnap((s) => s.paused);
   const { busy, run } = useAction();
   const left = queue.reduce((n, q) => n + (q.status === "conflict" ? 0 : q.total_bytes - q.done_bytes), 0);
   const stuck = queue.some((q) => q.status === "blocked" || q.status === "retrywait");
@@ -155,9 +157,20 @@ function Queue() {
     <Card className="overflow-hidden">
       <div className="flex items-center gap-3 border-b px-5 py-3.5">
         <div className="min-w-0 flex-1">
-          <h2 className="text-[14.5px] font-semibold tracking-tight">{plural(queue.length, "file")} on the way</h2>
+          <h2 className="text-[14.5px] font-semibold tracking-tight">
+            {plural(queue.length, "file")} {paused ? "paused" : "on the way"}
+          </h2>
           <p className="mt-0.5 text-[12.5px] text-muted-foreground tabular-nums">{bytes(left)} left</p>
         </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={paused ? <Play /> : <Pause />}
+          loading={busy === "pause"}
+          onClick={() => void run("pause", () => api.pauseUploads(!paused))}
+        >
+          {paused ? "Continue" : "Pause"}
+        </Button>
         {stuck && (
           <Button size="sm" variant="secondary" icon={<RotateCw />} loading={busy === "all"} onClick={() => void run("all", () => api.retryUploads())}>
             Try all again
@@ -182,6 +195,52 @@ function Queue() {
         <span aria-hidden="true" className="mr-4 ml-[-3px] size-2.5 rounded-full border-2 border-emerald-500 bg-card" />
         Telegram
       </div>
+    </Card>
+  );
+}
+
+/** Files that are being read from Telegram: copied to this PC, opened or played. */
+function Downloads() {
+  const active = useSnap((s) => s.telemetry.active.filter((t) => t.kind === "download"));
+  const rows = useMotionList(active, (t) => t.id);
+  if (rows.length === 0) return null;
+  return (
+    <Card className="overflow-hidden">
+      <div className="flex items-baseline gap-3 px-5 py-3.5">
+        <h2 className="text-[14.5px] font-semibold tracking-tight">Coming from Telegram</h2>
+        <span className="text-[12.5px] text-muted-foreground">Copied, opened or played</span>
+      </div>
+      <ul className="max-h-[420px] overflow-y-auto">
+        {rows.map((r) => (
+          <RowShell key={r.key} row={r}>
+            <div className="flex items-center gap-3 border-t px-5 py-3">
+              <FileIcon name={r.item.name} />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13.5px] font-medium" title={r.item.path}>
+                  {r.item.name}
+                </div>
+                <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground tabular-nums">
+                  {[
+                    `${bytes(r.item.done_bytes)} of ${bytes(r.item.total_bytes)}`,
+                    r.item.speed_bps > 0 && speed(r.item.speed_bps),
+                    remaining(r.item.total_bytes - r.item.done_bytes, r.item.speed_bps),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+                <Progress
+                  className="mt-2"
+                  size="sm"
+                  valueLabel="none"
+                  aria-label={`Download of ${r.item.name}`}
+                  value={r.item.done_bytes}
+                  max={Math.max(1, r.item.total_bytes)}
+                />
+              </div>
+            </div>
+          </RowShell>
+        ))}
+      </ul>
     </Card>
   );
 }
@@ -227,11 +286,27 @@ function Speed() {
 }
 
 function Done() {
-  const done = useSnap((s) => s.telemetry.completed);
-  if (done.length === 0) return null;
+  const all = useSnap((s) => s.telemetry.completed);
+  const [kind, setKind] = useState("all");
+  if (all.length === 0) return null;
+  const done = all.filter((t) => kind === "all" || t.kind === kind);
   return (
     <Card className="overflow-hidden">
-      <h2 className="px-5 py-3.5 text-[14.5px] font-semibold tracking-tight">Recently finished</h2>
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 py-3">
+        <h2 className="text-[14.5px] font-semibold tracking-tight">Recently finished</h2>
+        <SegmentedControl
+          aria-label="Show"
+          size="sm"
+          value={kind}
+          onValueChange={setKind}
+          options={[
+            { value: "all", label: "All" },
+            { value: "upload", label: "Uploads" },
+            { value: "download", label: "Downloads" },
+          ]}
+        />
+      </div>
+      {done.length === 0 && <p className="border-t px-5 py-4 text-[12.5px] text-muted-foreground">Nothing yet.</p>}
       <ul className="max-h-[420px] overflow-y-auto">
         {done.map((t) => (
           <li key={t.id} className="flex items-center gap-3 border-t px-5 py-2.5">
@@ -258,13 +333,14 @@ export function ActivityPage() {
   return (
     <>
       <PageHeader title="Activity" />
-      <div className="grid gap-5">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
         {wait > 0 && (
           <Alert tone="warning" title={`Telegram asks to wait ${wait} seconds`}>
             Uploads continue on their own afterwards.
           </Alert>
         )}
         <Queue />
+        <Downloads />
         <Speed />
         <Done />
       </div>

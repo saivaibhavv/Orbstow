@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  Added,
   AppConfig,
   ChatRef,
   CleanupReport,
@@ -8,10 +9,17 @@ import type {
   DrivePatch,
   DriveProfile,
   FileNode,
+  LinkSettings,
   LoginState,
   MountTools,
   NewDrive,
+  Pairing,
+  SameName,
   SettingsPatch,
+  SetupFile,
+  Shareable,
+  SharedLink,
+  ShareTarget,
   Snapshot,
   UpdateInfo,
 } from "./types";
@@ -51,6 +59,20 @@ export const api = {
   checkUpdate: () => call<UpdateInfo | null>("check_update"),
   installUpdate: () => call<void>("install_update"),
 
+  panelSize: (height: number) => call<void>("panel_size", { height }),
+  hidePanel: () => call<void>("hide_panel"),
+  openWindow: (page?: string) => call<void>("open_window", { page }),
+
+  setCredentials: (apiId: number, apiHash: string) => call<void>("set_credentials", { apiId, apiHash }),
+  /** The saved file, or null when the user changed their mind. */
+  exportSetup: (passphrase: string) => call<string | null>("export_setup", { passphrase }),
+  pickSetup: () => call<SetupFile | null>("pick_setup"),
+  offerPairing: () => call<Pairing>("offer_pairing"),
+  cancelPairing: () => call<void>("cancel_pairing"),
+  joinPairing: (name: string, code: string) => call<void>("join_pairing", { name, code }),
+  stopJoining: () => call<void>("stop_joining"),
+  importSetup: (content: string, passphrase: string) => call<void>("import_setup", { content, passphrase }),
+
   startQrLogin: () => call<LoginState>("start_qr_login"),
   sendCode: (phone: string) => call<LoginState>("send_login_code", { phone }),
   verifyCode: (code: string) => call<LoginState>("verify_login_code", { code }),
@@ -80,11 +102,13 @@ export const api = {
   remove: (driveId: string, path: string) => call<void>("delete_path", { driveId, path }),
   restore: (driveId: string, path: string) => call<string>("restore_path", { driveId, path }),
   emptyTrash: (driveId: string) => call<number>("empty_trash", { driveId }),
-  addFiles: (driveId: string, folder: string, paths: string[]) =>
-    call<number>("add_files", { driveId, folder, paths }),
+  takenNames: (driveId: string, folder: string, paths: string[]) => call<string[]>("taken_names", { driveId, folder, paths }),
+  addFiles: (driveId: string, folder: string, paths: string[], sameName: SameName) =>
+    call<Added>("add_files", { driveId, folder, paths, sameName }),
+  cancelAdding: () => call<void>("cancel_adding"),
+  pickPaths: (folders: boolean) => call<string[]>("pick_paths", { folders }),
+  listVersions: (driveId: string, path: string) => call<FileNode[]>("list_versions", { driveId, path }),
   restoreChannel: (driveId: string, folder: string) => call<void>("restore_channel", { driveId, folder }),
-  pickAndAdd: (driveId: string, folder: string, folders: boolean) =>
-    call<number>("pick_and_add", { driveId, folder, folders }),
   openInExplorer: (driveId: string, path?: string) => call<void>("open_in_explorer", { driveId, path }),
 
   listDialogs: (driveId: string) => call<Dialog[]>("list_dialogs", { driveId }),
@@ -93,8 +117,22 @@ export const api = {
   setChatSync: (driveId: string, key: string, enabled: boolean) =>
     call<boolean>("set_chat_sync", { driveId, key, enabled }),
   cancelUpload: (driveId: string, id: string) => call<boolean>("cancel_upload", { driveId, id }),
+  pauseUploads: (paused: boolean) => call<void>("pause_uploads", { paused }),
   retryUploads: (driveId?: string, id?: string) => call<boolean>("retry_uploads", { driveId, id }),
   resolveConflict: (driveId: string, id: string, choice: "keep-both" | "keep-newer" | "keep-older") =>
     call<boolean>("resolve_conflict", { driveId, id, choice }),
+
+  /** What was chosen in Explorer. */
+  shareTarget: () => call<ShareTarget | null>("share_target"),
+  shareable: (driveId: string, path: string) => call<Shareable>("shareable", { driveId, path }),
+  share: (driveId: string, path: string, settings: LinkSettings) => call<SharedLink>("share", { driveId, path, settings }),
+  sharedLinks: () => call<SharedLink[]>("shared_links"),
+  changeLink: (token: string, settings: LinkSettings) => call<SharedLink>("change_link", { token, settings }),
+  removeLink: (token: string) => call<void>("remove_link", { token }),
+  setupSharing: (token: string) => call<void>("setup_sharing", { token }),
+  connectSharing: (url: string, key: string) => call<void>("connect_sharing", { url, key }),
+  findSharing: () => call<boolean>("find_sharing"),
+  disconnectSharing: () => call<void>("disconnect_sharing"),
+
   openUrl: (url: string) => call<void>("open_url", { url }),
 };

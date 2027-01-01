@@ -2,7 +2,7 @@
 #   Orbstow-<arch>-setup.exe      installer with rclone and WinFsp, updates itself
 #   Orbstow-<arch>-portable.zip   no install needed
 #
-# Push a tag that matches the version in Cargo.toml to publish:   git tag v0.3.0 && git push origin v0.3.0
+# Push a tag that matches the version in Cargo.toml to publish:   git tag v0.4.0 && git push origin v0.4.0
 # "Run workflow" (manual) builds the same files as a downloadable artifact.
 #
 # Needs the repository secret TAURI_SIGNING_PRIVATE_KEY. Installed copies only accept updates signed with it.
@@ -17,8 +17,36 @@ permissions:
   contents: read
 
 jobs:
+  # Cloudflare's tools do not run on ARM Windows, so this has a job of its own.
+  share:
+    name: Service for links
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check, test and build
+        shell: bash # stops at the first command that fails
+        working-directory: share
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: share
+          path: src-tauri/vendor/share.json.gz
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.arch }})
+    needs: share
     strategy:
       matrix:
         include:
@@ -40,7 +68,8 @@ jobs:
         run: |
           $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
           $ui = (Get-Content ui/package.json -Raw | ConvertFrom-Json).version
-          if ($v -ne $ui) { throw "Cargo.toml says $v, ui/package.json says $ui" }
+          $share = (Get-Content share/package.json -Raw | ConvertFrom-Json).version
+          if ($v -ne $ui -or $v -ne $share) { throw "Cargo.toml says $v, ui/package.json says $ui, share/package.json says $share" }
           if ("${{ github.ref_type }}" -eq "tag" -and "v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match version $v" }
           "VERSION=$v" >> $env:GITHUB_ENV
 
@@ -54,6 +83,12 @@ jobs:
       - name: Get rclone and WinFsp
         shell: pwsh
         run: ./scripts/fetch-tools.ps1 -Arch ${{ matrix.arch }}
+
+      - name: Get the service for links
+        uses: actions/download-artifact@v8
+        with:
+          name: share
+          path: src-tauri/vendor
 
       - name: Build
         shell: pwsh
@@ -82,7 +117,7 @@ jobs:
           $dir = "${{ runner.temp }}\Orbstow"; $data = "${{ runner.temp }}\data"
           $p = Start-Process "dist/Orbstow-${{ matrix.arch }}-setup.exe" "/S", "/D=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "The installer ended with $($p.ExitCode)" }
-          foreach ($f in "Orbstow.exe", "vendor\rclone.exe", "vendor\winfsp.msi") {
+          foreach ($f in "Orbstow.exe", "vendor\rclone.exe", "vendor\winfsp.msi", "vendor\share.json.gz") {
             if (-not (Test-Path "$dir\$f")) { throw "$f is missing" }
           }
           $app = Start-Process "$dir\Orbstow.exe" "--sandbox", "--data-dir", $data -PassThru

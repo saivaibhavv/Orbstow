@@ -13,6 +13,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Cloudflare's tools do not run on ARM Windows, so this has a job of its own.
+  share:
+    name: Service for links
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: share/package-lock.json
+
+      - name: Check, test and build
+        shell: bash # stops at the first command that fails
+        working-directory: share
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
   test:
     name: Lint & test (${{ matrix.arch }})
     strategy:

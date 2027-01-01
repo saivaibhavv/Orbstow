@@ -2,6 +2,9 @@
 //!
 //!     cargo run --release -p td-core --example live_check -- <data folder to copy the sign-in from>
 //!
+//! With `ORBSTOW_SHARE_URL` and `ORBSTOW_SHARE_KEY` it also checks links with a sharing service,
+//! and with `ORBSTOW_FILM` (an AVI or WMV file) a film that is converted for the browser.
+//!
 //! It works in a temporary data folder with a *copy* of the sign-in. It creates two drives called
 //! "TD-TEST …" and at the end deletes exactly the channels that carry the tags of such drives.
 
@@ -14,7 +17,8 @@ use anyhow::{bail, ensure, Context, Result};
 use grammers_client::tl;
 use td_core::config::AppConfig;
 use td_core::engine::{DriveEngine, DrivePatch, NewDrive};
-use td_core::index::ChatRef;
+use td_core::index::{ChatRef, FilePart, Node};
+use td_core::sharing::LinkSettings;
 use td_core::storage::StorageBackend;
 use td_core::telegram::{AccountClient, DriveStorage};
 
@@ -37,6 +41,16 @@ fn copy_sign_in(from: &Path, to: &Path) -> Result<()> {
         fs::copy(from.join("telegram.session.json"), to.join("telegram.session.json"))?;
     }
     cfg.save(&to.join("config.json"))?;
+    let credentials = from.join("credentials.dat");
+    if credentials.exists() {
+        fs::copy(credentials, to.join("credentials.dat"))?;
+        return Ok(());
+    }
+    // For a folder written by version 0.3 or older.
+    let api_id = std::env::var("ORBSTOW_API_ID").context("set ORBSTOW_API_ID and ORBSTOW_API_HASH")?;
+    let api_hash = std::env::var("ORBSTOW_API_HASH").context("set ORBSTOW_API_HASH")?;
+    let api_id = api_id.parse()?;
+    td_core::setup::Credentials { api_id, api_hash }.save(to)?;
     Ok(())
 }
 
@@ -245,11 +259,154 @@ async fn run(e: &Arc<DriveEngine>, tags: &mut Vec<String>) -> Result<()> {
     let c = e.restore_drive(&a.marker_tag, new("TD-TEST Alpha", &la)).await?;
     println!("find and restore a drive     {:?}", t.elapsed());
     let n = e.list_folder(Some(&c.id), "/Docs").await?;
+    // The safety copies were made after `node` was read.
+    let same = |n: &Node| {
+        n.parts
+            .iter()
+            .map(FilePart::tag)
+            .eq(node.parts.iter().map(FilePart::tag))
+    };
+    println!(
+        "parts with a safety copy     {} of 2",
+        n[0].parts.iter().filter(|p| p.copy.is_some()).count()
+    );
     ensure!(
-        n.len() == 1 && n[0].size == big.len() as u64 && n[0].parts == node.parts,
+        n.len() == 1 && n[0].size == big.len() as u64 && same(&n[0]),
         "restored: {n:?}"
     );
+    if let (Ok(url), Ok(key)) = (std::env::var("ORBSTOW_SHARE_URL"), std::env::var("ORBSTOW_SHARE_KEY")) {
+        e.connect_sharing(&url, &key).await?;
+        let mut links = Vec::new();
+        let r = sharing(e, &c.id, &big, &mut links).await;
+        for l in links {
+            e.remove_link(&l).await?;
+        }
+        r?;
+    }
     println!("everything matched");
+    Ok(())
+}
+
+async fn save(e: &DriveEngine, id: &str, path: &str, data: Vec<u8>) -> Result<()> {
+    let rt = e.runtime(Some(id)).await?;
+    let len = data.len() as u64;
+    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(data))]);
+    rt.write_file(path, body, Some(len), None).await?;
+    uploaded(e, id, path, len).await?;
+    Ok(())
+}
+
+/// Opens a link as a visitor does, until it shows `name`.
+async fn visit(url: &str, name: &str) -> Result<Vec<u8>> {
+    let t = Instant::now();
+    let web = td_core::sharing::http_client()?;
+    loop {
+        let text = web.get(format!("{url}/info")).send().await?.text().await?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        if v["state"] == "open" && v["name"] == name {
+            break;
+        }
+        ensure!(t.elapsed() < Duration::from_secs(90), "the link shows {v}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let file = format!("{url}/f/{}?dl=1", urlencoding::encode(name));
+    Ok(web.get(file).send().await?.error_for_status()?.bytes().await?.to_vec())
+}
+
+async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<String>) -> Result<()> {
+    let open = || LinkSettings {
+        open: true,
+        ..Default::default()
+    };
+    save(e, id, "/Docs/note.txt", b"first".to_vec()).await?;
+    let t = Instant::now();
+    let l = e.share(Some(id), "/Docs/note.txt", open()).await?;
+    links.push(l.token.clone());
+    println!("make a link                  {:?}", t.elapsed());
+    ensure!(visit(&l.url, "note.txt").await? == b"first");
+    println!("a visitor has the file after {:?}", t.elapsed());
+
+    save(e, id, "/Docs/note.txt", b"second".to_vec()).await?;
+    let t = Instant::now();
+    while visit(&l.url, "note.txt").await? != b"second" {
+        ensure!(t.elapsed() < Duration::from_secs(90), "the link still has the old file");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("a changed file               {:?}", t.elapsed());
+    let t = Instant::now();
+    e.rename_path(Some(id), "/Docs/note.txt", "/Docs/Nötiz 2.txt").await?;
+    ensure!(visit(&l.url, "Nötiz 2.txt").await? == b"second");
+    println!("a renamed file               {:?}", t.elapsed());
+
+    let b = e.share(Some(id), "/Docs/big.bin", open()).await?;
+    links.push(b.token.clone());
+    let t = Instant::now();
+    let got = visit(&b.url, "big.bin").await?;
+    ensure!(got == big, "the shared file differs");
+    println!("80 MiB through a link        {}", rate(got.len(), t.elapsed()));
+
+    let t = Instant::now();
+    e.share(Some(id), "/Docs/big.bin", LinkSettings::default()).await?;
+    ensure!(
+        td_core::sharing::http_client()?
+            .get(format!("{}/f/big.bin", b.url))
+            .send()
+            .await?
+            .status()
+            == 404
+    );
+    println!("switch a link off            {:?}", t.elapsed());
+
+    if let Ok(film) = std::env::var("ORBSTOW_FILM") {
+        let (name, data) = (Path::new(&film).file_name().context("no name")?, fs::read(&film)?);
+        let name = name.to_string_lossy();
+        let path = format!("/Docs/{name}");
+        save(e, id, &path, data.clone()).await?;
+        let playable = LinkSettings {
+            playable: Some(true),
+            ..open()
+        };
+        let t = Instant::now();
+        let f = e.share(Some(id), &path, playable).await?;
+        links.push(f.token.clone());
+        ensure!(visit(&f.url, &name).await? == data, "the shared film differs");
+        println!("a film to download           {:?}", t.elapsed());
+        let web = td_core::sharing::http_client()?;
+        loop {
+            let text = web.get(format!("{}/info", f.url)).send().await?.text().await?;
+            let v: serde_json::Value = serde_json::from_str(&text)?;
+            if v["items"][0]["playable"] == true {
+                break;
+            }
+            ensure!(t.elapsed() < Duration::from_secs(240), "no copy that plays: {v}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let url = format!("{}/f/{}?play=1", f.url, urlencoding::encode(&name));
+        let r = web.get(url).send().await?.error_for_status()?;
+        ensure!(r.headers()["content-type"] == "video/mp4");
+        let got = r.bytes().await?;
+        ensure!(&got[4..8] == b"ftyp", "the copy is no MP4 file");
+        println!("it plays in the browser      {:?}", t.elapsed());
+        if let Ok(to) = std::env::var("ORBSTOW_FILM_COPY") {
+            fs::write(to, &got)?;
+        }
+    }
+
+    // An encrypted drive.
+    let secret = DrivePatch {
+        encryption_enabled: Some(true),
+        passphrase: Some("live check".into()),
+        ..Default::default()
+    };
+    e.update_drive(id, secret).await?;
+    save(e, id, "/Docs/secret.bin", big[..3 * MIB].to_vec()).await?;
+    ensure!(e.share(Some(id), "/Docs/secret.bin", open()).await.is_err());
+    let plain = LinkSettings { plain: true, ..open() };
+    let t = Instant::now();
+    let s = e.share(Some(id), "/Docs/secret.bin", plain).await?;
+    links.push(s.token.clone());
+    ensure!(visit(&s.url, "secret.bin").await? == big[..3 * MIB]);
+    println!("an encrypted file, readable  {:?}", t.elapsed());
     Ok(())
 }
 
@@ -258,7 +415,11 @@ async fn delete_test_channels(client: &AccountClient, storage: &DriveStorage, ta
         let mine = about
             .split_whitespace()
             // Tags made from the test names; the second part finds what an aborted run left behind.
-            .any(|w| tags.iter().any(|t| w == t || w == format!("{t}-index")) || w.starts_with("#td-td-test-"));
+            .any(|w| {
+                tags.iter()
+                    .any(|t| w == t || w == format!("{t}-index") || w == format!("{t}-copy"))
+                    || w.starts_with("#td-td-test-")
+            });
         if !mine {
             continue;
         }

@@ -1,4 +1,4 @@
-//! The icon next to the clock: opens the window, connects drives and quits.
+//! The icon next to the clock. A click opens the panel, a double click the window, a right click the menu.
 
 use std::sync::{Arc, Mutex};
 
@@ -66,15 +66,18 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
         })
-        .on_tray_icon_event(|tray, e| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, e| match e {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
-            } = e
-            {
-                crate::show_window(tray.app_handle());
-            }
+            } => crate::panel::toggle(tray.app_handle(), rect),
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => crate::show_window(tray.app_handle()),
+            _ => {}
         });
     if let Some(icon) = app.default_window_icon() {
         b = b.icon(icon.clone());

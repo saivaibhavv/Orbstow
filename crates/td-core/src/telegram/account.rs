@@ -58,8 +58,9 @@ impl From<Fail> for TdError {
                 | "CHAT_ID_INVALID"
                 | "CHAT_WRITE_FORBIDDEN"
                 | "CHAT_ADMIN_REQUIRED" => TdError::ChannelMissing(e.name),
-                "CHANNELS_TOO_MUCH" => TdError::Storage(
-                    "Telegram does not allow this account to create more channels. Leave or delete some first.".into(),
+                "CHANNELS_TOO_MUCH" | "CHANNELS_ADMIN_PUBLIC_TOO_MUCH" | "USER_RESTRICTED" => TdError::ChannelLimit,
+                "API_ID_INVALID" | "API_ID_PUBLISHED_FLOOD" => TdError::InvalidInput(
+                    "Telegram does not accept these app credentials. Check both values on my.telegram.org.".into(),
                 ),
                 "PHONE_NUMBER_INVALID" => TdError::InvalidInput("Telegram does not recognise this phone number".into()),
                 "PHONE_NUMBER_BANNED" => TdError::PermissionDenied("Telegram has banned this phone number".into()),
@@ -387,6 +388,11 @@ impl AccountClient {
         Ok(t.elapsed().as_millis() as u64)
     }
 
+    pub(crate) async fn server_time_ms(&self) -> TdResult<i64> {
+        let tl::enums::updates::State::State(s) = self.call(&tl::functions::updates::GetState {}).await?;
+        Ok(s.date as i64 * 1000)
+    }
+
     // ── Sign-in ──────────────────────────────────────────────────────────────
 
     /// The signed-in user, or `None` when this session is not signed in.
@@ -486,6 +492,17 @@ impl AccountClient {
             }
             Err(e) => Err(TdError::Storage(e.to_string())),
         }
+    }
+
+    /// The request inside the address of a QR code.
+    pub fn request_in(url: &str) -> Option<Vec<u8>> {
+        URL_SAFE_NO_PAD.decode(url.split_once("token=")?.1).ok()
+    }
+
+    /// Lets another PC in, as a phone does when it reads the QR code there.
+    pub async fn confirm_login(&self, token: Vec<u8>) -> TdResult<()> {
+        self.call(&tl::functions::auth::AcceptLoginToken { token }).await?;
+        Ok(())
     }
 
     async fn password_challenge(&self) -> TdResult<PasswordToken> {

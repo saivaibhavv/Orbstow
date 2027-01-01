@@ -65,7 +65,7 @@ fn peer_key(p: &tl::enums::Peer) -> (u8, i64) {
     }
 }
 
-fn channel_of(chat: &ChatRef) -> TdResult<tl::enums::InputChannel> {
+pub(super) fn channel_of(chat: &ChatRef) -> TdResult<tl::enums::InputChannel> {
     input_channel(&input_peer(chat)?).ok_or_else(|| TdError::InvalidInput("Not a channel".into()))
 }
 
@@ -217,7 +217,7 @@ impl AccountClient {
             .ok_or_else(|| TdError::NotFound("This file was deleted on Telegram".into()))
     }
 
-    async fn history(
+    pub(super) async fn history(
         &self,
         peer: &tl::enums::InputPeer,
         before: i32,
@@ -753,7 +753,7 @@ impl StorageBackend for DriveStorage {
         }
     }
 
-    async fn forward_messages(&self, from: &ChatRef, ids: &[i32], to: &ChatRef) -> TdResult<Vec<i32>> {
+    async fn forward_messages(&self, from: &ChatRef, ids: &[i32], to: &ChatRef) -> TdResult<Vec<Option<i32>>> {
         let rids: Vec<i64> = ids
             .iter()
             .map(|id| {
@@ -790,11 +790,13 @@ impl StorageBackend for DriveStorage {
             allow_paid_stars: None,
             suggested_post: None,
         };
-        let sent = sent_ids(self.for_chat(from)?.call(&req).await?);
-        rids.iter()
-            .map(|r| sent.get(r).copied())
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| TdError::Storage("Telegram did not copy every message".into()))
+        let sent = match self.for_chat(from)?.call(&req).await {
+            Ok(u) => sent_ids(u),
+            // None of the messages exists any more.
+            Err(f) if f.is("MESSAGE_ID_INVALID") || f.is("MESSAGE_IDS_EMPTY") => HashMap::new(),
+            Err(f) => return Err(f.into()),
+        };
+        Ok(rids.iter().map(|r| sent.get(r).copied()).collect())
     }
 
     async fn list_dialogs(&self, account: Option<&str>) -> TdResult<Vec<DialogSummary>> {
@@ -875,13 +877,37 @@ impl StorageBackend for DriveStorage {
         Ok(chats.iter().map(|c| found[&c.key()]).collect())
     }
 
-    async fn existing_messages(&self, chat: &ChatRef, ids: &[i32]) -> TdResult<HashSet<i32>> {
+    async fn message_captions(&self, chat: &ChatRef, ids: &[i32]) -> TdResult<HashMap<i32, String>> {
         let found = self.for_chat(chat)?.get_messages(&input_peer(chat)?, ids).await?;
         Ok(found
-            .iter()
-            .filter(|m| matches!(m, tl::enums::Message::Message(_)))
-            .map(|m| m.id())
+            .into_iter()
+            .filter_map(|m| match m {
+                tl::enums::Message::Message(m) => Some((m.id, m.message)),
+                _ => None,
+            })
             .collect())
+    }
+
+    async fn edit_caption(&self, chat: &ChatRef, id: i32, caption: &str) -> TdResult<()> {
+        let req = tl::functions::messages::EditMessage {
+            no_webpage: true,
+            invert_media: false,
+            peer: input_peer(chat)?,
+            id,
+            message: Some(caption.into()),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            quick_reply_shortcut_id: None,
+            rich_message: None,
+        };
+        match self.for_chat(chat)?.call(&req).await {
+            Ok(_) => Ok(()),
+            Err(f) if f.is("MESSAGE_NOT_MODIFIED") => Ok(()),
+            Err(f) => Err(f.into()),
+        }
     }
 
     async fn discover_tagged_channels(&self) -> TdResult<Vec<(ChatRef, String)>> {
@@ -923,6 +949,18 @@ impl StorageBackend for DriveStorage {
 
     async fn ping_ms(&self) -> TdResult<u64> {
         self.pick(None)?.1.ping_ms().await
+    }
+
+    async fn server_time_ms(&self) -> TdResult<i64> {
+        self.pick(None)?.1.server_time_ms().await
+    }
+
+    async fn forget_cached(&self, part: &FilePart) {
+        let chat = Self::part_chat(part);
+        if let Ok((id, acc)) = self.pick(chat.account.as_deref()) {
+            acc.forget_chunks(&Self::file_key(&id, &chat, part.msg_id), part.size)
+                .await;
+        }
     }
 
     fn flood_wait(&self) -> FloodWaitState {

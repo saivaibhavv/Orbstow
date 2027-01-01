@@ -1,4 +1,4 @@
-import { Cable, HardDriveDownload, Lock, Power, Scissors, Trash2 } from "lucide-react";
+import { Cable, Copy, HardDriveDownload, Lock, Power, Scissors, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Fold } from "@/knowns/lib/motion";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/knowns/ui/accordion";
@@ -12,6 +12,7 @@ import { Slider } from "@/knowns/ui/slider";
 import { Switch } from "@/knowns/ui/switch";
 import { useToast } from "@/knowns/ui/toast";
 import { api, messageOf } from "@/lib/api";
+import { count } from "@/lib/format";
 import { refresh, useSnap } from "@/lib/store";
 import type { DrivePatch, DriveProfile, MountEngine } from "@/lib/types";
 import { Row, useRemoveDrive } from "./common";
@@ -84,6 +85,10 @@ export function EditDriveDialog({ id, onClose }: { id: string | null; onClose: (
 export function DriveSettings({ drive }: { drive: DriveProfile }) {
   const toast = useToast();
   const removal = useRemoveDrive();
+  const safe = useSnap((s) => {
+    const d = s.drives.find((x) => x.drive.id === drive.id);
+    return d && { done: d.safe_files, all: d.stored_files };
+  });
   const [label, setLabel] = useState(drive.label);
   const [saving, setSaving] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -184,6 +189,29 @@ export function DriveSettings({ drive }: { drive: DriveProfile }) {
               <StopSlider label="Limit" stops={CACHE} value={drive.cache_size_gb} format={gb} onCommit={(cache_size_gb) => void save("cache", { cache_size_gb })} />
             </div>
           </Fold>
+        }
+      />
+      <Row
+        icon={<Copy />}
+        title="Keep a second copy on Telegram"
+        description={
+          <>
+            Telegram copies the files into a second private channel itself, so nothing is uploaded twice. If a message is lost or damaged, the
+            copy is used.
+            {drive.safety_copies && safe && safe.all > 0 && (
+              <span className="mt-1 block font-medium text-foreground tabular-nums">
+                {safe.done >= safe.all ? "Every file has a second copy" : `${count(safe.done)} of ${count(safe.all)} files have a second copy`}
+              </span>
+            )}
+          </>
+        }
+        control={
+          <Switch
+            aria-label="Keep a second copy on Telegram"
+            checked={drive.safety_copies}
+            disabled={saving === "safety"}
+            onCheckedChange={(safety_copies) => void save("safety", { safety_copies })}
+          />
         }
       />
       <Row

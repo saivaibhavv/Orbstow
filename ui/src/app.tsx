@@ -5,6 +5,7 @@ import { Dialog } from "@/knowns/ui/dialog";
 import { Empty } from "@/knowns/ui/empty";
 import { Spinner } from "@/knowns/ui/spinner";
 import { useToast } from "@/knowns/ui/toast";
+import { AddFilesProvider } from "@/components/add-files";
 import { useAction } from "@/components/common";
 import { NewDriveDialog } from "@/components/drive-form";
 import { EditDriveDialog } from "@/components/drive-settings";
@@ -13,7 +14,7 @@ import { Shell } from "@/components/shell";
 import { SignIn } from "@/components/sign-in";
 import { api, inApp, messageOf } from "@/lib/api";
 import { setSystemReduced } from "@/lib/effects";
-import { NavCtx, type Page } from "@/lib/nav";
+import { NavCtx, PAGES, type Page } from "@/lib/nav";
 import { connect, useReady, useSnap } from "@/lib/store";
 import { setTheme } from "@/lib/theme";
 import type { EngineEvent } from "@/lib/types";
@@ -22,6 +23,7 @@ import { DrivesPage } from "@/pages/drives";
 const FilesPage = lazy(() => import("@/pages/files").then((m) => ({ default: m.FilesPage })));
 const ActivityPage = lazy(() => import("@/pages/activity").then((m) => ({ default: m.ActivityPage })));
 const ChatsPage = lazy(() => import("@/pages/chats").then((m) => ({ default: m.ChatsPage })));
+const SharedPage = lazy(() => import("@/pages/shared").then((m) => ({ default: m.SharedPage })));
 const SettingsPage = lazy(() => import("@/pages/settings").then((m) => ({ default: m.SettingsPage })));
 
 export function App() {
@@ -90,6 +92,7 @@ function Main() {
   const theme = useSnap((s) => s.config.theme);
   const reduced = useSnap((s) => s.reduced_motion);
   const signedIn = useSnap((s) => s.signed_in);
+  const needsApp = useSnap((s) => s.needs_credentials);
   const accounts = useSnap((s) => s.config.accounts.filter((a) => a.connected).length);
   const hasDrives = useSnap((s) => s.config.drives.length > 0);
   const [page, setPage] = useState<Page>("drives");
@@ -107,6 +110,12 @@ function Main() {
     );
     return () => void off.then((f) => f());
   }, [toast]);
+
+  // The panel at the clock asks for a page.
+  useEffect(() => {
+    const off = listen<string>("open-page", ({ payload: p }) => PAGES.includes(p as Page) && setPage(p as Page));
+    return () => void off.then((f) => f());
+  }, []);
 
   // Closes the sign-in window when the new account has arrived.
   useEffect(() => {
@@ -136,20 +145,23 @@ function Main() {
 
   return (
     <NavCtx.Provider value={nav}>
-      {!signedIn || (!hasDrives && !setupDone) ? (
+      {needsApp || !signedIn || (!hasDrives && !setupDone) ? (
         <Onboarding onDone={finishSetup} />
       ) : (
-        <Shell>
-          <Suspense fallback={null}>
-            <div key={page} className="td-page">
-              {page === "drives" && <DrivesPage />}
-              {page === "files" && <FilesPage />}
-              {page === "activity" && <ActivityPage />}
-              {page === "chats" && <ChatsPage />}
-              {page === "settings" && <SettingsPage />}
-            </div>
-          </Suspense>
-        </Shell>
+        <AddFilesProvider>
+          <Shell>
+            <Suspense fallback={null}>
+              <div key={page} className="td-page">
+                {page === "drives" && <DrivesPage />}
+                {page === "files" && <FilesPage />}
+                {page === "activity" && <ActivityPage />}
+                {page === "shared" && <SharedPage />}
+                {page === "chats" && <ChatsPage />}
+                {page === "settings" && <SettingsPage />}
+              </div>
+            </Suspense>
+          </Shell>
+        </AddFilesProvider>
       )}
       <NewDriveDialog open={drive.open} restore={drive.restore} onClose={() => setDrive((d) => ({ ...d, open: false }))} />
       <EditDriveDialog id={editing} onClose={() => setEditing(null)} />

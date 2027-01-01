@@ -1,6 +1,6 @@
 //! The contract between the drive engine and the place that stores the bytes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{self, PartCipher, FRAME_LEN, HEADER_LEN};
@@ -73,6 +74,8 @@ pub struct PartSource {
     offset: u64,
     plain_len: u64,
     cipher: Option<Arc<PartCipher>>,
+    /// Checksum of the bytes as they were read for sending, and how far it got.
+    sum: Arc<Mutex<(Sha256, u64)>>,
 }
 
 impl PartSource {
@@ -86,6 +89,7 @@ impl PartSource {
             offset,
             plain_len: len,
             cipher: cipher.map(Arc::new),
+            sum: Default::default(),
         })
     }
 
@@ -97,6 +101,41 @@ impl PartSource {
     }
 
     fn read_plain(&self, offset: u64, len: usize) -> TdResult<Vec<u8>> {
+        let buf = self.read_file(offset, len)?;
+        let mut sum = self.sum.lock().unwrap();
+        // A resumed upload starts in the middle; what was sent earlier is read once more from disk.
+        self.sum_until(&mut sum, offset)?;
+        let end = offset + len as u64;
+        if end > sum.1 {
+            let new = (sum.1 - offset) as usize;
+            sum.0.update(&buf[new..]);
+            sum.1 = end;
+        }
+        Ok(buf)
+    }
+
+    fn sum_until(&self, sum: &mut (Sha256, u64), end: u64) -> TdResult<()> {
+        while sum.1 < end {
+            let n = (end - sum.1).min(4 << 20);
+            sum.0.update(&self.read_file(sum.1, n as usize)?);
+            sum.1 += n;
+        }
+        Ok(())
+    }
+
+    /// SHA-256 of the whole part as it was read for sending.
+    pub async fn digest(&self) -> TdResult<String> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut sum = me.sum.lock().unwrap();
+            me.sum_until(&mut sum, me.plain_len)?;
+            Ok(hex::encode(sum.0.clone().finalize()))
+        })
+        .await
+        .map_err(|e| TdError::Storage(e.to_string()))?
+    }
+
+    fn read_file(&self, offset: u64, len: usize) -> TdResult<Vec<u8>> {
         let mut buf = vec![0u8; len];
         let mut done = 0;
         while done < len {
@@ -194,8 +233,9 @@ pub trait StorageBackend: Send + Sync {
         channels: &[ChatRef],
     ) -> TdResult<Option<i32>>;
 
-    /// Copies messages between chats on the server. Returns new ids in the same order.
-    async fn forward_messages(&self, from: &ChatRef, ids: &[i32], to: &ChatRef) -> TdResult<Vec<i32>>;
+    /// Copies messages between chats on the server. Returns new ids in the same order, `None` for
+    /// messages that no longer exist.
+    async fn forward_messages(&self, from: &ChatRef, ids: &[i32], to: &ChatRef) -> TdResult<Vec<Option<i32>>>;
 
     async fn list_dialogs(&self, account: Option<&str>) -> TdResult<Vec<DialogSummary>>;
 
@@ -205,13 +245,21 @@ pub trait StorageBackend: Send + Sync {
     /// Checks many channels in few requests. Results are in the order of `chats`.
     async fn probe_channels(&self, chats: &[ChatRef]) -> TdResult<Vec<ChannelProbe>>;
 
-    /// Which of `ids` still exist.
-    async fn existing_messages(&self, chat: &ChatRef, ids: &[i32]) -> TdResult<HashSet<i32>>;
+    /// Captions of those `ids` that still exist.
+    async fn message_captions(&self, chat: &ChatRef, ids: &[i32]) -> TdResult<HashMap<i32, String>>;
+
+    async fn edit_caption(&self, chat: &ChatRef, id: i32, caption: &str) -> TdResult<()>;
 
     /// Channels created by Orbstow on any signed-in account, with their descriptions.
     async fn discover_tagged_channels(&self) -> TdResult<Vec<(ChatRef, String)>>;
 
     async fn ping_ms(&self) -> TdResult<u64>;
+
+    /// The time on Telegram's servers. The clock of a PC can be wrong by years.
+    async fn server_time_ms(&self) -> TdResult<i64>;
+
+    /// Drops anything remembered of a part that turned out to be damaged.
+    async fn forget_cached(&self, _part: &FilePart) {}
 
     fn flood_wait(&self) -> FloodWaitState;
 }
@@ -248,6 +296,7 @@ struct MemoryInner {
     upload_errors: VecDeque<TdError>,
     blocks_received: u64,
     offline: bool,
+    no_more_channels: bool,
 }
 
 /// Offline backend with fault injection, used by tests and the sandbox mode.
@@ -370,6 +419,21 @@ impl MemoryStorage {
         }
     }
 
+    /// One byte of a stored message flips.
+    pub fn damage(&self, part: &FilePart) {
+        let chat = part.chat.as_ref().expect("stored part has a chat");
+        let mut g = self.inner.lock().unwrap();
+        let m = g.messages.get_mut(&(chat.key(), part.msg_id)).expect("stored");
+        let mut data = m.data.to_vec();
+        data[0] ^= 1;
+        m.data = data.into();
+    }
+
+    /// Telegram allows no more channels for a while.
+    pub fn limit_channels(&self, on: bool) {
+        self.inner.lock().unwrap().no_more_channels = on;
+    }
+
     fn check(&self, chat: &ChatRef) -> TdResult<()> {
         let g = self.inner.lock().unwrap();
         if g.offline {
@@ -468,6 +532,10 @@ impl StorageBackend for MemoryStorage {
     }
 
     async fn read_part_range(&self, part: &FilePart, start: u64, end: u64) -> TdResult<Bytes> {
+        let delay = self.block_delay_ms.load(Ordering::Relaxed);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         let g = self.inner.lock().unwrap();
         if g.offline {
             return Err(TdError::Offline("no connection".into()));
@@ -504,6 +572,9 @@ impl StorageBackend for MemoryStorage {
         let mut g = self.inner.lock().unwrap();
         if g.offline {
             return Err(TdError::Offline("no connection".into()));
+        }
+        if g.no_more_channels {
+            return Err(TdError::ChannelLimit);
         }
         g.channels.insert(
             id.clone(),
@@ -549,20 +620,13 @@ impl StorageBackend for MemoryStorage {
         Ok(Some(id))
     }
 
-    async fn forward_messages(&self, from: &ChatRef, ids: &[i32], to: &ChatRef) -> TdResult<Vec<i32>> {
+    async fn forward_messages(&self, from: &ChatRef, ids: &[i32], to: &ChatRef) -> TdResult<Vec<Option<i32>>> {
         self.check(from)?;
         self.check(to)?;
         let mut out = Vec::new();
         for id in ids {
-            let msg = self
-                .inner
-                .lock()
-                .unwrap()
-                .messages
-                .get(&(from.key(), *id))
-                .cloned()
-                .ok_or_else(|| TdError::NotFound(format!("Telegram message {id}")))?;
-            out.push(self.post(to, &msg.file_name, msg.data, &msg.caption));
+            let msg = self.inner.lock().unwrap().messages.get(&(from.key(), *id)).cloned();
+            out.push(msg.map(|m| self.post(to, &m.file_name, m.data, &m.caption)));
         }
         Ok(out)
     }
@@ -606,14 +670,20 @@ impl StorageBackend for MemoryStorage {
             .collect())
     }
 
-    async fn existing_messages(&self, chat: &ChatRef, ids: &[i32]) -> TdResult<HashSet<i32>> {
+    async fn message_captions(&self, chat: &ChatRef, ids: &[i32]) -> TdResult<HashMap<i32, String>> {
         self.check(chat)?;
         let g = self.inner.lock().unwrap();
-        Ok(ids
-            .iter()
-            .copied()
-            .filter(|id| g.messages.contains_key(&(chat.key(), *id)))
-            .collect())
+        let found = |id: &i32| Some((*id, g.messages.get(&(chat.key(), *id))?.caption.clone()));
+        Ok(ids.iter().filter_map(found).collect())
+    }
+
+    async fn edit_caption(&self, chat: &ChatRef, id: i32, caption: &str) -> TdResult<()> {
+        self.check(chat)?;
+        let mut g = self.inner.lock().unwrap();
+        let msg = g.messages.get_mut(&(chat.key(), id));
+        msg.ok_or_else(|| TdError::NotFound(format!("Telegram message {id}")))?
+            .caption = caption.into();
+        Ok(())
     }
 
     async fn discover_tagged_channels(&self) -> TdResult<Vec<(ChatRef, String)>> {
@@ -634,6 +704,11 @@ impl StorageBackend for MemoryStorage {
             return Err(TdError::Offline("no connection".into()));
         }
         Ok(self.block_delay_ms.load(Ordering::Relaxed).max(1) as u64)
+    }
+
+    async fn server_time_ms(&self) -> TdResult<i64> {
+        self.ping_ms().await?;
+        Ok(crate::util::local_ms())
     }
 
     fn flood_wait(&self) -> FloodWaitState {
