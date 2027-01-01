@@ -91,6 +91,12 @@ function measure(file) {
   const deck = document.querySelector(".deck");
   if (deck && deck.scrollHeight > deck.clientHeight + 1) bad.push("the song has to be scrolled");
   let seen = 0;
+  // What a film or a song is useless without.
+  for (const e of document.querySelectorAll(".film .line-up, .film .track, .film .play, .deck .play, .deck .track")) {
+    const r = e.getBoundingClientRect();
+    if (!r.width || !r.height || getComputedStyle(e).visibility === "hidden") bad.push(`${e.className} is not seen`);
+  }
+  if (document.querySelector(".film, .deck") && !document.querySelector(".line-up button, .line-up .play")) bad.push("there are no controls");
   for (const e of document.querySelectorAll("button, a[href], input, select")) {
     if (!e.getClientRects().length || e.disabled || getComputedStyle(e).visibility === "hidden" || e.closest(".volume") !== null && e.matches(".loud")) continue;
     if (!file) e.scrollIntoView({ block: "center", behavior: "instant" });
@@ -100,7 +106,7 @@ function measure(file) {
     if (r.left < -1 || r.top < -1 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1) bad.push(`${name} is outside (${[r.left, r.top, r.right, r.bottom].map(Math.round)})`);
     else {
       const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-      if (!top || !(e.contains(top) || top.contains(e))) bad.push(`${name} is covered by ${top?.className || top?.tagName}`);
+      if (!top || !e.contains(top)) bad.push(`${name} is covered by ${top?.className || top?.tagName}`);
     }
   }
   if (seen < 3) bad.push(`only ${seen} controls were found`);
