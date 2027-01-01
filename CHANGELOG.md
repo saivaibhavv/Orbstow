@@ -26,6 +26,7 @@
 **Fixes**
 
 - Drives that were connected when the app ended or was updated are connected again at the next start.
+- With two PCs on, a renamed file reaches its link within seconds. Before, it could take more than a minute.
 - Some links did not open after the bot of the sharing service had changed.
 - The small icons on the pages of links are whole again.
 - Changing only upper and lower case of a name in Explorer, such as "report.txt" to "Report.txt", works. Before, it gave an error and the file went to the Trash of the drive. Look there if you miss one.

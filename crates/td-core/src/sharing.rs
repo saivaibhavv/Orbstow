@@ -62,6 +62,9 @@ const LIST_FRESH_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 /// A PC that is on saves its list of files long before this has passed.
 const CATCH_UP_MS: i64 = 60 * 60_000;
+/// Several changes in a row are exchanged together.
+const CALM_MS: i64 = 4_000;
+const BACKUP_GAP_MS: i64 = 20_000;
 const MARKS: usize = 8;
 const AWAY_MS: i64 = 60_000;
 
@@ -1504,13 +1507,25 @@ impl DriveEngine {
             let on_drives = sources.filter(|(_, s)| s.pc.is_none());
             on_drives.map(|(t, s)| (t.clone(), s.drive)).collect()
         };
+        let mut stuck = HashSet::new();
         for (token, drive) in links {
             let Some(rt) = self.drive_with_tag(&drive).await else {
                 continue;
             };
             // Another PC may know better than this one until both have exchanged their changes.
             if rt.other_pc_active() && rt.needs_backup().await && self.is_prepared(&token) {
-                continue;
+                let now = now_ms();
+                let calm = now - rt.last_change_ms.load(Relaxed) > CALM_MS;
+                let rested = now - rt.last_backup_ms().unwrap_or(0) > BACKUP_GAP_MS;
+                if !calm || !rested || rt.has_pending_uploads() || stuck.contains(&drive) {
+                    continue;
+                }
+                // A visitor may wait for this change, so it does not wait for the usual quiet time.
+                if let Err(e) = rt.sync_index().await {
+                    tracing::info!("The changes for a link were not exchanged yet: {e}");
+                    stuck.insert(drive);
+                    continue;
+                }
             }
             let rev = rt.index.read().await.rev();
             {

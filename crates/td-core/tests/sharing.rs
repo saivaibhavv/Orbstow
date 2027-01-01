@@ -836,6 +836,39 @@ async fn second_pc(w: &World, dir: &Path) -> Arc<DriveEngine> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_name_reaches_a_link_soon_with_two_pcs() {
+    let w = World::new(None).await;
+    w.save("/old name.txt", b"text").await;
+    w.uploaded().await;
+    let rt = w.e.runtime(Some(&w.drive)).await.unwrap();
+    rt.sync_index().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = second_pc(&w, dir.path()).await;
+    let n = NewDrive {
+        label: "Shared".into(),
+        letter: "K".into(),
+        ..Default::default()
+    };
+    let there = other.restore_drive(&rt.profile().marker_tag, n).await.unwrap().id;
+    let there = other.runtime(Some(&there)).await.unwrap();
+    other.rename_path(None, "/old name.txt", "/between.txt").await.unwrap();
+    there.sync_index().await.unwrap();
+    rt.sync_index().await.unwrap();
+    assert!(rt.other_pc_active());
+    let l = w.share("/between.txt", open()).await.unwrap();
+
+    w.e.rename_path(Some(&w.drive), "/between.txt", "/new name.txt")
+        .await
+        .unwrap();
+    let t = std::time::Instant::now();
+    while w.service.link(&l.token)["name"] != "new name.txt" {
+        assert!(t.elapsed() < Duration::from_secs(45), "the link has the old name");
+        w.e.follow_files().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pc_that_lags_behind_leaves_links_alone() {
     let w = World::new(None).await;
     w.save("/old.txt", b"old").await;
