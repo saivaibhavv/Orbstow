@@ -59,9 +59,9 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, path: string[]
   if (what === "owner" && req.method === "GET") return json({ setup: await g.setup() });
   if (what === "owner" && req.method === "DELETE") return await g.forgetOwner(), empty(204);
   if (what === "owner" && req.method === "PUT") {
-    const { chat, setup } = await req.json<{ chat?: number; setup?: string }>();
+    const { chat, setup, replaces } = await req.json<{ chat?: number; setup?: string; replaces?: string | null }>();
     if (!Number.isSafeInteger(chat) || typeof setup !== "string" || setup.length > PAIR_MAX) return empty(400);
-    await g.setOwner(chat!, setup);
+    if (!(await g.setOwner(chat!, setup, replaces))) return empty(409);
     // A bot may write only to people who have started it.
     return json({ reachable: await bot(env, "sendChatAction", { chat_id: chat, action: "typing" }) });
   }

@@ -60,7 +60,7 @@ const plain = (s: Open, f: Item, text: string, i: Icon | null = null) =>
 export const NOTE = "The sender can see when and on what kind of device this link is opened, and roughly where.";
 
 /** One file. */
-export function view(app: HTMLElement, first: Open, item: Item, near: Around, from?: Place): Screen {
+export function view(app: HTMLElement, first: Open, item: Item, near: Around, from?: Place, outer?: Screen): Screen {
   let [s, f, around] = [first, item, near];
   const k = kindOf(f);
   const page = document.documentElement;
@@ -142,6 +142,11 @@ export function view(app: HTMLElement, first: Open, item: Item, near: Around, fr
       if (side) close();
       else if (!document.fullscreenElement) around.back?.();
     } else if (e.key === "i") details();
+    else if (current && e.key.startsWith("Arrow")) {
+      if (!e.shiftKey || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+      e.preventDefault();
+      step(e.key === "ArrowLeft" ? -1 : 1);
+    }
     // In a film the arrows move within the film, so there they need Shift.
     else if (e.key === "ArrowLeft" || e.key === "PageUp") (e.key !== "PageUp" || k === "image") && step(-1);
     else if (e.key === "ArrowRight" || e.key === "PageDown") (e.key !== "PageDown" || k === "image") && step(1);
@@ -203,7 +208,7 @@ export function view(app: HTMLElement, first: Open, item: Item, near: Around, fr
     fetch(urlOf(f), { headers: part ? { range: `bytes=0-${TEXT_LIMIT - 1}` } : {} })
       .then(async (r) => {
         if (!r.ok) throw new Error(String(r.status));
-        const text = decode(await r.arrayBuffer());
+        const text = decode(await r.arrayBuffer(), part);
         if (over) return;
         showText(stage, text, k, /\.tsv$/i.test(f.path), part, !s.viewOnly);
         const box = stage.firstElementChild;
@@ -227,7 +232,9 @@ export function view(app: HTMLElement, first: Open, item: Item, near: Around, fr
     const again = () => {
       const at = { time: el.currentTime, playing: true };
       leave();
-      Object.assign(screen, view(app, s, f, around, at));
+      // The page keeps the first one, also after several tries.
+      const kept = outer ?? screen;
+      Object.assign(kept, view(app, s, f, around, at, kept));
     };
     const place = () => {
       if (over || shown) return;

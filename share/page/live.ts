@@ -14,7 +14,8 @@ export function listen(url: string, changed: () => void, progress: (p: Progress)
 
   const open = () => {
     clearTimeout(retry);
-    if (ws || document.hidden) return;
+    if (ws) return;
+    if (document.hidden) return void (missed = true);
     const [mine, started] = [new WebSocket(url), Date.now()];
     let beat: ReturnType<typeof setInterval> | undefined;
     let answered = true;

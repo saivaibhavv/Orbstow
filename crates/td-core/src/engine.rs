@@ -1090,6 +1090,13 @@ impl DriveEngine {
         let Ok(d) = self.drive(id).await else {
             // Its data could not be opened, but the user must still be able to remove it.
             self.change_config(|c| {
+                let tags: Vec<String> = c
+                    .drives
+                    .iter()
+                    .filter(|x| x.id == id)
+                    .map(|x| x.marker_tag.clone())
+                    .collect();
+                c.left_out.extend(tags);
                 c.drives.retain(|x| x.id != id);
                 c.pc_folders.retain(|f| f.drive_id != id);
             })?;

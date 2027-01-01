@@ -3,7 +3,8 @@
 //! One way only: the PC is the original and the drive holds the backup. What is deleted on the PC
 //! stays in the backup unless the user wants it otherwise, and then it goes to the Trash. A file
 //! is up to date when size and time are the same, so nothing is sent again after a new start, on
-//! a new installation, or when a folder is added a second time.
+//! a new installation, or when a folder is added a second time. Only what this PC has sent is ever
+//! moved or deleted there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use tokio::sync::Notify;
 use crate::drive::DriveRuntime;
 use crate::engine::DriveEngine;
 use crate::error::{TdError, TdResult};
-use crate::index::{FilePart, Node};
+use crate::index::{FilePart, IndexStore, Node};
 use crate::util::{
     is_in_trash, is_system_file, is_system_path, is_temp_name, join_path, key_of, local_ms, mtime_ms, norm_path,
     safe_windows_name, write_atomic_bytes, TRASH_ROOT,
@@ -43,6 +44,9 @@ const AHEAD_FILES: u32 = 60;
 /// Uploads that do not move for this long, for example without internet.
 const STUCK: Duration = Duration::from_secs(3 * 60);
 const LISTED: usize = 50;
+/// The list of files that were sent is written this often during a round.
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+const MAX_SAME_NAME: u32 = 1000;
 /// Files with the same size and time are compared with at most this many others.
 const COMPARED: usize = 4;
 /// Two versions of the same size and second get another second, see `distinct_mtime`.
@@ -488,9 +492,9 @@ impl DriveEngine {
             None => {
                 let name = source.file_name().unwrap_or_default().to_string_lossy();
                 let plain = format!("/{}/{}", pc_name(), safe_windows_name(&name, "Folder"));
-                let more = (2..).map(|n| format!("{plain} {n}"));
+                let more = (2..=MAX_SAME_NAME).map(|n| format!("{plain} {n}"));
                 let free = std::iter::once(plain.clone()).chain(more).find(|t| !taken(t));
-                free.unwrap_or(plain)
+                free.ok_or_else(|| TdError::InvalidInput("Another folder is already backed up to this place".into()))?
             }
         };
         let folder = PcFolder {
@@ -731,20 +735,20 @@ impl DriveEngine {
         for l in &found.unreadable {
             me.leave_out(&f.id, &l.name, l.reason.clone());
         }
-        let file = self.sent_file(&f.id);
-        let mut sent = load_sent(&file);
+        let mut sent = load_sent(&self.sent_file(&f.id));
         let before = sent.clone();
         let result = self.back_up_found(f, &rt, &found, &mut sent).await;
         // Also after a pause: what was sent so far is known then.
         if sent != before {
-            let save = || -> TdResult<()> {
-                std::fs::create_dir_all(self.sent_dir())?;
-                write_atomic_bytes(&file, &serde_json::to_vec(&sent)?)
-            };
-            save()?;
+            self.save_sent(&f.id, &sent)?;
             self.refresh_explorer(&rt.id).await;
         }
         result
+    }
+
+    fn save_sent(&self, id: &str, sent: &Sent) -> TdResult<()> {
+        std::fs::create_dir_all(self.sent_dir())?;
+        write_atomic_bytes(&self.sent_file(id), &serde_json::to_vec(sent)?)
     }
 
     async fn back_up_found(
@@ -778,7 +782,12 @@ impl DriveEngine {
                 let (rel, target) = (l.rel.to_lowercase(), at(&l.rel));
                 let mark = (l.size, l.mtime);
                 match idx.get(&target) {
-                    Some(n) if same_file(n, l.size, l.mtime) => drop(sent.insert(rel, mark)),
+                    // One that somebody else has put there is not ours, also when it is the same.
+                    Some(n) if same_file(n, l.size, l.mtime) => {
+                        if let Some(m) = sent.get_mut(&rel) {
+                            *m = mark;
+                        }
+                    }
                     // The user deleted it on the drive and does not want it back.
                     None if sent.get(&rel) == Some(&mark)
                         && trashed
@@ -794,7 +803,8 @@ impl DriveEngine {
             s.state = PcFolderState::Sending;
         });
 
-        self.back_up_dirs(f, rt, found, sent).await?;
+        let blocked = self.back_up_dirs(f, rt, found, sent).await?;
+        let mut saved = Instant::now();
         let mut known = match todo.is_empty() {
             true => HashMap::new(),
             false => stored_files(rt).await,
@@ -819,6 +829,19 @@ impl DriveEngine {
             me.update(&f.id, |s| s.name = l.rel.clone());
             let key = l.rel.to_lowercase();
             let target = at(&l.rel);
+            if blocked.iter().any(|b| key.starts_with(b)) {
+                continue; // its folder is in the list already
+            }
+            let in_the_way = rt.index.read().await.get(&target).is_some_and(Node::is_dir);
+            if in_the_way && !set_aside(rt, f, &target, sent).await? {
+                me.leave_out(&f.id, &l.rel, "A folder on the drive has the same name");
+                continue;
+            }
+            // The app may be closed at any time, and a first backup can take days.
+            if saved.elapsed() > SAVE_EVERY {
+                self.save_sent(&f.id, sent)?;
+                saved = Instant::now();
+            }
             let stamp = (l.size, l.mtime.div_euclid(1000));
             let gone = |path: &str| {
                 let rel = inside(&f.target, path)?;
@@ -885,37 +908,54 @@ impl DriveEngine {
         Ok(if again { Next::Soon } else { Next::Rest })
     }
 
-    /// Makes the folders of the backup, also empty ones.
+    /// Makes the folders of the backup, also empty ones. Returns those that cannot be made, because
+    /// a file of somebody else has the name.
     async fn back_up_dirs(
         &self,
         f: &PcFolder,
         rt: &Arc<DriveRuntime>,
         found: &Scan,
         sent: &mut Sent,
-    ) -> Result<(), Halt> {
+    ) -> Result<Vec<String>, Halt> {
         let outer: Vec<String> = f
             .target
             .match_indices('/')
             .skip(1)
             .map(|(i, _)| f.target[..i].into())
             .collect();
-        let inner = found.dirs.iter().map(|rel| join_path(&f.target, rel));
-        for (i, path) in outer.into_iter().chain([f.target.clone()]).chain(inner).enumerate() {
+        for path in outer.into_iter().chain([f.target.clone()]) {
+            let there = rt.index.read().await.get(&path).map(Node::is_dir);
+            match there {
+                Some(true) => {}
+                Some(false) => {
+                    let text = format!("A file on the drive has the name of the backup folder “{path}”");
+                    return Err(TdError::InvalidInput(text).into());
+                }
+                None => drop(rt.create_folder(&path).await?),
+            }
+        }
+        let mut blocked: Vec<String> = Vec::new();
+        for (i, rel) in found.dirs.iter().enumerate() {
             if i % 50 == 0 {
                 self.keep_going(&f.id)?;
             }
+            let (path, key) = (join_path(&f.target, rel), format!("{}/", rel.to_lowercase()));
+            if blocked.iter().any(|b| key.starts_with(b)) {
+                continue;
+            }
             let there = rt.index.read().await.get(&path).map(Node::is_dir);
-            if there == Some(false) {
-                set_aside(rt, &path).await?;
+            if there == Some(false) && !set_aside(rt, f, &path, sent).await? {
+                self.pc_folders
+                    .leave_out(&f.id, rel, "A file on the drive has the same name");
+                blocked.push(key);
+                continue;
             }
             if there != Some(true) {
                 rt.create_folder(&path).await?;
+                sent.insert(key, (0, 0));
             }
         }
-        for rel in &found.dirs {
-            sent.insert(format!("{}/", rel.to_lowercase()), (0, 0));
-        }
-        Ok(())
+        Ok(blocked)
     }
 
     /// What is gone on the PC. Files go to the Trash only if the user wants that.
@@ -944,16 +984,15 @@ impl DriveEngine {
         for (rel, (size, mtime)) in gone.into_iter().rev() {
             let f = self.keep_going(&f.id)?;
             let path = join_path(&f.target, rel.trim_end_matches('/'));
-            let (remove, exists) = {
-                let idx = rt.index.read().await;
-                match idx.get(&path) {
-                    None => (false, false),
-                    Some(n) if rel.ends_with('/') => (n.is_dir() && !idx.has_children(&path), true),
-                    Some(n) => (f.delete_too && same_file(n, size, mtime), true),
-                }
+            let unwanted = |idx: &IndexStore| match idx.get(&path) {
+                None => false,
+                Some(n) if rel.ends_with('/') => n.is_dir() && !idx.has_children(&path),
+                Some(n) => f.delete_too && same_file(n, size, mtime),
             };
-            if remove && exists {
-                rt.delete(&path).await?;
+            // Most of them stay, so look without stopping everybody else.
+            let remove = unwanted(&*rt.index.read().await);
+            if remove {
+                rt.delete_if(&path, unwanted).await?;
             }
             sent.remove(&rel);
         }
@@ -976,16 +1015,20 @@ impl DriveEngine {
         if node.pending.is_some() {
             return Ok(Reuse::Waiting);
         }
-        let (path, parts) = (l.path.clone(), node.parts);
+        let (path, parts) = (l.path.clone(), node.parts.clone());
         let same = tokio::task::spawn_blocking(move || has_content(&path, &parts)).await;
         if !same.unwrap_or(false) || !is_unchanged(l) {
             return Ok(Reuse::Other);
         }
-        if rt.index.read().await.get(to).is_some_and(Node::is_dir) {
-            set_aside(rt, to).await?;
-        }
-        rt.move_or_copy(from, to, true, !moved).await?;
-        Ok(Reuse::Done)
+        // Somebody may have written to the drive while the content was compared.
+        let content = |n: &Node| n.parts.iter().map(|p| (p.size, p.sum.clone())).collect::<Vec<_>>();
+        let as_compared = |idx: &IndexStore| {
+            let from = idx.get(from);
+            from.is_some_and(|n| same_file(n, l.size, l.mtime) && content(n) == content(&node))
+                && !idx.get(to).is_some_and(Node::is_dir)
+        };
+        let done = rt.move_or_copy_if(from, to, true, !moved, as_compared).await?;
+        Ok(done.map_or(Reuse::Waiting, |_| Reuse::Done))
     }
 
     async fn send_pc_file(&self, id: &str, rt: &Arc<DriveRuntime>, l: &Local, to: &str) -> TdResult<Sending> {
@@ -1021,9 +1064,6 @@ impl DriveEngine {
                 }))
             }
         };
-        if there.is_some_and(|n| n.is_dir()) {
-            set_aside(rt, to).await?;
-        }
         let stop = || std::io::Error::other("stopped");
         let body = tokio_util::io::ReaderStream::with_capacity(file, 1 << 20).map(|chunk| {
             // Without this, pausing would wait for the end of a large file.
@@ -1058,9 +1098,18 @@ fn inside(target: &str, path: &str) -> Option<String> {
 }
 
 /// A file became a folder on the PC or the other way round. The old one stays under another name.
-async fn set_aside(rt: &Arc<DriveRuntime>, path: &str) -> TdResult<()> {
+/// False when something in there did not come from this backup. Then it is left alone.
+async fn set_aside(rt: &Arc<DriveRuntime>, f: &PcFolder, path: &str, sent: &Sent) -> TdResult<bool> {
     let free = rt.index.read().await.free_path(path);
-    rt.move_or_copy(path, &free, false, false).await.map(drop)
+    let ours = |n: &Node| {
+        inside(&f.target, &n.path).is_some_and(|rel| match n.is_dir() {
+            true => sent.contains_key(&format!("{rel}/")),
+            false => sent.get(&rel).is_some_and(|m| same_file(n, m.0, m.1)),
+        })
+    };
+    let all_ours = |idx: &IndexStore| idx.subtree(path).iter().all(&ours);
+    let done = rt.move_or_copy_if(path, &free, false, false, all_ours).await?;
+    Ok(done.is_some())
 }
 
 /// Files of the drive by size and second, to find the ones that only have another place now.

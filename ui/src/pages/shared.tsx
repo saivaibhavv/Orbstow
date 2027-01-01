@@ -213,6 +213,11 @@ export function SharedPage() {
       )}
       <ShareDialog
         target={local}
+        link={chosen ? null : editing}
+        onChange={(l) => {
+          put(l);
+          setEditing(l);
+        }}
         onClose={() => {
           setEditing(null);
           setChosen(null);

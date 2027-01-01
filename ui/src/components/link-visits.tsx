@@ -69,20 +69,25 @@ function Visitors({ link }: { link: SharedLink }) {
   const { token } = link;
   useEffect(() => {
     let over = false;
-    const load = () =>
-      api.linkVisits(token).then(
-        (v) => {
+    let t: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      if (!document.hidden) {
+        try {
+          const v = await api.linkVisits(token);
           if (over) return;
           setVisits(v);
           setError(null);
-        },
-        (e) => !over && setError(messageOf(e)),
-      );
+        } catch (e) {
+          if (!over) setError(messageOf(e));
+        }
+      }
+      // Only after the answer, so that a slow one never replaces a newer one.
+      if (!over) t = setTimeout(() => void load(), EVERY);
+    };
     void load();
-    const t = setInterval(() => !document.hidden && void load(), EVERY);
     return () => {
       over = true;
-      clearInterval(t);
+      clearTimeout(t);
     };
   }, [token]);
 
@@ -132,7 +137,9 @@ function Visitors({ link }: { link: SharedLink }) {
           </Button>
         </div>
       )}
-      {error && <p className="border-t px-4 py-2.5 text-[12px] text-muted-foreground">{error}</p>}
+      <p role="status" className={cn("text-[12px] text-muted-foreground", error && "border-t px-4 py-2.5")}>
+        {error}
+      </p>
     </div>
   );
 }

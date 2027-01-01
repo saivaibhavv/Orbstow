@@ -29,7 +29,10 @@ export function folder(app: HTMLElement, s: Open, dir: string, go: (to: string) 
   const folders = new Map<string, Item[]>();
   for (const i of below) {
     const [first, ...rest] = i.path.slice(dir.length).split("/");
-    if (rest.length) folders.set(first!, [...(folders.get(first!) ?? []), i]);
+    if (!rest.length) continue;
+    const of = folders.get(first!);
+    if (of) of.push(i);
+    else folders.set(first!, [i]);
   }
   const mine = inside(s, dir);
   const media = mine.filter((f) => ["image", "video"].includes(kindOf(f))).length;
@@ -111,6 +114,7 @@ export function folder(app: HTMLElement, s: Open, dir: string, go: (to: string) 
       ? h("main", { class: "list" }, h("div", { class: "head" }, trail, h("div", { class: "tools" }, below.length > MANY || asked ? h("label", { class: "search" }, icon("search"), field) : null, by, look)), list, none, h("p", { class: "note" }, NOTE))
       : h("main", { class: "stage" }, empty),
   );
+  progress(s.progress);
 }
 
 /** Shows how far the sender is with one of the files. */

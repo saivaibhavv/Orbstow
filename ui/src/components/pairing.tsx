@@ -118,10 +118,10 @@ export function JoinPc() {
   const send = async () => {
     setAsking(true);
     setError(null);
+    setCode("");
     try {
       await api.requestLoginCode(name);
       setSent(true);
-      setCode("");
       document.getElementById("join-code")?.focus();
     } catch (e) {
       setError(messageOf(e));

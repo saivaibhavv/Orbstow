@@ -54,8 +54,10 @@ function shown(f: PcFolder, allPaused: boolean): Shown {
     const all = Math.max(s.todo_bytes, left);
     return { text: rest, badge: "Backing up", tone: "info", progress: all > 0 ? (100 * (all - left)) / all : 0 };
   }
-  if (!s.checked_ms) return { text: "Looking at the files", badge: "Checking", tone: "info" };
-  if (s.left_out_count > 0) return { text: `${plural(s.left_out_count, "file")} could not be read yet`, badge: "Incomplete", tone: "warning" };
+  if (!s.checked_ms || s.state === "checking") return { text: "Looking at the files", badge: "Checking", tone: "info" };
+  if (s.left_out_count > 0) return { text: `${plural(s.left_out_count, "file")} could not be backed up yet`, badge: "Incomplete", tone: "warning" };
+  // Just saved or still being written. They are sent when they have come to rest.
+  if (files > 0) return { text: `${plural(files, "file")} changed a moment ago`, badge: "Waiting", tone: "info" };
   return { text: `${plural(s.files, "file")}, ${bytes(s.bytes)}`, badge: "Backed up", tone: "success" };
 }
 
@@ -259,7 +261,11 @@ function AddDialog({ open, close }: { open: boolean; close: () => void }) {
   };
   const start = async () => {
     const done = await run("start", async () => {
-      for (const path of chosen) await api.addPcFolder(path, drive, deleteToo);
+      for (const path of chosen) {
+        await api.addPcFolder(path, drive, deleteToo);
+        // If a later one fails, this one is not added again.
+        setChosen((c) => c.filter((p) => p !== path));
+      }
       return true;
     });
     if (done) close();

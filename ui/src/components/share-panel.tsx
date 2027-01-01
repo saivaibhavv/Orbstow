@@ -359,8 +359,8 @@ function Editor({ name, what, link, onLink }: { name: string; what: Shareable | 
   );
 }
 
-/** Share a file or folder of this PC. */
-export function SharePanel({ target }: { target: ShareTarget }) {
+/** Share a file or folder of this PC. `link` can be changed also when its files cannot be read. */
+export function SharePanel({ target, link, onChange }: { target: ShareTarget; link?: SharedLink | null; onChange?: (l: SharedLink) => void }) {
   const ready = useSnap((s) => s.sharing.ready);
   const jobs = useSnap((s) => s.sharing.jobs.length);
   const [what, setWhat] = useState<Shareable | null>(null);
@@ -395,8 +395,14 @@ export function SharePanel({ target }: { target: ShareTarget }) {
   }, [load, ready, jobs]);
 
   if (!what) {
-    if (error) return <Alert tone="danger">{error}</Alert>;
-    if (missing > 5) return <Alert tone="danger">{`“${baseName(path)}” is not there any more.`}</Alert>;
+    const problem = error ?? (missing > 5 ? `“${baseName(path)}” is not there any more.` : null);
+    if (problem)
+      return (
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
+          <Alert tone="danger">{problem}</Alert>
+          {link && onChange && <Editor name={link.name} what={null} link={link} onLink={onChange} />}
+        </div>
+      );
     return (
       <div className="grid gap-3">
         <SkeletonList rows={2} label="Loading" />
@@ -437,10 +443,10 @@ export function SharePanel({ target }: { target: ShareTarget }) {
   );
 }
 
-export function ShareDialog({ target, onClose }: { target: ShareTarget | null; onClose: () => void }) {
+export function ShareDialog({ target, onClose, ...more }: { target: ShareTarget | null; onClose: () => void; link?: SharedLink | null; onChange?: (l: SharedLink) => void }) {
   return (
     <Dialog open={target !== null} onOpenChange={onClose} size="md" title="Share" bodyClassName="px-5 pt-2 pb-5" sheet>
-      {target && <SharePanel key={`${target.drive_id}${target.path}`} target={target} />}
+      {target && <SharePanel key={`${target.drive_id}${target.path}`} target={target} {...more} />}
     </Dialog>
   );
 }

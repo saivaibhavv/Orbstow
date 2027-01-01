@@ -1,5 +1,6 @@
 ; The app adds "Share with Orbstow" to Explorer itself, see src/share.rs.
-!macro NSIS_HOOK_PREUNINSTALL
+; After the uninstall, because until then the user can still cancel it.
+!macro NSIS_HOOK_POSTUNINSTALL
   DeleteRegKey HKCU "Software\Classes\*\shell\Orbstow.Share"
   DeleteRegKey HKCU "Software\Classes\Directory\shell\Orbstow.Share"
   ; The full right-click menu, if it was switched on in the app. An update keeps it.

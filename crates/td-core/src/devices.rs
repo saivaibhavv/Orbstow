@@ -20,6 +20,7 @@ use crate::mount::used_letters;
 use crate::util::now_ms;
 
 const LOOK_AGAIN_MS: i64 = 15 * 60_000;
+const SETTINGS_TRIES: u32 = 10;
 /// Drives of `examples/live_check.rs`, which exist for a few minutes only.
 const TEST_TAG: &str = "#td-td-test-";
 
@@ -54,6 +55,8 @@ impl DriveLook {
 pub(crate) struct Devices {
     signed_in: AtomicBool,
     looking: AtomicBool,
+    /// How often the saved settings are still asked for, and if this PC was new at the sign-in.
+    settings: Mutex<(u32, bool)>,
     pub(crate) wake: tokio::sync::Notify,
     /// Drives the user was told about, because they cannot be added without help.
     told: Mutex<HashSet<String>>,
@@ -97,13 +100,17 @@ impl DriveEngine {
     }
 
     pub(crate) async fn run_devices(self: Arc<Self>) {
-        let mut next = 0;
+        let (mut next, mut next_settings) = (0, 0);
         let mut to_connect: Vec<String> = Vec::new();
         loop {
             tokio::select! {
                 _ = self.stopped() => return,
                 _ = self.devices.wake.notified() => next = 0,
                 _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+            if now_ms() >= next_settings && self.devices.settings.lock().unwrap().0 > 0 {
+                next_settings = now_ms() + 60_000;
+                self.settings_back().await;
             }
             let new = self.devices.signed_in.load(Relaxed);
             if now_ms() >= next && self.config().accounts.iter().any(|a| a.connected) {
@@ -131,14 +138,29 @@ impl DriveEngine {
         }
     }
 
+    /// Brings the saved settings back. Without a connection it is tried again later.
+    async fn settings_back(&self) {
+        let (left, new_pc) = *self.devices.settings.lock().unwrap();
+        let left = match self.take_kept_setup(new_pc).await {
+            Ok(back) => {
+                if back {
+                    self.events.emit("success", None, "Your settings are back");
+                }
+                0
+            }
+            Err(e) => {
+                tracing::info!("No settings were brought back: {e}");
+                left.saturating_sub(1)
+            }
+        };
+        self.devices.settings.lock().unwrap().0 = left;
+    }
+
     /// Adds drives that other PCs of the user have. Drives that were removed here stay away.
     pub async fn follow_account(&self, new_sign_in: bool) -> TdResult<Vec<DriveProfile>> {
         if new_sign_in {
-            match self.bring_back_setup().await {
-                Ok(true) => self.events.emit("success", None, "Your settings are back"),
-                Ok(false) => {}
-                Err(e) => tracing::info!("No settings were brought back: {e}"),
-            }
+            *self.devices.settings.lock().unwrap() = (SETTINGS_TRIES, self.is_new_pc());
+            self.settings_back().await;
         }
         let found = self.discover_drives().await?;
         let c = self.config();
@@ -262,11 +284,20 @@ impl DriveEngine {
                 }
                 continue;
             };
-            if look.at <= p.look_at {
+            // The user may be changing other settings of this drive.
+            let _admin = self.drive_admin.lock().await;
+            let Some(p) = self.config().drives.into_iter().find(|d| d.id == p.id) else {
+                continue;
+            };
+            // The same order as in `DriveLook::newest`, so that all PCs choose the same one.
+            if (look.at, &look.label, &look.color) <= (p.look_at, &p.label, &p.color) {
                 continue;
             }
             let mut now = p.clone();
             now.take_look(&look);
+            if now == p {
+                continue;
+            }
             let saved = self.change_config(|c| {
                 if let Some(d) = c.drives.iter_mut().find(|d| d.id == p.id) {
                     d.take_look(&look);

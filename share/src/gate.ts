@@ -1,6 +1,6 @@
 // Knows all links and decides who gets in. One object with a small database.
 import { DurableObject } from "cloudflare:workers";
-import { checkPassword, hashPassword, same, sign, typeOf } from "./http";
+import { checkPassword, hashPassword, same, sign, sum, typeOf } from "./http";
 import type { Facts, Item, LinkInput, LinkState, Part, Progress, Shown, Visit } from "./types";
 import { newId } from "./visitors";
 
@@ -22,6 +22,8 @@ const VISITS_SHOWN = 200;
 const NOTES = 500;
 /** A report that is older says nothing any more. */
 const PROGRESS_MS = 30_000;
+/** How often pages of a link with a password are told to ask for the progress. */
+const HINT_MS = 10_000;
 
 type Row = {
   token: string;
@@ -48,10 +50,22 @@ export type Access = { items: Item[]; name: string; limited: boolean } | { refus
 
 const today = (now: number) => new Date(now).toISOString().slice(0, 10);
 
+/** A short name for a text, for everything that is not about security. */
+function short(text: string): string {
+  let [a, b] = [0xdeadbeef, 0x41c6ce57];
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  return ((b >>> 0) * 2 ** 20 + (a >>> 12)).toString(36);
+}
+
 export class Gate extends DurableObject<Env> {
   sql = this.ctx.storage.sql;
   /** Only in memory: the app reports again in a moment. */
   #progress = new Map<string, Progress & { at: number }>();
+  #hinted = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -227,15 +241,28 @@ export class Gate extends DurableObject<Env> {
 
   // ── A code for the owner's Telegram chat ──────────────────────────────────
 
-  /** `setup` is locked with the key of this service. */
-  setOwner(chat: number, setup: string): void {
+  /**
+   * `setup` is locked with the key of this service. `replaces` is the checksum of the one it was made from, or `null`
+   * for none. Two PCs that save at the same moment must not undo each other, so only the first of them wins.
+   */
+  async setOwner(chat: number, setup: string, replaces?: string | null): Promise<boolean> {
+    if (replaces !== undefined) {
+      const old = this.setup();
+      const mark = old === null ? null : await sum(old);
+      if (mark !== replaces || this.setup() !== old) return false;
+    }
     this.sql.exec("INSERT OR REPLACE INTO owner VALUES (1, ?, ?)", chat, setup);
+    return true;
   }
 
-  /** The owner went to another Cloudflare account. */
+  /** The owner went to another Cloudflare account. The links here end with that. */
   forgetOwner(): void {
     this.sql.exec("DELETE FROM owner");
     this.sql.exec("UPDATE codes SET used = 1");
+    const open = this.sql.exec<{ token: string }>("SELECT token FROM links WHERE open = 1").toArray();
+    this.sql.exec("UPDATE links SET open = 0");
+    this.sql.exec("DELETE FROM items");
+    for (const { token } of open) this.#tell(token);
   }
 
   setup(): string | null {
@@ -288,10 +315,15 @@ export class Gate extends DurableObject<Env> {
     } catch {
       // Not from our page.
     }
-    const before = ws.deserializeAttachment() as Here | null;
+    let before = ws.deserializeAttachment() as Here | null;
     const notes = (before?.notes ?? 0) + 1;
-    const visit = before?.visit ?? said?.visit;
+    const visit = said?.visit ?? before?.visit;
     if (!said || notes > NOTES || typeof visit !== "string" || !this.#isVisit(token, visit)) return ws.close(1008);
+    if (before && before.visit !== visit) {
+      // The page was open for so long that a new visit has begun.
+      this.webSocketClose(ws);
+      before = null;
+    }
     ws.serializeAttachment({ visit, since: before?.since ?? Date.now(), notes } satisfies Here);
     const { file } = said;
     if (typeof file === "string" && this.sql.exec("SELECT 1 FROM items WHERE token = ? AND path = ?", token, file).toArray().length) this.#note(visit, file, "opened");
@@ -302,6 +334,14 @@ export class Gate extends DurableObject<Env> {
     if (!here) return;
     ws.serializeAttachment(null);
     const now = Date.now();
+    // Two tabs of one visit count once: the one that stays goes on from where the first began.
+    for (const other of this.ctx.getWebSockets(this.ctx.getTags(ws)[0]!)) {
+      const its = other === ws ? null : (other.deserializeAttachment() as Here | null);
+      if (its?.visit !== here.visit) continue;
+      other.serializeAttachment({ ...its, since: Math.min(its.since, here.since) } satisfies Here);
+      this.sql.exec("UPDATE visits SET last = ? WHERE id = ?", now, here.visit);
+      return;
+    }
     this.sql.exec("UPDATE visits SET spent = spent + ?, last = ? WHERE id = ?", now - here.since, now, here.visit);
   }
 
@@ -311,8 +351,13 @@ export class Gate extends DurableObject<Env> {
 
   /** The app is sending a file that visitors wait for. Returns how many pages are open. */
   report(token: string, p: Progress): number {
-    this.#progress.set(token, { ...p, at: Date.now() });
-    return this.#tell(token, JSON.stringify(p));
+    const now = Date.now();
+    this.#progress.set(token, { ...p, at: now });
+    if (this.#row(token)?.password == null) return this.#tell(token, JSON.stringify(p));
+    // Names and sizes are behind the password. These pages ask, and that is where it is checked.
+    if (now - (this.#hinted.get(token) ?? 0) < HINT_MS) return this.ctx.getWebSockets(token).length;
+    this.#hinted.set(token, now);
+    return this.#tell(token);
   }
 
   #reported(token: string): Progress | null {
@@ -382,7 +427,7 @@ export class Gate extends DurableObject<Env> {
       progress: items.every(isReady) ? null : progress,
       items: items.map((i) => ({
         ...{ path: i.path, size: i.size, mtime: i.mtime, type: typeOf(i.path), playable: !!i.playable },
-        version: `${i.mtime.toString(36)}-${i.parts[0]?.m ?? 0}`,
+        version: `${i.mtime.toString(36)}-${short(JSON.stringify(i.parts.map((p) => [p.c, p.m])))}`,
         ready: isReady(i),
       })),
     };
@@ -394,7 +439,9 @@ export class Gate extends DurableObject<Env> {
     return !r || this.#ended(r) || r.password !== null ? null : r.name;
   }
 
-  async unlock(token: string, password: string, who: string): Promise<{ pass: string; seconds: number } | Shown> {
+  async unlock(token: string, password: string, address: string): Promise<{ pass: string; seconds: number } | Shown> {
+    // Enough to count the tries of one visitor, without keeping the address.
+    const who = await sign(this.env.KEY, `try\n${address}`);
     const r = this.#row(token);
     const ended = this.#ended(r);
     if (ended || !r) return { state: ended ?? "gone" };

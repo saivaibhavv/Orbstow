@@ -23,11 +23,12 @@ function ask(paused?: number): Node {
     e.preventDefault();
     button.disabled = true;
     error.textContent = "";
+    const turn = ++sent;
     try {
       const r = await fetch(`${here}/unlock`, { method: "POST", body: JSON.stringify({ password: field.value }) });
       const s = (await r.json()) as Shown | { state: "unlocked" };
       if (s.state === "unlocked") return void load();
-      if (s.state !== "password") return apply(s);
+      if (s.state !== "password") return apply(s, turn);
       error.textContent = s.wait ? `Too many tries. Wait ${wait(s.wait)}.` : "That password is not right.";
       field.select();
     } catch {
@@ -71,15 +72,21 @@ let now: Shown | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let asking = false;
 let askAgain = false;
+/** Answers can overtake each other. An older one never replaces a newer one. */
+let sent = 0;
+let taken = 0;
 
 async function load() {
   app.replaceChildren(h("main", { class: "stage" }, waiting()));
   known = "";
+  const device = await about();
+  const turn = ++sent;
   try {
-    const r = await fetch(`${here}/info${await about()}`);
+    const r = await fetch(`${here}/info${device}`);
     if (!r.ok && r.status !== 429) throw new Error(String(r.status));
-    apply((await r.json()) as Shown);
+    apply((await r.json()) as Shown, turn);
   } catch {
+    if (taken > turn) return;
     const again = h("button", { type: "button", class: "button", onclick: () => void load() }, icon("refresh"), "Try again");
     app.replaceChildren(center("gone", "The page did not load", "Check your connection.", again));
   }
@@ -89,9 +96,10 @@ async function load() {
 async function check() {
   if (asking) return void (askAgain = true);
   asking = true;
+  const turn = ++sent;
   try {
     const r = await fetch(`${here}/info`);
-    if (r.ok) apply((await r.json()) as Shown);
+    if (r.ok) apply((await r.json()) as Shown, turn);
     else if (r.status === 429) setTimeout(() => void check(), 15_000);
   } catch {
     // The next connection asks again.
@@ -104,9 +112,17 @@ async function check() {
   }
 }
 
-function apply(s: Shown) {
+function apply(s: Shown, turn: number) {
+  if (turn < taken) return;
+  taken = turn;
   const text = JSON.stringify(s);
-  if (text === known) return;
+  if (text === known) {
+    if (s.state === "soon") {
+      clearTimeout(timer);
+      timer = setTimeout(() => void check(), 30_000);
+    }
+    return;
+  }
   known = text;
   const before = now;
   now = s;
@@ -145,7 +161,7 @@ function apply(s: Shown) {
 let screen: Screen | null = null;
 /** The file on the page, and what has to be shown anew when it changes. */
 let shown: Item | null = null;
-const same = (a: Item, b: Item, s: Open, old: Open | null) => a.path === b.path && a.version === b.version && a.playable === b.playable && s.limited === old?.limited;
+const same = (a: Item, b: Item, s: Open, old: Open | null) => a.path === b.path && a.version === b.version && a.playable === b.playable && s.limited === old?.limited && s.viewOnly === old.viewOnly;
 let rules: Open | null = null;
 
 function show(s: Open, f: Item, around: Around) {
@@ -201,6 +217,7 @@ function paintFolder(s: Open) {
   screen?.leave();
   screen = null;
   shown = null;
+  said = undefined;
   if (dirShown !== dir) {
     // The same folder with another file in it keeps the search and the place.
     if (dirShown !== null) forget();

@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use futures_util::{stream, FutureExt};
 
 use super::*;
+use crate::captions::with_upload_id;
 use crate::util::{is_system_file, write_atomic_bytes};
 
 /// What was sent of files that are not finished yet.
@@ -24,7 +25,9 @@ const WRITE_EVERY: Duration = Duration::from_secs(4);
 /// Files are looked at again this often. A change is sent when the file has come to rest.
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 const REST_MS: i64 = 2_000;
-/// Caption of the pieces. A large file can take days, so the clean-up gives them more time.
+const SAMPLES: u64 = 32;
+const SAMPLE: u64 = 256 << 10;
+/// Ends the caption of the pieces. A large file can take days, so the clean-up gives them more time.
 pub(super) const PIECE: &str = "#td-piece";
 
 /// The PC a file lies on.
@@ -55,9 +58,42 @@ impl LocalFile {
         }
     }
 
-    /// Another one means other content.
+    /// Another one means other content. In a link the fingerprint of the content follows.
     fn mark(&self) -> String {
         format!("pc:{}:{}", self.size, self.mtime)
+    }
+
+    fn is_version(&self, from: &str) -> bool {
+        let rest = from.strip_prefix(&self.mark());
+        rest.is_some_and(|r| r.is_empty() || r.starts_with(':'))
+    }
+
+    /// Files from an archive often have the same name, size and time, and still differ.
+    fn has_fingerprint(&self, from: &str) -> bool {
+        let print = from.strip_prefix(&self.mark()).and_then(|r| r.strip_prefix(':'));
+        print.is_some_and(|p| self.fingerprint().is_ok_and(|mine| mine == p))
+    }
+
+    /// Of the whole content, and for large files of samples from all over it.
+    fn fingerprint(&self) -> std::io::Result<String> {
+        use sha2::Digest;
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&self.path)?;
+        let mut sum = sha2::Sha256::new();
+        if self.size <= SAMPLES * SAMPLE {
+            std::io::copy(&mut f, &mut sum)?;
+        } else {
+            let mut buf = vec![0; SAMPLE as usize];
+            for i in 0..SAMPLES {
+                f.seek(SeekFrom::Start((self.size - SAMPLE) / (SAMPLES - 1) * i))?;
+                f.read_exact(&mut buf)?;
+                sum.update(&buf);
+            }
+            f.seek(SeekFrom::End(-(SAMPLE as i64)))?;
+            f.read_exact(&mut buf)?;
+            sum.update(&buf);
+        }
+        Ok(hex::encode(&sum.finalize()[..16]))
     }
 
     /// Names its upload.
@@ -346,8 +382,9 @@ impl DriveEngine {
             .apply(&token, set, |l| {
                 let l = l.get_or_insert_with(|| Link::new(&token, what.kind, &what.name));
                 l.state.source = source;
-                if let Some(f) = found {
-                    l.items = Some(plan_local(&f.files, l.items.as_deref().unwrap_or_default()).0);
+                // What has changed in a link that exists is found out with the next upload.
+                if let Some(f) = found.filter(|_| l.items.as_ref().is_none_or(Vec::is_empty)) {
+                    l.items = Some(plan_local(&f.files, &[], |_, _| false).0);
                 }
             })
             .await;
@@ -479,14 +516,16 @@ impl DriveEngine {
                 "“{name}” was a file and is a folder now, or the other way round. Share it again."
             )));
         }
-        if source.gone && found.kind == LinkKind::File && have.iter().all(|i| i.from != found.files[0].mark()) {
+        if source.gone && found.kind == LinkKind::File && !have.iter().any(|i| found.files[0].is_version(&i.from)) {
             return Err(TdError::InvalidInput(
                 "Another file has this name now. Share it again to show it in the link.".into(),
             ));
         }
         source.gone = false;
         let text = serde_json::to_string(&source)?;
-        let (mut items, todo) = plan_local(&found.files, &have);
+        let (files, before) = (found.files.clone(), have.clone());
+        let plan = move || Ok(plan_local(&files, &before, |f, i| f.has_fingerprint(&i.from)));
+        let (mut items, todo) = blocking(plan).await?;
         if !source.playable {
             items.iter_mut().for_each(|i| i.playable = None);
         }
@@ -571,7 +610,7 @@ impl DriveEngine {
             let (mut ready, mut first, mut written) = (Vec::new(), None, std::time::Instant::now());
             while let Some((f, r)) = work.next().await {
                 match r {
-                    Ok(parts) => ready.push((f, parts)),
+                    Ok((parts, print)) => ready.push((f, parts, print)),
                     // The others are sent all the same.
                     Err(e) => drop(first.get_or_insert(e)),
                 }
@@ -604,14 +643,14 @@ impl DriveEngine {
         answer["watching"].as_u64()
     }
 
-    /// Sends one file and returns its messages.
+    /// Sends one file and returns its messages and its fingerprint.
     async fn send_local(
         &self,
         token: &str,
         f: &LocalFile,
         show: &(dyn Fn(u64) + Send + Sync),
         cancel: &CancellationToken,
-    ) -> TdResult<Vec<Copied>> {
+    ) -> TdResult<(Vec<Copied>, String)> {
         let _place = tokio::select! {
             p = self.limiter.acquire() => p.for_bytes(f.size),
             _ = cancel.cancelled() => return Err(TdError::Cancelled),
@@ -661,7 +700,7 @@ impl DriveEngine {
                 .upload_part(UploadRequest {
                     chat: &channel,
                     file_name: &f.title(),
-                    caption: PIECE,
+                    caption: &with_upload_id(&sent.upload_id, PIECE),
                     source: &source,
                     upload_id: &sent.upload_id,
                     file_id: sent.file_id,
@@ -702,17 +741,23 @@ impl DriveEngine {
                 uploads.change(|all| all.remove(&key));
                 self.delete_copies(sent.parts.iter()).await?;
                 self.sharing.local.wake.notify_one();
-                return Err(TdError::Storage(format!(
-                    "“{}” was changed while it was being sent. It is sent again.",
-                    f.title()
-                )));
+                return Err(changed_meanwhile(f));
             }
         }
-        Ok(sent.parts)
+        let file = f.clone();
+        let print = blocking(move || file.fingerprint().map_err(|e| trouble_with(&file.path, e))).await?;
+        // For a change after the last piece.
+        if !f.is_unchanged() {
+            uploads.change(|all| all.remove(&key));
+            self.delete_copies(sent.parts.iter()).await?;
+            self.sharing.local.wake.notify_one();
+            return Err(changed_meanwhile(f));
+        }
+        Ok((sent.parts, print))
     }
 
     /// Shows finished files in the link, unless it changed meanwhile.
-    async fn put_ready(&self, token: &str, ready: Vec<(&LocalFile, Vec<Copied>)>) -> TdResult<()> {
+    async fn put_ready(&self, token: &str, ready: Vec<(&LocalFile, Vec<Copied>, String)>) -> TdResult<()> {
         if ready.is_empty() {
             return Ok(());
         }
@@ -721,9 +766,12 @@ impl DriveEngine {
         let closed = self.known_link(token).is_ok_and(|l| l.has_ended()) || self.known_link(token).is_err();
         let mut items = have.clone();
         let mut lost = Vec::new();
-        for (f, parts) in &ready {
+        for (f, parts, print) in &ready {
             match items.iter_mut().find(|i| i.path == f.name && !closed) {
-                Some(i) => *i = f.item(parts.clone()),
+                Some(i) => {
+                    *i = f.item(parts.clone());
+                    i.from = format!("{}:{print}", f.mark());
+                }
                 None => lost.extend(parts.iter().cloned()),
             }
         }
@@ -731,7 +779,7 @@ impl DriveEngine {
             self.put_items(token, &items, None).await?;
         }
         self.sharing.local.change(|all| {
-            for (f, _) in &ready {
+            for (f, ..) in &ready {
                 all.remove(&f.key(token));
             }
         });
@@ -754,7 +802,7 @@ impl DriveEngine {
             LinkKind::Folder => root.join(item.path.replace('/', "\\")),
         };
         let meta = std::fs::metadata(&path).ok()?;
-        let same = LocalFile::at(&path, item.path.clone(), &meta).mark() == item.from;
+        let same = LocalFile::at(&path, item.path.clone(), &meta).is_version(&item.from);
         (same && self.is_here(src)).then_some(path)
     }
 }
@@ -772,21 +820,30 @@ impl LocalFile {
     }
 }
 
+fn changed_meanwhile(f: &LocalFile) -> TdError {
+    TdError::Storage(format!(
+        "“{}” was changed while it was being sent. It is sent again.",
+        f.title()
+    ))
+}
+
 /// What the link shows now, and the files that still have to be sent. Visitors keep the old
 /// version of a file until the new one is there.
-fn plan_local(files: &[LocalFile], have: &[Item]) -> (Vec<Item>, Vec<LocalFile>) {
+fn plan_local(
+    files: &[LocalFile],
+    have: &[Item],
+    same_content: impl Fn(&LocalFile, &Item) -> bool,
+) -> (Vec<Item>, Vec<LocalFile>) {
     let mut todo = Vec::new();
     let items = files.iter().map(|f| {
-        let (mark, old) = (f.mark(), have.iter().find(|i| i.path == f.name));
-        let title = f.title();
-        // Moved inside the folder: the same name and content somewhere else.
-        let moved = have
-            .iter()
-            .find(|i| i.from == mark && i.is_ready() && base_of(&i.path) == title);
-        match (old.filter(|i| i.from == mark && i.is_ready()).or(moved), old) {
+        let old = have.iter().find(|i| i.path == f.name);
+        let there = |i: &&Item| f.size > 0 && f.is_version(&i.from) && i.is_ready();
+        // Moved or copied inside the folder: the same content somewhere else.
+        let moved = || have.iter().filter(there).find(|i| same_content(f, i));
+        match (old.filter(there).or_else(moved), old) {
             (Some(i), _) => Item {
-                playable: i.playable.clone(),
-                ..f.item(i.parts.clone())
+                path: f.name.clone(),
+                ..i.clone()
             },
             _ if f.size == 0 => f.item(Vec::new()),
             (None, old) => {
@@ -829,19 +886,51 @@ mod tests {
                 size: 5,
             }]
         };
-        let have = [file("a", 5, 1).item(part(1)), file("x/b", 5, 2).item(part(2))];
+        let have = [
+            file("a", 5, 1).item(part(1)),
+            file("x/b", 5, 2).item(part(2)),
+            file("x/c", 5, 4).item(part(3)),
+        ];
         let now = [
             file("a", 6, 9),
             file("y/b", 5, 2),
             file("new", 5, 3),
             file("empty", 0, 3),
+            file("z/c", 5, 4),
         ];
-        let (items, todo) = plan_local(&now, &have);
+        let (items, todo) = plan_local(&now, &have, |f, _| f.name != "z/c");
         assert_eq!(items[0], have[0], "the old version stays until the new one is there");
         assert_eq!((items[1].path.as_str(), &items[1].parts), ("y/b", &part(2)), "moved");
         assert!(!items[2].is_ready() && items[3].is_ready());
         let names: Vec<&str> = todo.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["a", "new"]);
+        assert_eq!(
+            names,
+            ["a", "new", "z/c"],
+            "the same name, size and time are not enough"
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_notices_other_content() {
+        let d = tempfile::tempdir().unwrap();
+        let make = |name: &str, data: &[u8]| {
+            std::fs::write(d.path().join(name), data).unwrap();
+            LocalFile {
+                path: d.path().join(name),
+                ..file(name, data.len() as u64, 7)
+            }
+        };
+        let mut large = vec![3u8; (SAMPLES * SAMPLE) as usize + 4321];
+        for data in [vec![1u8; 10], large.clone()] {
+            let (a, mut changed) = (make("a", &data), data);
+            let from = format!("{}:{}", a.mark(), a.fingerprint().unwrap());
+            assert!(a.is_version(&from) && make("b", &changed).has_fingerprint(&from));
+            *changed.last_mut().unwrap() += 1;
+            let other = make("c", &changed);
+            assert!(other.is_version(&from) && !other.has_fingerprint(&from));
+        }
+        large.truncate(5);
+        assert!(!make("d", &large).is_version("pc:50:7"));
     }
 
     #[test]

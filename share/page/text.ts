@@ -4,18 +4,19 @@ import type { Kind } from "./model";
 
 const [ROWS, COLUMNS] = [2_000, 60];
 
-/** Old text files from Windows are not UTF-8. */
-export function decode(data: ArrayBuffer): string {
+/** Old text files from Windows are not UTF-8. `part`: the last letter may be cut in the middle. */
+export function decode(data: ArrayBuffer, part: boolean): string {
   const b = new Uint8Array(data);
   if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder("utf-16le").decode(data);
   if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder("utf-16be").decode(data);
   const text = new TextDecoder().decode(data);
-  return text.slice(0, -4).includes("\ufffd") ? new TextDecoder("windows-1252").decode(data) : text;
+  return (part ? text.slice(0, -4) : text).includes("\ufffd") ? new TextDecoder("windows-1252").decode(data) : text;
 }
 
 /** Rows and fields of a CSV file, with the separator it uses. */
 export function table(text: string, tabs: boolean): string[][] {
-  const head = text.slice(0, text.search(/[\r\n]|$/));
+  // Separators inside of quotes belong to the text.
+  const head = text.slice(0, 20_000).replace(/"(?:[^"]|"")*"/g, "").split(/[\r\n]/, 1)[0]!;
   const count = (c: string) => head.split(c).length;
   const cut = tabs ? "\t" : ([",", ";", "\t", "|"] as const).reduce((a, b) => (count(b) > count(a) ? b : a));
   const rows: string[][] = [];

@@ -219,27 +219,42 @@ impl DriveEngine {
     }
 
     /// The set-up for the user's own service, together with what other PCs have left there.
-    pub(crate) async fn setup_to_keep(&self, access: &Access) -> TdResult<Vec<u8>> {
+    /// Also returns what it replaces, see [`Self::kept_at`].
+    pub(crate) async fn setup_to_keep(&self, access: &Access) -> TdResult<(Vec<u8>, Option<String>)> {
+        let sealed = self.kept_at(access).await?;
+        let old = match &sealed {
+            Some(s) => open_kept(s, access).await,
+            None => None,
+        };
+        if let Some(theirs) = old.as_ref().map(|o| o.keep_keys) {
+            self.change_config(|c| {
+                if theirs.at > c.keep_keys.at {
+                    c.keep_keys = theirs;
+                }
+            })?;
+        }
+        // Read after the wait for the service, because the user may have changed something meanwhile.
         let mut new = self.setup().await?;
+        if let Some(old) = old {
+            new.complete(old);
+        }
+        new.keep_keys = self.config().keep_keys;
         if !new.keep_keys.on {
             new.drive_keys.clear();
         }
-        if let Some(old) = self.kept_setup(access).await? {
-            let mine = new.keep_keys;
-            new.complete(old);
-            if new.keep_keys != mine {
-                let keep_keys = new.keep_keys;
-                self.change_config(|c| c.keep_keys = keep_keys)?;
-                if keep_keys.on {
-                    new.drive_keys.extend(self.setup().await?.drive_keys);
-                }
-            }
-        }
-        seal(new, &access.key).await
+        Ok((seal(new, &access.key).await?, sealed))
     }
 
     /// What the user's PCs have left at their service.
     async fn kept_setup(&self, access: &Access) -> TdResult<Option<Setup>> {
+        Ok(match self.kept_at(access).await? {
+            Some(s) => open_kept(&s, access).await,
+            None => None,
+        })
+    }
+
+    /// The same, still locked.
+    async fn kept_at(&self, access: &Access) -> TdResult<Option<String>> {
         #[derive(Deserialize)]
         struct Kept {
             setup: Option<String>,
@@ -250,16 +265,7 @@ impl DriveEngine {
             Err(TdError::PermissionDenied(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(sealed) = serde_json::from_slice::<Kept>(&raw)?.setup else {
-            return Ok(None);
-        };
-        match open(sealed.as_bytes(), &access.key).await {
-            Ok(s) => Ok(Some(s)),
-            Err(e) => {
-                tracing::warn!("The set-up at the service cannot be read and is replaced: {e}");
-                Ok(None)
-            }
-        }
+        Ok(serde_json::from_slice::<Kept>(&raw)?.setup)
     }
 
     /// The user's keys must not stay behind in a Cloudflare account they no longer use.
@@ -280,11 +286,21 @@ impl DriveEngine {
     /// After a sign-in with phone or QR code: the user's Telegram account names their service, and
     /// the service has the rest.
     pub async fn bring_back_setup(&self) -> TdResult<bool> {
+        self.take_kept_setup(self.is_new_pc()).await
+    }
+
+    pub(crate) fn is_new_pc(&self) -> bool {
+        let c = self.config();
+        c.drives.is_empty() && c.accounts.len() == 1
+    }
+
+    pub(crate) async fn take_kept_setup(&self, new_pc: bool) -> TdResult<bool> {
         if self.sharing_access().is_some() {
             return Ok(false);
         }
-        let Some((url, key)) = self.noted_service().await? else {
-            return Ok(false);
+        let (found, away) = self.find_service().await?;
+        let Some((url, key)) = found else {
+            return away.map_or(Ok(false), Err);
         };
         let Some(mut s) = self.kept_setup(&Access { url, key }).await? else {
             return Ok(false);
@@ -293,8 +309,6 @@ impl DriveEngine {
         if s.cloudflare.is_none() {
             s.sharing = None;
         }
-        let c = self.config();
-        let new_pc = c.drives.is_empty() && c.accounts.len() == 1;
         self.take_setup(s, new_pc)?;
         Ok(true)
     }
@@ -360,6 +374,16 @@ async fn seal(setup: Setup, passphrase: &str) -> TdResult<Vec<u8>> {
         Ok(serde_json::to_vec_pretty(&sealed)?)
     })
     .await
+}
+
+async fn open_kept(sealed: &str, access: &Access) -> Option<Setup> {
+    match open(sealed.as_bytes(), &access.key).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("The set-up at the service cannot be read and is replaced: {e}");
+            None
+        }
+    }
 }
 
 async fn open(file: &[u8], passphrase: &str) -> TdResult<Setup> {

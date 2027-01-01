@@ -508,6 +508,9 @@ impl Sharing {
             404 => Err(TdError::PermissionDenied(
                 "The sharing service does not know this key. Turn sharing off and on again.".into(),
             )),
+            409 => Err(TdError::AlreadyExists(
+                "Another PC changed this at the same time".into(),
+            )),
             429 => Err(TdError::Storage(
                 "Today's free requests at Cloudflare are used up. Links work again after midnight UTC.".into(),
             )),
@@ -789,15 +792,23 @@ impl DriveEngine {
 
     /// The service that another PC of the user has set up, as written in the channel.
     pub async fn noted_service(&self) -> TdResult<Option<(String, String)>> {
+        Ok(self.find_service().await?.0)
+    }
+
+    /// Also tells why a service did not answer that may be there later.
+    pub(crate) async fn find_service(&self) -> TdResult<(Option<(String, String)>, Option<TdError>)> {
         let st = self.storage_for(None);
+        let mut away = None;
         for chat in self.shared_channels().await? {
             if let Some((access, _)) = self.read_note(&*st, &chat).await? {
-                if self.read_state(&access).await.is_ok() {
-                    return Ok(Some((access.url, access.key)));
+                match self.read_state(&access).await {
+                    Ok(_) => return Ok((Some((access.url, access.key)), None)),
+                    Err(e @ TdError::Storage(_)) => away = Some(e),
+                    Err(_) => {} // deleted, or not for this app
                 }
             }
         }
-        Ok(None)
+        Ok((None, away))
     }
 
     async fn shared_channels(&self) -> TdResult<Vec<ChatRef>> {
@@ -1735,6 +1746,7 @@ impl DriveEngine {
         let mut source = link.source();
         // A film on this PC is read where it is. One on a drive is fetched first.
         let here = self.local_film(&source, link.state.kind, item);
+        let on_this_pc = here.is_some();
         let (rt, node) = match &here {
             Some(_) => (None, None),
             None => {
@@ -1807,6 +1819,9 @@ impl DriveEngine {
         };
         done.map_err(|e| TdError::Storage(e.to_string()))??;
         drop(original);
+        if on_this_pc && self.local_film(&source, link.state.kind, item).is_none() {
+            return Err(TdError::Cancelled); // replaced while it was converted
+        }
 
         let size = tokio::fs::metadata(&film.0).await?.len();
         let channel = self.shared_channel(account.as_deref()).await?;
@@ -1836,13 +1851,19 @@ impl DriveEngine {
         // The link may have changed meanwhile.
         let _one = self.sharing.preparing.lock().await;
         let mut items = self.items_of(token).await.unwrap_or_default();
-        let target = items.iter_mut().find(|i| i.from == item.from && i.is_ready());
-        match (check(), target) {
-            (Ok(()), Some(i)) => {
-                i.playable = Some(Playable { size, parts });
-                self.put_items(token, &items, None).await
+        let playable = Playable { size, parts };
+        let mut used = false;
+        if check().is_ok() {
+            // The same film may be in a folder more than once.
+            let same = |i: &&mut Item| i.from == item.from && i.is_ready() && i.playable.is_none();
+            for i in items.iter_mut().filter(same) {
+                i.playable = Some(playable.clone());
+                used = true;
             }
-            _ => self.delete_copies(parts.iter()).await,
+        }
+        match used {
+            true => self.put_items(token, &items, None).await,
+            false => self.delete_copies(playable.parts.iter()).await,
         }
     }
 
@@ -1880,6 +1901,8 @@ impl DriveEngine {
                     None => self.write_note(&*st, chat, &service.access).await?,
                 }
             }
+            // Read before the list of used ones, so a piece that is published right now is in one of them.
+            let on_the_way = self.sharing.local.pieces();
             let raw = self
                 .sharing
                 .call(&service.access, reqwest::Method::GET, "used", None)
@@ -1887,8 +1910,14 @@ impl DriveEngine {
             let used: HashSet<String> = serde_json::from_slice(&raw)?;
             let name = |m: i32| format!("{}:{m}", chat.id);
             // A fresh copy may belong to a link that is being prepared.
-            let old = |caption: &str| now_ms() - if caption == local::PIECE { 7 * DAY_MS } else { DAY_MS };
-            let on_the_way = self.sharing.local.pieces();
+            let old = |caption: &str| {
+                now_ms()
+                    - if caption.ends_with(local::PIECE) {
+                        7 * DAY_MS
+                    } else {
+                        DAY_MS
+                    }
+            };
             let unused: Vec<FilePart> = found
                 .iter()
                 .filter(|m| m.caption != NOTE && m.date_ms < old(&m.caption))

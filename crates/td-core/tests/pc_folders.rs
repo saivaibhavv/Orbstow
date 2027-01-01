@@ -300,3 +300,38 @@ async fn changes_are_noticed_at_once_and_pauses_are_respected() {
     w.e.change_pc_folder(&f.id, false, false).unwrap();
     assert!(until(3).await);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_others_have_put_into_the_backup_is_left_alone() {
+    let w = World::new().await;
+    let rt = w.e.runtime(Some(&w.drive)).await.unwrap();
+    // On the drive before the backup: an empty folder, a folder with a file, and a plain file.
+    for dir in ["/PC", "/PC/Work", "/PC/Work/Empty", "/PC/Work/Mine"] {
+        rt.create_folder(dir).await.unwrap();
+    }
+    let write = async |path: &str| {
+        let body = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"not from here"))]);
+        rt.write_file(path, body, Some(13), Some(1_700_000_000_000))
+            .await
+            .unwrap();
+    };
+    write("/PC/Work/Mine/a.txt").await;
+    write("/PC/Work/Notes").await;
+    std::fs::create_dir(w.work().join("Empty")).unwrap();
+    w.put("Mine", b"a file with the name of the folder", 30);
+    w.put("Notes/inner.txt", b"a folder with the name of the file", 30);
+    w.put("other.txt", b"fine", 30);
+    w.add(true).await;
+    let v = w.round().await;
+    let all = ["/PC/Work/Mine/a.txt", "/PC/Work/Notes", "/PC/Work/other.txt"];
+    assert_eq!(w.stored().await, all);
+    let mut names: Vec<&str> = v.status.left_out.iter().map(|l| l.name.as_str()).collect();
+    names.sort();
+    assert_eq!((v.status.left_out_count, names), (2, vec!["Mine", "Notes"]));
+
+    // Gone on the PC, but the folder on the drive was never made by the backup.
+    std::fs::remove_dir(w.work().join("Empty")).unwrap();
+    std::fs::remove_file(w.work().join("other.txt")).unwrap();
+    w.round().await;
+    assert!(w.has("/PC/Work/Empty").await && !w.has("/PC/Work/other.txt").await);
+}

@@ -182,13 +182,20 @@ async fn stored_in_parts(passphrase: Option<&str>, last: u64, whole: usize) {
     let old = rt.index.read().await.versions("/Films/big.mkv").remove(0).path;
     check(&rt, &old, &c, 0, size).await.unwrap();
     check(&rt, "/Films/big.mkv", &c, 0, size - 1).await.unwrap();
+    let last_byte = async |path: &str| {
+        let n = node(&rt, path).await;
+        let data: Vec<_> = rt.read(&n, size - 1, size).await.unwrap().collect().await;
+        data.into_iter().flat_map(|b| b.unwrap()).collect::<Vec<u8>>()
+    };
+    assert_eq!(last_byte("/Films/big.mkv").await, [1], "the change itself");
 
     // Into the folder of another channel: all parts come along, in the same order.
     rt.move_or_copy("/Films/big.mkv", "/Other/big.mkv", false, false)
         .await
         .unwrap();
+    let mut moved = false;
     for _ in 0..500 {
-        let moved = {
+        moved = {
             let idx = rt.index.read().await;
             let chat = idx.meta().folders.get("/other").map(|e| e.chat.key());
             let parts = &idx.get("/Other/big.mkv").unwrap().parts;
@@ -199,10 +206,12 @@ async fn stored_in_parts(passphrase: Option<&str>, last: u64, whole: usize) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(moved, "all parts are in the other channel");
     let n = node(&rt, "/Other/big.mkv").await;
     let places: std::collections::HashSet<String> = n.parts.iter().map(|p| p.chat.as_ref().unwrap().key()).collect();
     assert_eq!((n.parts.len(), places.len()), (whole + 1, 1));
     check(&rt, "/Other/big.mkv", &c, 0, size - 1).await.unwrap();
+    assert_eq!(last_byte("/Other/big.mkv").await, [1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

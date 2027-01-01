@@ -9,6 +9,7 @@
 
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::engine::DriveEngine;
 use crate::error::{TdError, TdResult};
@@ -21,6 +22,8 @@ const AGAIN_MS: i64 = 10 * 60_000;
 struct Owner {
     chat: i64,
     setup: String,
+    /// Checksum of the one it was made from. The service refuses it when that is not the latest.
+    replaces: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -67,15 +70,23 @@ impl DriveEngine {
         let accounts = self.config().accounts;
         let account = accounts.iter().find(|a| a.connected && a.user_id > 0);
         let account = account.ok_or_else(|| TdError::AuthRequired("Nobody is signed in".into()))?;
-        let setup = self.setup_to_keep(&access).await?;
-        let body = serde_json::to_vec(&Owner {
-            chat: account.user_id,
-            setup: String::from_utf8_lossy(&setup).into_owned(),
-        })?;
         let tell = async || -> TdResult<bool> {
-            let put = reqwest::Method::PUT;
-            let raw = self.sharing.call(&access, put, "owner", Some(body.clone())).await?;
-            Ok(serde_json::from_slice::<Reachable>(&raw)?.reachable)
+            let mut tries = 0;
+            loop {
+                let (setup, old) = self.setup_to_keep(&access).await?;
+                let body = serde_json::to_vec(&Owner {
+                    chat: account.user_id,
+                    setup: String::from_utf8_lossy(&setup).into_owned(),
+                    replaces: old.map(|o| hex::encode(Sha256::digest(o))),
+                })?;
+                let put = reqwest::Method::PUT;
+                match self.sharing.call(&access, put, "owner", Some(body)).await {
+                    Ok(raw) => return Ok(serde_json::from_slice::<Reachable>(&raw)?.reachable),
+                    // Another PC was faster. Its changes must not be lost.
+                    Err(TdError::AlreadyExists(_)) if tries < 4 => tries += 1,
+                    Err(e) => return Err(e),
+                }
+            }
         };
         let reachable = tell().await? || self.is_sandbox();
         // This channel names the service, so that a sign-in without a code finds it too.

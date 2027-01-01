@@ -259,7 +259,15 @@ impl DriveRuntime {
         if is_in_trash(path) {
             return self.delete_forever(path).await;
         }
+        self.delete_if(path, |_| true).await.map(drop)
+    }
+
+    /// Only if `check` still agrees when nobody else can change the drive. False when it does not.
+    pub(crate) async fn delete_if(&self, path: &str, check: impl FnOnce(&IndexStore) -> bool + Send) -> TdResult<bool> {
         let mut idx = self.index.write().await;
+        if !check(&idx) {
+            return Ok(false);
+        }
         let node = idx
             .get(path)
             .cloned()
@@ -290,7 +298,7 @@ impl DriveRuntime {
             self.folders_changed();
         }
         self.touch();
-        Ok(())
+        Ok(true)
     }
 
     pub async fn delete_forever(&self, path: &str) -> TdResult<()> {
@@ -341,10 +349,26 @@ impl DriveRuntime {
 
     /// Moves or copies. Returns whether something at the destination was replaced.
     pub async fn move_or_copy(&self, from: &str, to: &str, overwrite: bool, copy: bool) -> TdResult<bool> {
+        let done = self.move_or_copy_if(from, to, overwrite, copy, |_| true).await?;
+        Ok(done.unwrap_or(false))
+    }
+
+    /// Like [`Self::delete_if`]. `None` when nothing was done.
+    pub(crate) async fn move_or_copy_if(
+        &self,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        copy: bool,
+        check: impl FnOnce(&IndexStore) -> bool + Send,
+    ) -> TdResult<Option<bool>> {
         Self::check_writable(from)?;
         Self::check_writable(to)?;
         let (replaced, removed) = {
             let mut idx = self.index.write().await;
+            if !check(&idx) {
+                return Ok(None);
+            }
             let same = key_of(from) == key_of(to);
             let replaced = !same && idx.get(to).is_some();
             let (src, size, mtime) = idx
@@ -387,7 +411,7 @@ impl DriveRuntime {
         }
         self.folders_changed();
         self.touch();
-        Ok(replaced)
+        Ok(Some(replaced))
     }
 
     pub async fn set_mtime(&self, path: &str, mtime: i64) -> TdResult<()> {

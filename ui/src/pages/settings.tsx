@@ -339,7 +339,7 @@ function Accounts() {
             description="Your Telegram app, Cloudflare access, settings and list of drives are kept locked in your own Cloudflare account. Any sign-in on another PC brings them back."
           />
         )}
-        {sharing && encrypted && (
+        {sharing && (encrypted || keepKeys) && (
           <Row
             icon={<LockKeyhole />}
             title="Save the keys of encrypted drives too"

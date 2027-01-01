@@ -318,10 +318,11 @@ export function player(el: HTMLVideoElement | HTMLAudioElement, o: Options): Pla
 
   // ── Speed ─────────────────────────────────────────────────────────────────
 
+  let closeMenu: (() => void) | null = null;
   const menu = () => {
-    const shown = root.querySelector(".menu");
-    if (shown) return shown.remove();
+    if (closeMenu) return closeMenu();
     const close = () => {
+      closeMenu = null;
       list.remove();
       speed.setAttribute("aria-expanded", "false");
       away.abort();
@@ -348,6 +349,7 @@ export function player(el: HTMLVideoElement | HTMLAudioElement, o: Options): Pla
       ),
     );
     speed.after(list);
+    closeMenu = close;
     speed.setAttribute("aria-expanded", "true");
     list.querySelector<HTMLElement>('[aria-checked="true"]')?.focus({ preventScroll: true });
     document.addEventListener("pointerdown", (e) => !list.contains(e.target as Node) && !speed.contains(e.target as Node) && close(), { signal: away.signal });
@@ -417,8 +419,8 @@ export function player(el: HTMLVideoElement | HTMLAudioElement, o: Options): Pla
 
   // ── Beginning and end ─────────────────────────────────────────────────────
 
-  const v = Number(keep.get("volume") ?? 1);
-  el.volume = v > 0 && v <= 1 ? v : 1;
+  const v = Number(keep.get("volume") || 1);
+  el.volume = v >= 0 && v <= 1 ? v : 1;
   el.muted = keep.get("muted") === "1";
   setSpeed(SPEEDS.find((s) => s === Number(keep.get("speed"))) ?? 1);
 
@@ -452,6 +454,7 @@ export function player(el: HTMLVideoElement | HTMLAudioElement, o: Options): Pla
       announce(t ?? o.name, artist, src);
     },
     stop() {
+      closeMenu?.();
       end.abort();
       cancelAnimationFrame(frame);
       [rest, late, soon].forEach(clearTimeout);

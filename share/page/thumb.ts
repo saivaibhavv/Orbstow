@@ -6,6 +6,7 @@ const SMALL = 700_000;
 const HEAD = 128 * 1024;
 /** Films are looked into one after the other. */
 const AT_ONCE = 2;
+const KEPT = 400;
 
 const wanted = new WeakMap<Element, Item>();
 /** What was found, so that a new order of the list asks for nothing again. */
@@ -23,7 +24,10 @@ const looking = new IntersectionObserver(
         const key = `${f.path}@${f.version}`;
         // Scrolled past, or the folder was left.
         if (!target.isConnected) return;
-        if (!found.has(key)) found.set(key, await get().catch(() => null));
+        if (!found.has(key)) {
+          found.set(key, await get().catch(() => null));
+          tidy();
+        }
         const p = found.get(key);
         if (p) put(target, p);
       };
@@ -36,6 +40,15 @@ const looking = new IntersectionObserver(
   },
   { rootMargin: "200px" },
 );
+
+/** Forgets the oldest ones. Pictures that are on the page stay there. */
+function tidy() {
+  for (const [key, p] of found) {
+    if (found.size <= KEPT) return;
+    if (p?.src.startsWith("blob:")) URL.revokeObjectURL(p.src);
+    found.delete(key);
+  }
+}
 
 async function work() {
   if (running >= AT_ONCE) return;

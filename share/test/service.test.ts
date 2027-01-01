@@ -254,6 +254,25 @@ describe("an open page", () => {
     page.ws.close();
   });
 
+  it("does not tell names before the password", async () => {
+    const t = await share({ password: "secret", items: [{ ...film, parts: [] }] });
+    const page = await open(t);
+    const report = () => SELF.fetch(`${AT}/api/links/${t}/progress`, { method: "PUT", headers: auth, body: JSON.stringify({ path: film.path, done: 5, total: 10 }) });
+    expect(await (await report()).json()).toEqual({ watching: 1 });
+    expect(await (await report()).json()).toEqual({ watching: 1 });
+    await expect.poll(() => page.got).toEqual(["changed"]); // and not with every report
+    expect(Object.keys(await info(t)).sort()).toEqual(["cookie", "state"]);
+    page.ws.close();
+  });
+
+  it("gets another version when any part is replaced", async () => {
+    const t = await share();
+    const before = (await info(t)).items[0].version;
+    expect((await info(t)).items[0].version).toBe(before);
+    await share({ items: [{ ...film, parts: [film.parts[0]!, { c: "1", m: 9, size: 500_000 }] }] }, t);
+    expect((await info(t)).items[0].version).not.toBe(before);
+  });
+
   it("is told when the last allowed download starts", async () => {
     const t = await share({ maxDownloads: 1 });
     const page = await open(t);
@@ -308,6 +327,35 @@ describe("visits", () => {
     expect(all).toHaveLength(2);
     expect(new Set(all.map((x) => x.device)).size).toBe(1);
     expect(await state(t)).toMatchObject({ opens: 2, downloads: 1 });
+  });
+
+  it("count two tabs of one visitor once, and go on with the next visit", async () => {
+    const t = await share();
+    const [one, two] = [await come(t), await come(t)];
+    const tab = async (visit: string) => {
+      const ws = (await SELF.fetch(`${AT}/s/${t}/live`, { headers: { upgrade: "websocket", origin: AT } })).webSocket!;
+      ws.accept();
+      ws.send(JSON.stringify({ visit }));
+      return ws;
+    };
+    const of = async (id: string) => (await visits(t)).find((v) => v.id === id)!;
+    const rest = (ms: number) => new Promise((d) => setTimeout(d, ms));
+    const tabs = [await tab(one.visit), await tab(one.visit)];
+    await expect.poll(async () => (await of(one.visit)).here).toBe(true);
+    await rest(300);
+    tabs[0]!.close();
+    await rest(50);
+    expect((await of(one.visit)).here).toBe(true);
+    // The page stayed open until its visit was over.
+    tabs[1]!.send(JSON.stringify({ visit: two.visit, file: film.path }));
+    await expect.poll(async () => (await of(two.visit)).files.length).toBe(1);
+    const first = await of(one.visit);
+    expect(first.here).toBe(false);
+    expect(first.spent).toBeGreaterThan(290);
+    await rest(700);
+    expect((await of(one.visit)).spent).toBe(first.spent); // twice the time would show only now
+    expect(first.spent).toBeLessThan(600);
+    tabs[1]!.close();
   });
 
   it("count programs that download directly, and go with the link", async () => {
@@ -378,6 +426,25 @@ describe("a code in the owner's chat", () => {
     expect((await SELF.fetch(`${AT}/api/owner`, { method: "DELETE", headers: auth })).status).toBe(204);
     expect(await (await kept(auth)).json()).toEqual({ setup: null });
     expect((await ask()).status).toBe(404);
+  });
+
+  it("lets only the first of two PCs save, and ends the links when the owner leaves", async () => {
+    telegram();
+    const save = (setup: string, replaces?: string | null) =>
+      SELF.fetch(`${AT}/api/owner`, { method: "PUT", headers: auth, body: JSON.stringify({ chat: 42, setup, replaces }) });
+    const mark = async (s: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    expect((await save("first", "00")).status).toBe(409);
+    expect((await save("first", null)).status).toBe(200);
+    expect((await save("second", null)).status).toBe(409);
+    expect((await save("second", await mark("first"))).status).toBe(200);
+    expect((await save("late", await mark("first"))).status).toBe(409);
+    expect(await (await SELF.fetch(`${AT}/api/owner`, { headers: auth })).json()).toEqual({ setup: "second" });
+
+    const t = await share();
+    expect((await info(t)).state).toBe("open");
+    await SELF.fetch(`${AT}/api/owner`, { method: "DELETE", headers: auth });
+    expect((await info(t)).state).toBe("gone");
+    expect(await state(t)).toMatchObject({ open: false, files: 0 });
   });
 });
 

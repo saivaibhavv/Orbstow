@@ -913,8 +913,10 @@ impl DriveRuntime {
         let mut out = (0, 0);
         for s in g.values() {
             let files = idx.waiting_for(&s.job.id);
-            if files.iter().any(|p| key_of(p).starts_with(&inside)) {
-                out.0 += 1;
+            // Copies of a file share one upload.
+            let here = files.iter().filter(|p| key_of(p).starts_with(&inside)).count();
+            if here > 0 {
+                out.0 += here as u32;
                 out.1 += s.job.total - s.job.parts.iter().map(|p| p.size).sum::<u64>().min(s.job.total);
             }
         }
