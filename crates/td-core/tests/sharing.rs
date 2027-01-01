@@ -426,6 +426,25 @@ async fn a_film_that_cannot_be_converted_stays_a_download() {
     assert_eq!(left, 0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_film_on_a_drive_of_another_pc_is_left_to_that_pc() {
+    let w = World::new(None).await;
+    w.save("/old.avi", b"film").await;
+    w.uploaded().await;
+    let set = LinkSettings {
+        playable: Some(true),
+        ..open()
+    };
+    w.share("/old.avi", set).await.unwrap();
+    let (url, _) = w.e.noted_service().await.unwrap().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = DriveEngine::open(dir.path().into(), true).await.unwrap();
+    other.connect_sharing(&url, KEY).await.unwrap();
+    assert_eq!(other.shared_links().await.unwrap().len(), 1);
+    assert!(other.convert_next().await, "looked at once");
+    assert!(!other.convert_next().await, "and not all the time");
+}
+
 /// Server editions of Windows, as on build machines, come without the converter.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the media features of Windows"]

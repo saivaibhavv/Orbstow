@@ -46,6 +46,7 @@ const FORWARD_BATCH: usize = 50;
 const LIST_FRESH_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 const MARKS: usize = 8;
+const AWAY_MS: i64 = 60_000;
 
 /// Where the service is. Whoever has the key can change the links.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +305,8 @@ struct Known {
     jobs: BTreeMap<String, SharingJob>,
     /// Contents that Windows cannot convert.
     unplayable: HashSet<String>,
+    /// Films whose drive or file is not here now, and when to look again.
+    away: HashMap<String, i64>,
 }
 
 pub(crate) struct Sharing {
@@ -1489,7 +1492,13 @@ impl DriveEngine {
         let r = self.convert(&token, &item, &job, &cancel).await;
         self.sharing.known.lock().unwrap().jobs.remove(&job);
         match r {
-            Ok(()) | Err(TdError::Cancelled) => true,
+            Ok(()) => true,
+            Err(TdError::Cancelled) => {
+                // Others have their turn first. Without a pause this one would be tried all the time.
+                let mut k = self.sharing.known.lock().unwrap();
+                k.away.insert(format!("{token} {}", item.from), now_ms() + AWAY_MS);
+                true
+            }
             Err(e @ TdError::InvalidInput(_)) => {
                 tracing::info!("No playable copy: {e}");
                 self.sharing.known.lock().unwrap().unplayable.insert(item.from);
@@ -1523,6 +1532,7 @@ impl DriveEngine {
                     && i.playable.is_none()
                     && needs_copy(&i.path)
                     && !k.unplayable.contains(&i.from)
+                    && k.away.get(&format!("{t} {}", i.from)).is_none_or(|at| *at <= now_ms())
             });
             if let Some(i) = todo {
                 return Some((t, i));
