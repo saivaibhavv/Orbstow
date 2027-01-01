@@ -2,7 +2,7 @@
 // and sound are put into a container that browsers know, piece by piece while it plays. Only what
 // the browser can't decode at all, mostly Dolby sound, is encoded again.
 import {
-  ALL_FORMATS, AppendOnlyStreamTarget, Conversion, EncodedPacketSink, Input, Mp4OutputFormat, Output, QUALITY_HIGH, UrlSource,
+  ALL_FORMATS, AppendOnlyStreamTarget, CanvasSink, Conversion, EncodedPacketSink, Input, Mp4OutputFormat, Output, QUALITY_HIGH, UrlSource,
   canEncodeAudio, canEncodeVideo, type ConversionAudioOptions, type ConversionVideoOptions, type InputAudioTrack, type InputVideoTrack,
 } from "mediabunny";
 
@@ -14,6 +14,40 @@ type Source = MediaSource & { handle?: unknown };
 const Media = ((globalThis as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource ?? globalThis.MediaSource) as typeof MediaSource | undefined;
 
 const plays = (kind: "video" | "audio", codec: string | null) => !!codec && !!Media?.isTypeSupported(`${kind}/mp4; codecs="${codec}"`);
+
+/** A picture from the beginning of a film, as an address. */
+export async function frameOf(url: string): Promise<string | null> {
+  const input = new Input({ source: new UrlSource(url), formats: ALL_FORMATS });
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || !(await track.canDecode())) return null;
+    const length = (await input.getDurationFromMetadata()) ?? 0;
+    // Films often begin in black. One key frame is enough.
+    const key = await new EncodedPacketSink(track).getKeyPacket((await input.getFirstTimestamp()) + length * 0.1);
+    const shot = key && (await new CanvasSink(track, { width: 400 }).getCanvas(key.timestamp));
+    if (!shot) return null;
+    const canvas = shot.canvas;
+    const blob = canvas instanceof HTMLCanvasElement ? await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/webp", 0.8)) : await canvas.convertToBlob({ type: "image/webp", quality: 0.8 });
+    return blob && URL.createObjectURL(blob);
+  } finally {
+    input.dispose();
+  }
+}
+
+/** What a song says about itself. */
+export async function tagsOf(url: string): Promise<{ title?: string; artist?: string; album?: string; picture?: Blob }> {
+  const input = new Input({ source: new UrlSource(url), formats: ALL_FORMATS });
+  try {
+    const t = await input.getMetadataTags();
+    const art = t.images?.find((i) => i.kind === "coverFront") ?? t.images?.[0];
+    const picture = art && /^image\/(jpeg|png|webp|gif)$/.test(art.mimeType) ? new Blob([art.data as BlobPart], { type: art.mimeType }) : undefined;
+    return { title: t.title, artist: t.artist, album: t.album, picture };
+  } catch {
+    return {};
+  } finally {
+    input.dispose();
+  }
+}
 
 export class CannotPlay extends Error {}
 

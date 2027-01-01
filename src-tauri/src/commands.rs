@@ -8,11 +8,12 @@ use tauri_plugin_dialog::DialogExt;
 use td_core::adding::{Added, SameName};
 use td_core::config::AppConfig;
 use td_core::drives::{DiscoveredDrive, DriveProfile};
-use td_core::engine::{DrivePatch, EngineSnapshot, LoginState, NewDrive, SettingsPatch};
+use td_core::engine::{DriveEngine, DrivePatch, EngineSnapshot, LoginState, NewDrive, SettingsPatch};
 use td_core::index::{ChatRef, Node};
 use td_core::mount::{CleanupReport, MountTools};
 use td_core::pairing::Pairing;
-use td_core::sharing::{LinkSettings, Shareable, SharedLink};
+use td_core::pc_folders::{PcFolderSize, PcPlace};
+use td_core::sharing::{LinkSettings, Shareable, SharedLink, Visit};
 use td_core::storage::DialogSummary;
 use td_core::TdError;
 
@@ -191,6 +192,11 @@ async fn offer_pairing(state: App<'_>) -> Answer<Pairing> {
 async fn cancel_pairing(state: App<'_>) -> Answer<()> {
     state.engine.cancel_pairing();
     Ok(())
+}
+
+#[tauri::command]
+async fn request_login_code(state: App<'_>, name: String) -> Answer<()> {
+    Ok(state.engine.request_login_code(&name).await?)
 }
 
 #[tauri::command]
@@ -473,9 +479,19 @@ async fn resolve_conflict(state: App<'_>, drive_id: String, id: String, choice: 
 /// The file or folder that was chosen in Explorer.
 #[tauri::command]
 fn share_target(state: App<'_>, share: State<'_, crate::share::Share>) -> Answer<Option<ShareTarget>> {
-    let Some(path) = share.target() else { return Ok(None) };
+    share.target().map(|path| locate(state, path)).transpose()
+}
+
+/// Where a path in Windows lies: on a drive, or somewhere else on this PC.
+#[tauri::command]
+fn locate(state: App<'_>, path: String) -> Answer<ShareTarget> {
     let (drive_id, path) = state.engine.locate(&path)?;
-    Ok(Some(ShareTarget { drive_id, path }))
+    Ok(ShareTarget { drive_id, path })
+}
+
+#[tauri::command]
+fn qr_code(text: String) -> Answer<String> {
+    Ok(td_core::engine::qr_svg(&text)?)
 }
 
 #[derive(Serialize)]
@@ -505,13 +521,83 @@ async fn change_link(state: App<'_>, token: String, settings: LinkSettings) -> A
 }
 
 #[tauri::command]
+async fn link_visits(state: App<'_>, token: String) -> Answer<Vec<Visit>> {
+    Ok(state.engine.link_visits(&token).await?)
+}
+
+// ── Folders of this PC that are backed up ────────────────────────────────────
+
+#[tauri::command]
+async fn pc_places() -> Answer<Vec<PcPlace>> {
+    Ok(DriveEngine::pc_places())
+}
+
+#[tauri::command]
+async fn measure_pc_folder(state: App<'_>, source: PathBuf) -> Answer<PcFolderSize> {
+    Ok(state.engine.measure_pc_folder(&source).await?)
+}
+
+#[tauri::command]
+async fn add_pc_folder(state: App<'_>, source: PathBuf, drive_id: String, delete_too: bool) -> Answer<()> {
+    let add = state.engine.add_pc_folder(&source, &drive_id, None, delete_too);
+    Ok(add.await.map(drop)?)
+}
+
+#[tauri::command]
+fn change_pc_folder(state: App<'_>, id: String, delete_too: bool, paused: bool) -> Answer<()> {
+    Ok(state.engine.change_pc_folder(&id, delete_too, paused)?)
+}
+
+#[tauri::command]
+fn check_pc_folder(state: App<'_>, id: String) {
+    state.engine.check_pc_folder(&id);
+}
+
+#[tauri::command]
+fn remove_pc_folder(state: App<'_>, id: String) -> Answer<()> {
+    Ok(state.engine.remove_pc_folder(&id)?)
+}
+
+#[tauri::command]
+async fn open_pc_folder(state: App<'_>, id: String) -> Answer<()> {
+    let folders = state.engine.config().pc_folders;
+    let source = folders.into_iter().find(|f| f.id == id).map(|f| f.source);
+    let source = source.filter(|s| s.is_dir());
+    let source = source.ok_or_else(|| TdError::NotFound("The folder is not there".into()))?;
+    Ok(tauri_plugin_opener::open_path(source, None::<&str>).map_err(|e| e.to_string())?)
+}
+
+#[tauri::command]
 async fn remove_link(state: App<'_>, token: String) -> Answer<()> {
     Ok(state.engine.remove_link(&token).await?)
 }
 
+/// Whether right-clicks show the full menu at once. `None` if Windows has only that one.
 #[tauri::command]
-async fn setup_sharing(state: App<'_>, token: String) -> Answer<()> {
-    Ok(state.engine.setup_sharing(&token).await?)
+fn full_menu() -> Option<bool> {
+    crate::share::full_menu()
+}
+
+#[tauri::command]
+fn set_full_menu(state: App<'_>, on: bool) -> Answer<()> {
+    if !state.primary {
+        return Err(TdError::PermissionDenied("This test copy does not change Windows".into()).into());
+    }
+    Ok(crate::share::set_full_menu(on).map_err(TdError::Io)?)
+}
+
+#[tauri::command]
+async fn restart_explorer(state: App<'_>) -> Answer<()> {
+    if !state.primary {
+        return Err(TdError::PermissionDenied("This test copy does not change Windows".into()).into());
+    }
+    let done = tokio::task::spawn_blocking(crate::share::restart_explorer).await;
+    Ok(done.map_err(|e| e.to_string())?.map_err(TdError::Io)?)
+}
+
+#[tauri::command]
+async fn setup_sharing(state: App<'_>, token: String, replace: bool) -> Answer<()> {
+    Ok(state.engine.setup_sharing(&token, replace).await?)
 }
 
 #[tauri::command]
@@ -572,6 +658,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         offer_pairing,
         cancel_pairing,
         join_pairing,
+        request_login_code,
         stop_joining,
         start_qr_login,
         send_login_code,
@@ -614,11 +701,24 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         retry_uploads,
         resolve_conflict,
         share_target,
+        locate,
+        qr_code,
         shareable,
         share,
         shared_links,
         change_link,
         remove_link,
+        link_visits,
+        pc_places,
+        measure_pc_folder,
+        add_pc_folder,
+        change_pc_folder,
+        check_pc_folder,
+        remove_pc_folder,
+        open_pc_folder,
+        full_menu,
+        set_full_menu,
+        restart_explorer,
         setup_sharing,
         connect_sharing,
         disconnect_sharing,

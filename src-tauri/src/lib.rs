@@ -200,8 +200,22 @@ fn fatal(message: &str) -> ! {
 async fn push_snapshots(app: AppHandle, engine: Arc<DriveEngine>) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let of_windows = || {
+        let c = engine.config();
+        (c.theme, c.start_on_login)
+    };
+    let mut applied = of_windows();
     loop {
         every.tick().await;
+        // Saved settings come back in the background after a sign-in.
+        let wanted = of_windows();
+        if wanted != applied {
+            apply_theme(&app, wanted.0);
+            if let Err(e) = apply_autostart(&app, wanted.1) {
+                tracing::warn!("{e}");
+            }
+            applied = wanted;
+        }
         tray::refresh(&app, &engine).await;
         let seen = |w: &WebviewWindow| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false);
         if app.webview_windows().values().any(seen) {

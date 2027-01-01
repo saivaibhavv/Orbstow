@@ -6,7 +6,7 @@ const TYPES: Record<string, string> = {
   jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", avif: "image/avif", bmp: "image/bmp", ico: "image/x-icon",
   pdf: "application/pdf",
 };
-const TEXT = /\.(txt|md|csv|log|json|xml|ya?ml|ini|cfg|toml|srt|vtt|js|ts|tsx|jsx|css|html?|py|rs|go|java|c|h|cpp|cs|sh|ps1|bat|sql)$/i;
+const TEXT = /\.(txt|md|csv|tsv|log|json|xml|ya?ml|ini|cfg|toml|srt|vtt|js|ts|tsx|jsx|css|html?|py|rs|go|java|c|h|cpp|cs|sh|ps1|bat|sql)$/i;
 
 export const typeOf = (name: string): string => {
   const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
@@ -43,6 +43,11 @@ const unb64 = (s: string) => Uint8Array.from(atob(s.replaceAll("-", "+").replace
 export async function sign(secret: string, text: string): Promise<string> {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return b64(await crypto.subtle.sign("HMAC", key, enc.encode(text)));
+}
+
+export async function sum(text: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text)));
+  return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Takes the same time wherever the two differ. */

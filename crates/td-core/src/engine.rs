@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adding::Adding;
 use crate::config::{should_reduce_motion, AppConfig, MountEngineMode, ThemeMode};
+use crate::devices::Devices;
 use crate::drive::{DriveRuntime, EngineEvent, EventBus};
 use crate::drives::{
     label_from_tag, parse_tag, ChannelRole, DiscoveredDrive, DriveChannelLink, DriveHealthSnapshot, DriveProfile,
@@ -23,7 +24,8 @@ use crate::index::{ChannelStorageStat, ChatRef, IndexStats, Node, SyncChatEntry}
 use crate::mount::{cleanup_old_vfs_cache, letter_in_use, normalize_letter, unsaved_files, used_letters};
 use crate::mount::{CleanupReport, Mount, MountRequest, MountTools, REMOTE};
 use crate::pairing::{Pairing, Pairings};
-use crate::setup::Credentials;
+use crate::pc_folders::{PcFolderView, PcFolders};
+use crate::setup::{Credentials, KeepKeys};
 use crate::sharing::{Sharing, SharingStatus, SHARED_TAG};
 use crate::storage::{DialogSummary, FloodWaitState, MemoryStorage, StorageBackend};
 use crate::telegram::{AccountClient, AccountPool, CodeOutcome, DriveStorage, FileSession, QrOutcome, UserInfo};
@@ -91,6 +93,11 @@ pub struct EngineSnapshot {
     pub paused: bool,
     pub adding: Option<Adding>,
     pub sharing: SharingStatus,
+    pub pc_folders: Vec<PcFolderView>,
+    /// The drives of a new account are being looked for.
+    pub finding_drives: bool,
+    /// The user's own service has the latest set-up.
+    pub setup_saved: bool,
     /// The code that lets another PC in, while it is valid.
     pub pairing: Option<Pairing>,
     /// This PC waits for another one to let it in.
@@ -143,6 +150,8 @@ pub struct SettingsPatch {
     pub check_updates: Option<bool>,
     pub install_updates: Option<bool>,
     pub automatic: Option<bool>,
+    /// See [`AppConfig::keep_keys`].
+    pub keep_keys: Option<bool>,
 }
 
 #[derive(Default)]
@@ -204,6 +213,8 @@ pub struct DriveEngine {
     pub(crate) adding: Arc<Mutex<Option<(Adding, CancellationToken)>>>,
     pub(crate) add_turn: tokio::sync::Mutex<()>,
     pub(crate) sharing: Sharing,
+    pub(crate) pc_folders: PcFolders,
+    pub(crate) devices: Devices,
     pub(crate) pairings: Pairings,
     /// What Telegram gave for the QR code on screen.
     login_request: Mutex<Option<Vec<u8>>>,
@@ -211,8 +222,8 @@ pub struct DriveEngine {
     pool: Arc<AccountPool>,
     drives: RwLock<BTreeMap<String, Arc<Drive>>>,
     /// Creating, changing and removing drives happens one at a time.
-    drive_admin: tokio::sync::Mutex<()>,
-    limiter: Arc<UploadLimiter>,
+    pub(crate) drive_admin: tokio::sync::Mutex<()>,
+    pub(crate) limiter: Arc<UploadLimiter>,
     pub(crate) events: EventBus,
     login: Mutex<LoginState>,
     pending: tokio::sync::Mutex<Option<PendingLogin>>,
@@ -225,7 +236,7 @@ pub struct DriveEngine {
     _lock: std::fs::File,
 }
 
-fn qr_svg(payload: &str) -> TdResult<String> {
+pub fn qr_svg(payload: &str) -> TdResult<String> {
     use qrcode::render::svg::Color;
     let code = qrcode::QrCode::new(payload).map_err(|e| TdError::InvalidInput(e.to_string()))?;
     Ok(code
@@ -283,6 +294,13 @@ fn sandbox_storage() -> MemoryStorage {
 impl DriveEngine {
     /// Opens the data folder. Works offline; no drive is created or mounted here.
     pub async fn open(data_dir: PathBuf, sandbox: bool) -> TdResult<Arc<Self>> {
+        Self::open_on(data_dir, sandbox.then(sandbox_storage)).await
+    }
+
+    /// Several engines with the same sandbox are several PCs of one user.
+    #[doc(hidden)]
+    pub async fn open_on(data_dir: PathBuf, storage: Option<MemoryStorage>) -> TdResult<Arc<Self>> {
+        let sandbox = storage.is_some();
         std::fs::create_dir_all(data_dir.join("accounts"))?;
         let lock = std::fs::File::create(data_dir.join("engine.lock"))?;
         lock.try_lock()
@@ -307,10 +325,12 @@ impl DriveEngine {
             adding: Default::default(),
             add_turn: Default::default(),
             sharing: Sharing::load(&data_dir)?,
+            pc_folders: PcFolders::default(),
+            devices: Devices::default(),
             pairings: Default::default(),
             login_request: Default::default(),
             config: StdRwLock::new(config),
-            sandbox: sandbox.then(sandbox_storage),
+            sandbox: storage,
             pool: Default::default(),
             drives: Default::default(),
             drive_admin: Default::default(),
@@ -350,6 +370,9 @@ impl DriveEngine {
         tokio::spawn(self.clone().run_mount_watch());
         tokio::spawn(self.clone().run_sharing());
         tokio::spawn(self.clone().run_converting());
+        tokio::spawn(self.clone().run_local_shares());
+        tokio::spawn(self.clone().run_pc_folders());
+        tokio::spawn(self.clone().run_devices());
         let me = self.clone();
         tokio::spawn(async move {
             for d in me.config().drives.iter().filter(|d| d.auto_mount) {
@@ -403,6 +426,9 @@ impl DriveEngine {
             c.check_updates = p.check_updates.unwrap_or(c.check_updates);
             c.install_updates = p.install_updates.unwrap_or(c.install_updates);
             c.automatic = p.automatic.unwrap_or(c.automatic);
+            if let Some(on) = p.keep_keys.filter(|on| *on != c.keep_keys.on) {
+                c.keep_keys = KeepKeys { on, at: now_ms() };
+            }
             c.auto_sync_interval_min = p
                 .auto_sync_interval_min
                 .unwrap_or(c.auto_sync_interval_min)
@@ -424,6 +450,10 @@ impl DriveEngine {
             for d in self.drives.read().await.values() {
                 d.rt.interrupt_uploads();
             }
+            self.sharing.interrupt();
+        } else {
+            self.sharing.resume();
+            self.pc_folders.wake();
         }
     }
 
@@ -748,6 +778,7 @@ impl DriveEngine {
             d.next_sync_ms.store(0, Ordering::Relaxed);
         }
         self.events.emit("success", None, format!("Signed in as {}", user.name));
+        self.devices.new_sign_in();
         Ok(self.set_login(LoginState::default()))
     }
 
@@ -789,11 +820,16 @@ impl DriveEngine {
                 names.join(", ")
             )));
         }
+        let tags: Vec<String> = drives.iter().map(|d| d.marker_tag.clone()).collect();
         for d in drives {
             self.remove_drive(&d.id, force).await?;
         }
         self.sign_out(account).await?;
-        self.change_config(|c| c.accounts.retain(|a| a.id != account))?;
+        self.change_config(|c| {
+            c.accounts.retain(|a| a.id != account);
+            // With the account, its drives come back.
+            c.left_out.retain(|t| !tags.contains(t));
+        })?;
         let _ = std::fs::remove_dir_all(self.data_dir.join("accounts").join(account));
         Ok(())
     }
@@ -1006,6 +1042,9 @@ impl DriveEngine {
             }
             p.encryption_enabled = on;
         }
+        if (&p.label, &p.color) != (&old.label, &old.color) {
+            self.tell_look(&d.rt, &mut p).await?;
+        }
         self.change_config(|c| {
             if let Some(slot) = c.drives.iter_mut().find(|x| x.id == id) {
                 *slot = p.clone();
@@ -1050,7 +1089,17 @@ impl DriveEngine {
         let _admin = self.drive_admin.lock().await;
         let Ok(d) = self.drive(id).await else {
             // Its data could not be opened, but the user must still be able to remove it.
-            self.change_config(|c| c.drives.retain(|x| x.id != id))?;
+            self.change_config(|c| {
+                let tags: Vec<String> = c
+                    .drives
+                    .iter()
+                    .filter(|x| x.id == id)
+                    .map(|x| x.marker_tag.clone())
+                    .collect();
+                c.left_out.extend(tags);
+                c.drives.retain(|x| x.id != id);
+                c.pc_folders.retain(|f| f.drive_id != id);
+            })?;
             return Ok(());
         };
         self.unmount(id).await?;
@@ -1072,8 +1121,11 @@ impl DriveEngine {
         if !matches!(last.await, Ok(Ok(()))) {
             tracing::warn!(drive = id, "No final backup before removing the drive");
         }
+        let tag = d.rt.profile().marker_tag;
         self.change_config(|c| {
             c.drives.retain(|x| x.id != id);
+            c.left_out.push(tag);
+            c.pc_folders.retain(|f| f.drive_id != id);
             if c.active_drive_id.as_deref() == Some(id) {
                 c.active_drive_id = c.drives.first().map(|d| d.id.clone());
             }
@@ -1138,13 +1190,31 @@ impl DriveEngine {
         let admin = self.drive_admin.lock().await;
         let found = self.discover_drives().await?.into_iter().find(|d| d.tag == tag);
         let found = found.ok_or_else(|| TdError::NotFound("This drive is no longer on Telegram".into()))?;
+        let profile = self.restore_found(found, &n, false).await?;
+        drop(admin);
+        if n.mount_now {
+            let _ = self.mount(&profile.id).await;
+        }
+        Ok(profile)
+    }
+
+    /// `as_elsewhere` keeps name and colour from the user's other PCs, whatever `n` says.
+    pub(crate) async fn restore_found(
+        &self,
+        found: DiscoveredDrive,
+        n: &NewDrive,
+        as_elsewhere: bool,
+    ) -> TdResult<DriveProfile> {
         let mut profile = self.new_profile(&NewDrive {
             account_id: found.account_id.clone(),
             passphrase: None,
             ..n.clone()
         })?;
-        profile.marker_tag = found.tag;
+        profile.marker_tag = found.tag.clone();
         let d = self.open_drive(profile.clone()).await?;
+        if let Some(key) = self.kept_key(&found.tag) {
+            d.rt.offer_key(key);
+        }
         let r = async {
             d.rt.restore_from_telegram(
                 &found.channels,
@@ -1153,9 +1223,14 @@ impl DriveEngine {
                 n.passphrase.as_deref(),
             )
             .await?;
+            if as_elsewhere {
+                self.needs_all_accounts(&d.rt).await?;
+            }
             profile.encryption_enabled = d.rt.key().is_some();
+            self.settle_look(&d.rt, &mut profile, as_elsewhere).await?;
             d.rt.set_profile(profile.clone());
             self.change_config(|c| {
+                c.left_out.retain(|t| *t != profile.marker_tag);
                 c.drives.push(profile.clone());
                 c.active_drive_id = Some(profile.id.clone());
             })
@@ -1166,14 +1241,31 @@ impl DriveEngine {
             self.discard_drive(&profile.id).await;
             return Err(e);
         }
-        drop(admin);
-        if n.mount_now {
-            let _ = self.mount(&profile.id).await;
-        }
         Ok(profile)
     }
 
     // ── Mounting ─────────────────────────────────────────────────────────────
+
+    /// Looks again only while a helper program is missing. True when all are there.
+    pub(crate) fn refresh_tools_if_missing(&self) -> bool {
+        let ready = |t: &MountTools| t.rclone_available && t.winfsp_installed;
+        ready(&self.tools.read().unwrap()) || ready(&self.refresh_tools())
+    }
+
+    /// A drive spread over several accounts is only whole where all of them are signed in.
+    async fn needs_all_accounts(&self, rt: &DriveRuntime) -> TdResult<()> {
+        let here: HashSet<String> = self.config().accounts.into_iter().map(|a| a.id).collect();
+        let idx = rt.index.read().await;
+        let m = idx.meta();
+        let folders = m.folders.values().filter(|e| !e.detached).map(|e| &e.chat);
+        let mut accounts = folders.chain(&m.home).filter_map(|c| c.account.as_ref());
+        match accounts.any(|a| !here.contains(a)) {
+            true => Err(TdError::AuthRequired(
+                "Sign in with your other Telegram account first".into(),
+            )),
+            false => Ok(()),
+        }
+    }
 
     pub fn refresh_tools(&self) -> MountTools {
         let t = MountTools::detect();
@@ -1825,11 +1917,14 @@ impl DriveEngine {
             paused: self.limiter.is_paused(),
             adding: self.adding(),
             sharing: self.sharing_status(),
+            pc_folders: Vec::new(),
             pairing: self.pairing(),
             joining: self.is_joining(),
             signed_in,
             login: self.login_state(),
             tools: self.tools.read().unwrap().clone(),
+            finding_drives: self.is_finding_drives(),
+            setup_saved: self.sharing.owner_told.lock().unwrap().1 == i64::MAX,
             used_letters: used_letters(),
             drives: Vec::new(),
             active_drive_id: self.active_drive_id(),
@@ -1851,6 +1946,7 @@ impl DriveEngine {
         if !signed_in {
             return snap;
         }
+        snap.pc_folders = self.pc_folder_views().await;
         let drives = self.drives.read().await.clone();
         let mut flood = FloodWaitState::default();
         for p in &snap.config.drives.clone() {
@@ -1903,13 +1999,20 @@ impl DriveEngine {
 
     /// The drive and the path on it that belong to a path in Windows.
     pub fn locate(&self, windows_path: &str) -> TdResult<(String, String)> {
-        let (letter, path) = split_windows_path(windows_path)
-            .ok_or_else(|| TdError::InvalidInput("Only files on an Orbstow drive can be shared".into()))?;
         let config = self.config();
-        let drive = config.drives.iter().find(|d| d.letter.eq_ignore_ascii_case(&letter));
-        let drive = drive.ok_or_else(|| {
-            TdError::InvalidInput(format!("{letter}: is not an Orbstow drive. Copy the file to one first"))
-        })?;
+        let on_drive = split_windows_path(windows_path).and_then(|(letter, path)| {
+            let drive = config.drives.iter().find(|d| d.letter.eq_ignore_ascii_case(&letter));
+            drive.map(|d| (d, path))
+        });
+        let Some((drive, path)) = on_drive else {
+            // Somewhere else on this PC.
+            let p = windows_path.trim().trim_matches('"');
+            let p = p
+                .strip_prefix(r"\\?\UNC\")
+                .map(|r| format!(r"\\{r}"))
+                .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).into());
+            return Ok((String::new(), p));
+        };
         if path == "/" {
             return Err(TdError::InvalidInput("Choose a file or a folder on the drive".into()));
         }

@@ -1,4 +1,4 @@
-import { Copy, Ellipsis, ExternalLink, FolderOpen, Link2, Link2Off, Settings2, Trash2 } from "lucide-react";
+import { Copy, Ellipsis, ExternalLink, File, Folder, FolderOpen, Link2, Link2Off, Plus, Settings2, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cn, focusRing } from "@/knowns/lib/utils";
 import { Alert } from "@/knowns/ui/alert";
@@ -10,13 +10,13 @@ import { Menu } from "@/knowns/ui/menu";
 import { SkeletonList } from "@/knowns/ui/skeleton";
 import { PageHeader, useAction, useConfirm } from "@/components/common";
 import { FileIcon } from "@/components/media-tiles";
-import { ended, LinkDialog, settingsOf, ShareDialog, useCopy } from "@/components/share-panel";
+import { ended, LinkDialog, settingsOf, ShareDialog, useCopy, Watching } from "@/components/share-panel";
 import { TurnOnSharing } from "@/components/sharing-setup";
 import { api, messageOf } from "@/lib/api";
 import { ago, bytes, count, dateTime, parentOf, plural } from "@/lib/format";
 import { lastFolder, useNav } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
-import type { SharedLink } from "@/lib/types";
+import type { SharedLink, ShareTarget } from "@/lib/types";
 
 const EVERY = 5_000;
 
@@ -38,6 +38,7 @@ export function SharedPage() {
   const [links, setLinks] = useState<SharedLink[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<SharedLink | null>(null);
+  const [chosen, setChosen] = useState<ShareTarget | null>(null);
   const asked = useRef(0);
   const { busy, run } = useAction();
   const { go } = useNav();
@@ -92,11 +93,42 @@ export function SharedPage() {
     }
   };
 
+  const share = async (folders: boolean) => {
+    const target = await run("pick", async () => {
+      const [path] = await api.pickPaths(folders);
+      return path ? api.locate(path) : null;
+    });
+    if (target) setChosen(target);
+  };
+  const add = (
+    <Menu
+      aria-label="Share something from this PC"
+      align="end"
+      width={190}
+      trigger={
+        <Button size="md" icon={<Plus />} loading={busy === "pick"}>
+          Share
+        </Button>
+      }
+      items={[
+        { id: "file", label: "A file", icon: <File /> },
+        { id: "folder", label: "A folder", icon: <Folder /> },
+      ]}
+      onSelect={(i) => void share(i.id === "folder")}
+    />
+  );
+
   const opens = links?.reduce((n, l) => n + l.opens, 0) ?? 0;
-  const local = editing?.drive_id && !editing.deleted ? { drive_id: editing.drive_id, path: editing.path } : null;
+  const local =
+    chosen ??
+    (editing?.here
+      ? { drive_id: "", path: editing.path }
+      : editing?.drive_id && !editing.deleted
+        ? { drive_id: editing.drive_id, path: editing.path }
+        : null);
   return (
     <>
-      <PageHeader title="Shared" description={links?.length ? `${plural(links.length, "link")} · ${plural(opens, "visit")}` : "Files and folders that others can open with a link"} />
+      <PageHeader title="Shared" description={links?.length ? `${plural(links.length, "link")} · ${plural(opens, "visit")}` : "Files and folders that others can open with a link"} actions={ready && links && add} />
       {error && (
         <div className="mb-4">
           <Alert tone="danger">{error}</Alert>
@@ -119,12 +151,8 @@ export function SharedPage() {
               size="md"
               icon={<Link2 />}
               title="Nothing is shared"
-              description="Right-click a file in Explorer, or open its menu under Files, and choose Share."
-              actions={
-                <Button variant="secondary" size="md" icon={<FolderOpen />} onClick={() => go("files")}>
-                  Open Files
-                </Button>
-              }
+              description="Right-click any file in Explorer and choose “Share with Orbstow”, or choose one here."
+              actions={add}
             />
           ) : (
             <ul aria-label="Links">
@@ -133,7 +161,7 @@ export function SharedPage() {
                 const details = [
                   // A closed link has no copies, so it does not know.
                   l.files > 0 && (l.kind === "folder" ? plural(l.files, "file") : bytes(l.size)),
-                  drive ? drive.label : "on another PC",
+                  l.pc !== null ? (l.here ? "This PC" : l.pc) : drive ? drive.label : "on another PC",
                   l.has_password && "password",
                   l.view_only && "view only",
                   l.expires !== null && l.expires > Date.now() && `ends ${dateTime(l.expires)}`,
@@ -143,7 +171,7 @@ export function SharedPage() {
                     <button
                       type="button"
                       onClick={() => setEditing(l)}
-                      className={cn("flex min-w-0 flex-1 items-center gap-3 py-2.5 pl-4 text-left", focusRing, "-outline-offset-2")}
+                      className={cn("flex min-w-0 flex-1 items-center gap-3 py-2.5 pl-4 text-left", focusRing, "-outline-offset-2!")}
                     >
                       <FileIcon name={l.name} dir={l.kind === "folder"} />
                       <span className="min-w-0 flex-1">
@@ -158,7 +186,7 @@ export function SharedPage() {
                       </span>
                       <span className="w-[170px] text-right text-[12.5px] tabular-nums max-sm:hidden">
                         <span className="block">{`${plural(l.opens, "visit")} · ${l.max_downloads ? `${count(l.downloads)} of ${l.max_downloads} downloads` : plural(l.downloads, "download")}`}</span>
-                        <span className="block text-[12px] text-muted-foreground">{l.last_opened ? `Opened ${ago(l.last_opened)}` : "Not opened yet"}</span>
+                        <span className="block text-[12px] text-muted-foreground">{l.watching ? <Watching link={l} /> : l.last_opened ? `Opened ${ago(l.last_opened)}` : "Not opened yet"}</span>
                       </span>
                     </button>
                     <Button size="sm" variant="ghost" icon={<Copy />} aria-label={`Copy the link to ${l.name}`} title="Copy link" disabled={!l.open} onClick={() => act("copy", l)} />
@@ -185,8 +213,14 @@ export function SharedPage() {
       )}
       <ShareDialog
         target={local}
+        link={chosen ? null : editing}
+        onChange={(l) => {
+          put(l);
+          setEditing(l);
+        }}
         onClose={() => {
           setEditing(null);
+          setChosen(null);
           void load();
         }}
       />

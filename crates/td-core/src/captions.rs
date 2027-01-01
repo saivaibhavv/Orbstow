@@ -93,6 +93,11 @@ impl PartCaption {
     }
 }
 
+/// For a message that belongs to no drive but must be found again after a lost reply.
+pub fn with_upload_id(upload_id: &str, text: &str) -> String {
+    format!("{PREFIX}id={upload_id}|{text}")
+}
+
 /// True when `text` belongs to the given upload, whatever its encryption.
 pub fn has_upload_id(text: &str, upload_id: &str) -> bool {
     text.starts_with(PREFIX) && text.split('|').any(|f| f.strip_prefix("id=") == Some(upload_id))

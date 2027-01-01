@@ -105,9 +105,7 @@ impl AccountClient {
             .ok_or_else(|| TdError::NotFound(format!("@{username} was not found on Telegram")))
     }
 
-    /// Writes to a bot and returns its answer.
-    async fn ask(&self, peer: &tl::enums::InputPeer, text: &str) -> TdResult<String> {
-        let last = self.history(peer, 0, 0).await?.first().map_or(0, |m| m.id());
+    async fn write_to(&self, peer: &tl::enums::InputPeer, text: &str) -> TdResult<()> {
         let req = tl::functions::messages::SendMessage {
             no_webpage: true,
             silent: true,
@@ -133,6 +131,20 @@ impl AccountClient {
             rich_message: None,
         };
         self.call(&req).await?;
+        Ok(())
+    }
+
+    /// Allows a bot to write to this account.
+    pub async fn start_bot(&self, username: &str) -> TdResult<()> {
+        let (user_id, access_hash) = self.user_by_name(username).await?;
+        let peer = tl::types::InputPeerUser { user_id, access_hash }.into();
+        self.write_to(&peer, "/start").await
+    }
+
+    /// Writes to a bot and returns its answer.
+    async fn ask(&self, peer: &tl::enums::InputPeer, text: &str) -> TdResult<String> {
+        let last = self.history(peer, 0, 0).await?.first().map_or(0, |m| m.id());
+        self.write_to(peer, text).await?;
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_millis(700)).await;
             let answer = self.history(peer, 0, last).await?.into_iter().find_map(|m| match m {

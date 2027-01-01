@@ -2,7 +2,7 @@
 #   Orbstow-<arch>-setup.exe      installer with rclone and WinFsp, updates itself
 #   Orbstow-<arch>-portable.zip   no install needed
 #
-# Push a tag that matches the version in Cargo.toml to publish:   git tag v0.4.0 && git push origin v0.4.0
+# Push a tag that matches the version in Cargo.toml to publish:   git tag v1.0.0 && git push origin v1.0.0
 # "Run workflow" (manual) builds the same files as a downloadable artifact.
 #
 # Needs the repository secret TAURI_SIGNING_PRIVATE_KEY. Installed copies only accept updates signed with it.

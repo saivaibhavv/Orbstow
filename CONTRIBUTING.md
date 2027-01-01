@@ -48,7 +48,7 @@ version, please use [your own Telegram API ID](https://core.telegram.org/api/obt
 ## Releasing (maintainers)
 
 1. Raise the version in `Cargo.toml`, `ui/package.json` and `share/package.json` and complete `CHANGELOG.md`, in a pull request.
-2. After the merge: `git tag v0.4.0 && git push origin v0.4.0`.
+2. After the merge: `git tag v1.0.0 && git push origin v1.0.0`.
 3. The **Release** workflow builds, signs and publishes everything. It needs the repository secret
    `TAURI_SIGNING_PRIVATE_KEY`. Without that key no installed copy accepts an update, so keep a backup of it.
 

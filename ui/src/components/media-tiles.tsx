@@ -20,18 +20,18 @@ export const KINDS: Record<string, { label: string; icon: LucideIcon; tile: stri
 export const kindOf = (name: string) => Object.values(KINDS).find((k) => k.ext.test(name)) ?? KINDS.Other!;
 
 /** The symbol of a file or folder in lists. */
-export function FileIcon({ name, dir, small }: { name: string; dir?: boolean; small?: boolean }) {
+export function FileIcon({ name, dir, small, large }: { name: string; dir?: boolean; small?: boolean; large?: boolean }) {
   const kind = kindOf(name);
   const Icon = dir ? Folder : kind.icon;
   return (
     <span
       className={cn(
         "grid flex-none place-items-center",
-        small ? "size-6 rounded-[7px]" : "size-8 rounded-[9px]",
+        small ? "size-6 rounded-[7px]" : large ? "size-12 rounded-[14px]" : "size-8 rounded-[9px]",
         dir ? "bg-muted text-foreground" : kind.tile,
       )}
     >
-      <Icon className={small ? "size-3.5" : "size-4"} aria-hidden="true" />
+      <Icon className={small ? "size-3.5" : large ? "size-6" : "size-4"} aria-hidden="true" />
     </span>
   );
 }

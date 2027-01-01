@@ -24,10 +24,16 @@ use crate::drive::DriveRuntime;
 use crate::engine::DriveEngine;
 use crate::error::{TdError, TdResult};
 use crate::index::{ChatRef, FilePart, IndexStore, Node};
+use crate::pairing::WORKER;
 use crate::secrets::{read_secret, write_secret};
 use crate::storage::{PartSource, StorageBackend, UploadRequest};
 use crate::transcode::{needs_copy, to_mp4};
-use crate::util::{base_of, format_bytes, free_disk_space, is_in_trash, is_temp_name, join_path, now_ms};
+use crate::util::{
+    base_of, format_bytes, free_disk_space, is_in_trash, is_system_file, is_temp_name, join_path, now_ms,
+};
+use local::{LocalShares, Pc};
+
+mod local;
 
 const FILE: &str = "sharing.dat";
 /// Folder for files on their way.
@@ -141,6 +147,9 @@ struct LinkState {
     downloads: u64,
     last_opened: Option<i64>,
     days: BTreeMap<String, u64>,
+    /// Older services do not count them.
+    #[serde(default)]
+    watching: u32,
 }
 
 #[derive(Deserialize)]
@@ -180,6 +189,9 @@ struct Source {
     playable: bool,
     /// The file was deleted. A new file with the same name must not appear in an old link.
     gone: bool,
+    /// The file lies on this PC and not on a drive. Then `path` is a path in Windows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pc: Option<Pc>,
 }
 
 // ── What the window shows ────────────────────────────────────────────────────
@@ -232,6 +244,51 @@ pub struct SharedLink {
     /// Films that browsers do not play get an MP4 copy.
     pub playable: bool,
     pub problem: Option<String>,
+    /// Name of the PC the file lies on, when it is not on a drive.
+    pub pc: Option<String>,
+    /// That PC is this one.
+    pub here: bool,
+    /// Pages that show the link right now.
+    pub watching: u32,
+}
+
+/// One visit of a link. Cloudflare estimates the place from the address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Visit {
+    pub id: String,
+    /// The same browser has the same one on its next visit to this link.
+    pub device: String,
+    pub at: i64,
+    pub last: i64,
+    /// How long the page was open, in milliseconds.
+    pub spent: i64,
+    /// The page is open right now.
+    pub here: bool,
+    pub files: Vec<SeenFile>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub system: Option<String>,
+    pub screen: Option<String>,
+    pub from: Option<String>,
+    pub language: Option<String>,
+    pub country: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
+    pub zone: Option<String>,
+    pub network: Option<String>,
+    pub ip: Option<String>,
+    pub edge: Option<String>,
+    pub protocol: Option<String>,
+}
+
+/// What a visitor did with one file. An empty path stands for the whole folder as an archive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenFile {
+    pub path: String,
+    pub opened: u32,
+    pub downloads: u32,
+    pub at: i64,
 }
 
 /// What the share window needs to know about a file or folder.
@@ -277,6 +334,32 @@ struct Link {
 }
 
 impl Link {
+    fn new(token: &str, kind: LinkKind, name: &str) -> Self {
+        Link {
+            items: Some(Vec::new()),
+            state: LinkState {
+                token: token.into(),
+                kind,
+                name: name.into(),
+                open: true,
+                expires: None,
+                max_downloads: None,
+                view_only: false,
+                source: String::new(),
+                size: 0,
+                files: 0,
+                waiting: 0,
+                has_password: false,
+                created: now_ms(),
+                opens: 0,
+                downloads: 0,
+                last_opened: None,
+                days: BTreeMap::new(),
+                watching: 0,
+            },
+        }
+    }
+
     fn source(&self) -> Source {
         serde_json::from_str(&self.state.source).unwrap_or_default()
     }
@@ -307,6 +390,8 @@ struct Known {
     unplayable: HashSet<String>,
     /// Films whose drive or file is not here now, and when to look again.
     away: HashMap<String, i64>,
+    /// Channels that were deleted on Telegram. Links still name copies in them.
+    lost_channels: HashSet<String>,
 }
 
 pub(crate) struct Sharing {
@@ -318,12 +403,17 @@ pub(crate) struct Sharing {
     /// Links are prepared one at a time.
     preparing: tokio::sync::Mutex<()>,
     channel: tokio::sync::Mutex<()>,
+    /// Set for tests with real Telegram, so they never use the user's own channel.
+    channel_tag: std::sync::OnceLock<String>,
     pub(crate) wake: tokio::sync::Notify,
     /// Links are ready, so there is time to convert films.
     settled: tokio::sync::Notify,
     pub(crate) setup: tokio::sync::Mutex<()>,
     setup_step: Mutex<Option<String>>,
     next_sweep_ms: std::sync::atomic::AtomicI64,
+    /// The set-up that the service has, and when to send it again.
+    pub(crate) owner_told: Mutex<(String, i64)>,
+    local: LocalShares,
 }
 
 #[allow(deprecated)] // The successor needs a C compiler and more to build on Windows.
@@ -359,12 +449,32 @@ impl Sharing {
             writing: Default::default(),
             preparing: Default::default(),
             channel: Default::default(),
+            channel_tag: Default::default(),
             wake: Default::default(),
             settled: Default::default(),
             setup: Default::default(),
             setup_step: Default::default(),
             next_sweep_ms: std::sync::atomic::AtomicI64::new(now_ms() + 10 * 60_000),
+            owner_told: Mutex::default(),
+            local: LocalShares::load(dir),
         })
+    }
+
+    /// While uploads are paused.
+    pub(crate) fn interrupt(&self) {
+        self.local.interrupt_all();
+    }
+
+    pub(crate) fn resume(&self) {
+        self.local.wake.notify_one();
+    }
+
+    pub(crate) fn service_access(&self) -> TdResult<Access> {
+        Ok(self.service()?.access)
+    }
+
+    pub(crate) fn bot_name(&self) -> Option<String> {
+        self.known.lock().unwrap().bot.clone()
     }
 
     fn service(&self) -> TdResult<Service> {
@@ -397,6 +507,9 @@ impl Sharing {
             200..=299 => res.bytes().await.map_err(away),
             404 => Err(TdError::PermissionDenied(
                 "The sharing service does not know this key. Turn sharing off and on again.".into(),
+            )),
+            409 => Err(TdError::AlreadyExists(
+                "Another PC changed this at the same time".into(),
             )),
             429 => Err(TdError::Storage(
                 "Today's free requests at Cloudflare are used up. Links work again after midnight UTC.".into(),
@@ -457,7 +570,7 @@ fn find(idx: &IndexStore, kind: LinkKind, src: &mut Source) -> Option<Vec<Wanted
             let prefix = root.path.len() + 1;
             idx.subtree(&root.path)
                 .into_iter()
-                .filter(|n| !n.is_dir() && !is_temp_name(&n.name()))
+                .filter(|n| !n.is_dir() && !is_temp_name(&n.name()) && !is_system_file(&n.name()))
                 .take(MAX_FILES)
                 .map(|node| Wanted {
                     path: node.path[prefix..].to_string(),
@@ -545,6 +658,16 @@ pub(crate) fn random_text(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
 
+/// `orbstow-share.anna.workers.dev` or `anna.orbstow-share.workers.dev`.
+fn is_service_host(host: &str) -> bool {
+    let Some(names) = host.strip_suffix(".workers.dev") else {
+        return false;
+    };
+    names
+        .split_once('.')
+        .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('.') && [a, b].contains(&WORKER))
+}
+
 /// Accepts an address as the user may paste it.
 pub(crate) fn clean_url(raw: &str) -> TdResult<String> {
     let bad = || TdError::InvalidInput("Enter the address of your sharing service".into());
@@ -558,6 +681,11 @@ pub(crate) fn clean_url(raw: &str) -> TdResult<String> {
     let local = ["127.0.0.1", "localhost"].contains(&host);
     if u.scheme() != "https" && !(local && u.scheme() == "http") {
         return Err(bad());
+    }
+    if !local && !is_service_host(host) {
+        return Err(TdError::InvalidInput(
+            "The address looks like orbstow-share.your-name.workers.dev".into(),
+        ));
     }
     Ok(u.origin().ascii_serialization())
 }
@@ -640,7 +768,8 @@ impl DriveEngine {
         s.as_ref().and_then(|s| s.cloudflare.clone())
     }
 
-    pub(crate) fn keep_cloudflare(&self, token: &str, version: &str) -> TdResult<()> {
+    #[doc(hidden)]
+    pub fn keep_cloudflare(&self, token: &str, version: &str) -> TdResult<()> {
         self.change_service(|s| s.cloudflare = Some((token.trim().into(), version.into())))
     }
 
@@ -655,23 +784,37 @@ impl DriveEngine {
         Ok(())
     }
 
-    /// The service that another PC of the user has set up, as written in the channel. It is only
-    /// used after the user has connected Cloudflare here too.
+    /// Keeps the copies of this data folder apart from the real ones. For tests with real Telegram.
+    #[doc(hidden)]
+    pub fn use_test_channel(&self, tag: &str) {
+        let _ = self.sharing.channel_tag.set(tag.into());
+    }
+
+    /// The service that another PC of the user has set up, as written in the channel.
     pub async fn noted_service(&self) -> TdResult<Option<(String, String)>> {
+        Ok(self.find_service().await?.0)
+    }
+
+    /// Also tells why a service did not answer that may be there later.
+    pub(crate) async fn find_service(&self) -> TdResult<(Option<(String, String)>, Option<TdError>)> {
         let st = self.storage_for(None);
+        let mut away = None;
         for chat in self.shared_channels().await? {
             if let Some((access, _)) = self.read_note(&*st, &chat).await? {
-                if self.read_state(&access).await.is_ok() {
-                    return Ok(Some((access.url, access.key)));
+                match self.read_state(&access).await {
+                    Ok(_) => return Ok((Some((access.url, access.key)), None)),
+                    Err(e @ TdError::Storage(_)) => away = Some(e),
+                    Err(_) => {} // deleted, or not for this app
                 }
             }
         }
-        Ok(None)
+        Ok((None, away))
     }
 
     async fn shared_channels(&self) -> TdResult<Vec<ChatRef>> {
         let all = self.storage_for(None).discover_tagged_channels().await?;
-        let ours = |about: &str| about.split_whitespace().any(|w| w == SHARED_TAG);
+        let tag = self.sharing.channel_tag.get().map_or(SHARED_TAG, |t| t);
+        let ours = |about: &str| about.split_whitespace().any(|w| w == tag);
         Ok(all.into_iter().filter(|(_, a)| ours(a)).map(|(c, _)| c).collect())
     }
 
@@ -711,8 +854,12 @@ impl DriveEngine {
         let chat = match known.into_iter().find(|c| c.account.as_deref() == account) {
             Some(c) => c,
             None => {
-                let about = format!("{CHANNEL_ABOUT} {SHARED_TAG}");
-                st.create_channel(CHANNEL_TITLE, &about, account).await?
+                let (title, tag) = match self.sharing.channel_tag.get() {
+                    Some(tag) => ("TD-TEST shared files", tag.as_str()),
+                    None => (CHANNEL_TITLE, SHARED_TAG),
+                };
+                let about = format!("{CHANNEL_ABOUT} {tag}");
+                st.create_channel(title, &about, account).await?
             }
         };
         if !self.is_sandbox() {
@@ -743,6 +890,11 @@ impl DriveEngine {
             ));
         }
         Ok(s)
+    }
+
+    /// Also true when the service does not answer, because then nobody knows.
+    pub(crate) async fn has_links(&self, access: &Access) -> bool {
+        self.read_state(access).await.map_or(true, |s| !s.links.is_empty())
     }
 
     fn take_list(&self, s: ServiceState) {
@@ -805,10 +957,13 @@ impl DriveEngine {
                 .iter()
                 .find(|d| d.marker_tag == src.drive)
                 .map(|d| d.id.clone()),
+            here: self.is_here(&src),
             path: src.path,
             deleted: src.gone,
             playable: src.playable,
             problem: k.trouble.get(&s.token).map(|t| t.text.clone()),
+            pc: src.pc.map(|p| p.name),
+            watching: s.watching,
         }
     }
 
@@ -822,6 +977,17 @@ impl DriveEngine {
         let mut out: Vec<SharedLink> = links.iter().map(|l| self.describe(l)).collect();
         out.sort_by_key(|l| std::cmp::Reverse(l.created));
         Ok(out)
+    }
+
+    /// The newest visits of a link.
+    pub async fn link_visits(&self, token: &str) -> TdResult<Vec<Visit>> {
+        self.known_link(token)?;
+        let access = self.sharing.service()?.access;
+        let url = format!("links/{token}/visits");
+        let raw = self.sharing.call(&access, reqwest::Method::GET, &url, None).await?;
+        let all: Vec<Visit> = serde_json::from_slice(&raw)?;
+        // A service of an older version answers with something else.
+        Ok(all.into_iter().filter(|v| !v.id.is_empty()).collect())
     }
 
     fn known_link(&self, token: &str) -> TdResult<Link> {
@@ -844,7 +1010,11 @@ impl DriveEngine {
     // ── Sharing a file or folder ─────────────────────────────────────────────
 
     /// What the share window shows for a file or folder.
+    /// Without the name of a drive (an empty one), `path` is a path in Windows.
     pub async fn shareable(&self, drive: Option<&str>, path: &str) -> TdResult<Shareable> {
+        if drive == Some("") {
+            return self.shareable_local(path).await;
+        }
         let rt = self.runtime(drive).await?;
         if self.sharing.access().is_some() {
             self.refresh_list(3_000).await?;
@@ -857,7 +1027,7 @@ impl DriveEngine {
                 true => idx.subtree(&root.path),
                 false => vec![root.clone()],
             };
-            let usable = |n: &Node| !n.is_dir() && !is_temp_name(&n.name());
+            let usable = |n: &Node| !n.is_dir() && !is_temp_name(&n.name()) && !is_system_file(&n.name());
             (root, all.into_iter().filter(usable).collect::<Vec<_>>())
         };
         if files.len() > MAX_FILES {
@@ -887,13 +1057,16 @@ impl DriveEngine {
 
     /// Makes a link or changes its settings. Copies are made afterwards, in the background.
     pub async fn share(&self, drive: Option<&str>, path: &str, set: LinkSettings) -> TdResult<SharedLink> {
-        let what = self.shareable(drive, path).await?;
         if !self.sharing_status().ready {
             return Err(TdError::InvalidInput("Turn on sharing first".into()));
         }
         if set.expires.is_some_and(|e| set.open && e <= now_ms()) {
             return Err(TdError::InvalidInput("Choose a time in the future".into()));
         }
+        if drive == Some("") {
+            return self.share_local(path, set).await;
+        }
+        let what = self.shareable(drive, path).await?;
         let rt = self.runtime(Some(&what.drive_id)).await?;
         let tag = rt.profile().marker_tag;
         let old = self.link_to(&tag, &what.path);
@@ -916,28 +1089,7 @@ impl DriveEngine {
         };
         let wanted = find(&*rt.index.read().await, what.kind, &mut source).unwrap_or_default();
         self.apply(&token, set, |l| {
-            let l = l.get_or_insert_with(|| Link {
-                items: Some(Vec::new()),
-                state: LinkState {
-                    token: token.clone(),
-                    kind: what.kind,
-                    name: what.name.clone(),
-                    open: true,
-                    expires: None,
-                    max_downloads: None,
-                    view_only: false,
-                    source: String::new(),
-                    size: 0,
-                    files: 0,
-                    waiting: 0,
-                    has_password: false,
-                    created: now_ms(),
-                    opens: 0,
-                    downloads: 0,
-                    last_opened: None,
-                    days: BTreeMap::new(),
-                },
-            });
+            let l = l.get_or_insert_with(|| Link::new(&token, what.kind, &what.name));
             l.state.name = what.name.clone();
             l.state.source = serde_json::to_string(&source).unwrap_or_default();
             l.items = Some(plan(wanted, l.items.as_deref().unwrap_or_default()).items);
@@ -989,6 +1141,7 @@ impl DriveEngine {
             })
             .await?;
         if !set.open {
+            self.sharing.local.stop(token);
             // What stays behind is found by the daily check.
             if let Err(e) = self.delete_copies(before.iter().flat_map(Item::copies)).await {
                 tracing::info!("Copies of a closed link were not deleted yet: {e}");
@@ -1000,6 +1153,7 @@ impl DriveEngine {
             k.trouble.remove(token);
         }
         self.sharing.wake.notify_one();
+        self.sharing.local.wake.notify_one();
         Ok(self.describe(&link))
     }
 
@@ -1016,6 +1170,8 @@ impl DriveEngine {
             k.links.remove(token);
             k.trouble.remove(token);
         }
+        self.sharing.local.stop(token);
+        self.forget_uploads(token).await?;
         // What stays behind is found by the daily check.
         if let Err(e) = self.delete_copies(copies.iter().flat_map(Item::copies)).await {
             tracing::info!("Copies of a link were not deleted yet: {e}");
@@ -1110,6 +1266,9 @@ impl DriveEngine {
                     Err(e) => tracing::info!("The sharing service was not updated: {e}"),
                 }
             }
+            if updated {
+                self.keep_owner_known().await;
+            }
             tokio::select! {
                 _ = self.stopped() => return,
                 r = self.follow_files() => if let Err(e) = r {
@@ -1123,9 +1282,13 @@ impl DriveEngine {
     pub async fn follow_files(&self) -> TdResult<()> {
         // Opens and counters change all the time, but nobody waits for them here.
         self.refresh_list(10 * LIST_FRESH_MS).await?;
+        self.replace_lost().await?;
         let links: Vec<(String, String)> = {
             let k = self.sharing.known.lock().unwrap();
-            k.links.iter().map(|(t, l)| (t.clone(), l.source().drive)).collect()
+            let sources = k.links.iter().map(|(t, l)| (t, l.source()));
+            // Files that lie on a PC have their own round.
+            let on_drives = sources.filter(|(_, s)| s.pc.is_none());
+            on_drives.map(|(t, s)| (t.clone(), s.drive)).collect()
         };
         for (token, drive) in links {
             let Some(rt) = self.drive_with_tag(&drive).await else {
@@ -1148,21 +1311,7 @@ impl DriveEngine {
                 }
             }
             let r = self.prepare_link(&token, &rt).await;
-            let mut k = self.sharing.known.lock().unwrap();
-            k.jobs.remove(&token);
-            match r {
-                Ok(()) => {
-                    k.checked.insert(token.clone(), rev);
-                    k.trouble.remove(&token);
-                }
-                Err(e) => {
-                    let t = k.trouble.entry(token.clone()).or_default();
-                    t.text = e.user_message();
-                    t.next_ms = now_ms() + (30_000 << t.tries.min(5));
-                    t.tries += 1;
-                    tracing::info!("A link is not ready: {e}");
-                }
-            }
+            self.settle(&token, r.map(|()| Some(rev)));
         }
         self.sharing.settled.notify_one();
         if now_ms() >= self.sharing.next_sweep_ms.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1181,6 +1330,29 @@ impl DriveEngine {
         Ok(())
     }
 
+    /// Notes how the work on a link ended, and for which state of the drive.
+    fn settle(&self, token: &str, r: TdResult<Option<u64>>) {
+        let mut k = self.sharing.known.lock().unwrap();
+        k.jobs.remove(token);
+        match r {
+            Ok(rev) => {
+                if let Some(rev) = rev {
+                    k.checked.insert(token.into(), rev);
+                }
+                k.trouble.remove(token);
+            }
+            // Paused or switched off.
+            Err(TdError::Cancelled) => {}
+            Err(e) => {
+                let t = k.trouble.entry(token.into()).or_default();
+                t.text = e.user_message();
+                t.next_ms = now_ms() + (30_000 << t.tries.min(5));
+                t.tries += 1;
+                tracing::info!("A link is not ready: {e}");
+            }
+        }
+    }
+
     fn is_prepared(&self, token: &str) -> bool {
         let k = self.sharing.known.lock().unwrap();
         k.links.get(token).is_none_or(|l| l.state.waiting == 0)
@@ -1191,16 +1363,7 @@ impl DriveEngine {
         let link = self.known_link(token)?;
         let have = self.items_of(token).await?;
         if link.has_ended() {
-            if !have.is_empty() {
-                self.write_link(token, None, |l| {
-                    if let Some(l) = l {
-                        l.items = Some(Vec::new());
-                    }
-                })
-                .await?;
-                self.delete_copies(have.iter().flat_map(Item::copies)).await?;
-            }
-            return Ok(());
+            return self.empty_link(token, &have).await;
         }
         let mut source = link.source();
         let found = find(&*rt.index.read().await, link.state.kind, &mut source);
@@ -1245,19 +1408,32 @@ impl DriveEngine {
             items[*i] = ready_item(&items[*i], node, parts);
             self.put_items(token, &items, None).await?;
         }
-        // Copies that the link no longer shows.
-        let used: HashSet<(&str, i32)> = items.iter().flat_map(Item::copies).map(|c| (&*c.c, c.m)).collect();
-        let old = have
-            .iter()
-            .flat_map(Item::copies)
-            .filter(|c| !used.contains(&(&*c.c, c.m)));
-        self.delete_copies(old).await?;
+        self.delete_unused(&have, &items).await?;
         match refused {
             true => Err(TdError::InvalidInput(
                 "A file is encrypted now. Share it again to allow a readable copy.".into(),
             )),
             false => Ok(()),
         }
+    }
+
+    /// Takes the files out of an ended link.
+    async fn empty_link(&self, token: &str, have: &[Item]) -> TdResult<()> {
+        if have.is_empty() {
+            return Ok(());
+        }
+        self.put_items(token, &[], None).await?;
+        self.delete_copies(have.iter().flat_map(Item::copies)).await
+    }
+
+    /// Deletes copies that the link no longer shows.
+    async fn delete_unused(&self, before: &[Item], now: &[Item]) -> TdResult<()> {
+        let used: HashSet<(&str, i32)> = now.iter().flat_map(Item::copies).map(|c| (&*c.c, c.m)).collect();
+        let old = before
+            .iter()
+            .flat_map(Item::copies)
+            .filter(|c| !used.contains(&(&*c.c, c.m)));
+        self.delete_copies(old).await
     }
 
     fn set_job(&self, token: &str, name: &str, step: &str, done: u64, total: u64) {
@@ -1362,7 +1538,22 @@ impl DriveEngine {
     }
 
     fn forget_channel(&self, chat: &ChatRef) -> TdResult<()> {
-        self.change_service(|s| s.channels.retain(|c| c.key() != chat.key()))
+        self.change_service(|s| s.channels.retain(|c| c.key() != chat.key()))?;
+        let mut k = self.sharing.known.lock().unwrap();
+        k.lost_channels.insert(chat.id.clone());
+        Ok(())
+    }
+
+    /// Copies in a deleted channel are made again in another one.
+    async fn replace_lost(&self) -> TdResult<()> {
+        let lost = self.sharing.known.lock().unwrap().lost_channels.clone();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        self.copy_again(|c| lost.contains(&c.c)).await?;
+        let mut k = self.sharing.known.lock().unwrap();
+        k.lost_channels.retain(|c| !lost.contains(c));
+        Ok(())
     }
 
     /// Another link may already have a readable copy of the same file.
@@ -1553,15 +1744,27 @@ impl DriveEngine {
     async fn convert(&self, token: &str, item: &Item, job: &str, cancel: &CancellationToken) -> TdResult<()> {
         let link = self.known_link(token)?;
         let mut source = link.source();
-        let rt = self.drive_with_tag(&source.drive).await.ok_or(TdError::Cancelled)?;
-        let node = find(&*rt.index.read().await, link.state.kind, &mut source)
-            .and_then(|all| all.into_iter().find(|w| content_of(&w.node) == item.from))
-            .ok_or(TdError::Cancelled)?
-            .node;
-        let name = node.name();
+        // A film on this PC is read where it is. One on a drive is fetched first.
+        let here = self.local_film(&source, link.state.kind, item);
+        let on_this_pc = here.is_some();
+        let (rt, node) = match &here {
+            Some(_) => (None, None),
+            None => {
+                let rt = self.drive_with_tag(&source.drive).await.ok_or(TdError::Cancelled)?;
+                let found = find(&*rt.index.read().await, link.state.kind, &mut source)
+                    .and_then(|all| all.into_iter().find(|w| content_of(&w.node) == item.from));
+                (Some(rt), Some(found.ok_or(TdError::Cancelled)?.node))
+            }
+        };
+        let account = match &rt {
+            Some(rt) => rt.profile().account_id,
+            None if self.is_sandbox() => None,
+            None => Some(self.main_account()?),
+        };
+        let name = base_of(&item.path);
         let dir = self.data_dir().join(TEMP);
         tokio::fs::create_dir_all(&dir).await?;
-        if free_disk_space(&dir).is_some_and(|f| f < node.size * 2 + (512 << 20)) {
+        if free_disk_space(&dir).is_some_and(|f| f < item.size * 2 + (512 << 20)) {
             return Err(TdError::Storage("Not enough free disk space to convert a film".into()));
         }
         let show = |step: &str, done: u64, total: u64| {
@@ -1583,22 +1786,23 @@ impl DriveEngine {
         let end = name.rsplit_once('.').map_or("", |(_, e)| e);
         let original = TempFile(dir.join(format!("{}.{end}", random_text(9))));
         let film = TempFile(dir.join(format!("{}.mp4", random_text(9))));
-        let mut f = tokio::fs::File::create(&original.0).await?;
-        let mut data = rt.read(&node, 0, node.size).await?;
-        let mut got = 0;
-        while let Some(b) = data.next().await {
-            let b = b?;
-            f.write_all(&b).await?;
-            got += b.len() as u64;
-            show("Reading the film", got, node.size);
-            check()?;
+        if let (Some(rt), Some(node)) = (&rt, &node) {
+            let mut f = tokio::fs::File::create(&original.0).await?;
+            let mut data = rt.read(node, 0, node.size).await?;
+            let mut got = 0;
+            while let Some(b) = data.next().await {
+                let b = b?;
+                f.write_all(&b).await?;
+                got += b.len() as u64;
+                show("Reading the film", got, node.size);
+                check()?;
+            }
+            f.flush().await?;
         }
-        f.flush().await?;
-        drop(f);
 
         let percent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut work = tokio::task::spawn_blocking({
-            let (from, to) = (original.0.clone(), film.0.clone());
+            let (from, to) = (here.unwrap_or_else(|| original.0.clone()), film.0.clone());
             let (percent, cancel) = (percent.clone(), cancel.clone());
             move || to_mp4(&from, &to, |p| percent.store(p as u64, Relaxed), &cancel)
         });
@@ -1615,9 +1819,12 @@ impl DriveEngine {
         };
         done.map_err(|e| TdError::Storage(e.to_string()))??;
         drop(original);
+        if on_this_pc && self.local_film(&source, link.state.kind, item).is_none() {
+            return Err(TdError::Cancelled); // replaced while it was converted
+        }
 
         let size = tokio::fs::metadata(&film.0).await?.len();
-        let channel = self.shared_channel(rt.profile().account_id.as_deref()).await?;
+        let channel = self.shared_channel(account.as_deref()).await?;
         let mut parts = Vec::new();
         let mut at = 0;
         while at < size {
@@ -1644,13 +1851,19 @@ impl DriveEngine {
         // The link may have changed meanwhile.
         let _one = self.sharing.preparing.lock().await;
         let mut items = self.items_of(token).await.unwrap_or_default();
-        let target = items.iter_mut().find(|i| i.from == item.from && i.is_ready());
-        match (check(), target) {
-            (Ok(()), Some(i)) => {
-                i.playable = Some(Playable { size, parts });
-                self.put_items(token, &items, None).await
+        let playable = Playable { size, parts };
+        let mut used = false;
+        if check().is_ok() {
+            // The same film may be in a folder more than once.
+            let same = |i: &&mut Item| i.from == item.from && i.is_ready() && i.playable.is_none();
+            for i in items.iter_mut().filter(same) {
+                i.playable = Some(playable.clone());
+                used = true;
             }
-            _ => self.delete_copies(parts.iter()).await,
+        }
+        match used {
+            true => self.put_items(token, &items, None).await,
+            false => self.delete_copies(playable.parts.iter()).await,
         }
     }
 
@@ -1688,6 +1901,8 @@ impl DriveEngine {
                     None => self.write_note(&*st, chat, &service.access).await?,
                 }
             }
+            // Read before the list of used ones, so a piece that is published right now is in one of them.
+            let on_the_way = self.sharing.local.pieces();
             let raw = self
                 .sharing
                 .call(&service.access, reqwest::Method::GET, "used", None)
@@ -1695,10 +1910,18 @@ impl DriveEngine {
             let used: HashSet<String> = serde_json::from_slice(&raw)?;
             let name = |m: i32| format!("{}:{m}", chat.id);
             // A fresh copy may belong to a link that is being prepared.
-            let old = now_ms() - DAY_MS;
+            let old = |caption: &str| {
+                now_ms()
+                    - if caption.ends_with(local::PIECE) {
+                        7 * DAY_MS
+                    } else {
+                        DAY_MS
+                    }
+            };
             let unused: Vec<FilePart> = found
                 .iter()
-                .filter(|m| m.caption != NOTE && m.date_ms < old && !used.contains(&name(m.msg_id)))
+                .filter(|m| m.caption != NOTE && m.date_ms < old(&m.caption))
+                .filter(|m| !used.contains(&name(m.msg_id)) && !on_the_way.contains(&name(m.msg_id)))
                 .map(|m| part_of(chat, m.msg_id))
                 .collect();
             if !unused.is_empty() {
@@ -1711,25 +1934,25 @@ impl DriveEngine {
                 .filter(|u| u.starts_with(&prefix) && !there.contains(*u))
                 .collect();
             if !lost.is_empty() {
-                self.copy_again(&lost).await?;
+                self.copy_again(|c| lost.contains(&format!("{}:{}", c.c, c.m))).await?;
             }
         }
         Ok(())
     }
 
     /// The next round makes new copies for these.
-    async fn copy_again(&self, lost: &HashSet<&String>) -> TdResult<()> {
+    async fn copy_again(&self, gone: impl Fn(&Copied) -> bool) -> TdResult<()> {
+        let _one = self.sharing.preparing.lock().await;
         let tokens: Vec<String> = self.sharing.known.lock().unwrap().links.keys().cloned().collect();
         for t in tokens {
             let mut items = self.items_of(&t).await?;
             let mut hit = false;
             for i in &mut items {
-                if i.parts.iter().any(|p| lost.contains(&format!("{}:{}", p.c, p.m))) {
+                if i.parts.iter().any(&gone) {
                     i.parts.clear();
                     hit = true;
                 }
-                let gone = |p: &Copied| lost.contains(&format!("{}:{}", p.c, p.m));
-                if i.playable.as_ref().is_some_and(|p| p.parts.iter().any(gone)) {
+                if i.playable.as_ref().is_some_and(|p| p.parts.iter().any(&gone)) {
                     i.playable = None;
                     hit = true;
                 }
@@ -1738,6 +1961,7 @@ impl DriveEngine {
                 self.put_items(&t, &items, None).await?;
                 self.sharing.known.lock().unwrap().checked.remove(&t);
                 self.sharing.wake.notify_one();
+                self.sharing.local.wake.notify_one();
             }
         }
         Ok(())
@@ -1771,14 +1995,23 @@ mod tests {
     #[test]
     fn addresses_are_cleaned() {
         for raw in [
-            "share.example.dev",
-            " https://share.example.dev/ ",
-            "https://share.example.dev/s/abc",
+            "orbstow-share.anna.workers.dev",
+            " https://orbstow-share.anna.workers.dev/ ",
+            "https://orbstow-share.anna.workers.dev/s/abc",
         ] {
-            assert_eq!(clean_url(raw).unwrap(), "https://share.example.dev");
+            assert_eq!(clean_url(raw).unwrap(), "https://orbstow-share.anna.workers.dev");
         }
         assert_eq!(clean_url("http://127.0.0.1:8787").unwrap(), "http://127.0.0.1:8787");
-        for bad in ["http://share.example.dev", "", "ftp://x.dev"] {
+        assert!(clean_url("anna.orbstow-share.workers.dev").is_ok());
+        for bad in [
+            "http://orbstow-share.anna.workers.dev",
+            "",
+            "ftp://x.dev",
+            "share.example.dev",
+            "other.anna.workers.dev",
+            "orbstow-share.workers.dev",
+            "orbstow-share.a.b.workers.dev",
+        ] {
             assert!(clean_url(bad).is_err(), "{bad}");
         }
     }

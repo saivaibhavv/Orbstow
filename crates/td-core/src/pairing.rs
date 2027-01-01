@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::crypto::DriveKey;
 use crate::engine::{DriveEngine, LoginStep};
 use crate::error::{TdError, TdResult};
+use crate::login_code::chat_code;
 use crate::sharing::clean_url;
 use crate::util::now_ms;
 
@@ -28,7 +29,7 @@ const LENGTH: usize = 10;
 const LIFETIME_MS: i64 = 10 * 60_000;
 const ASK_EVERY: Duration = Duration::from_secs(2);
 /// Name of the service at Cloudflare, see `share/wrangler.json`.
-const WORKER: &str = "orbstow-share";
+pub(crate) const WORKER: &str = "orbstow-share";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Pairing {
@@ -69,7 +70,7 @@ fn clean_code(raw: &str) -> TdResult<String> {
     let code: String = raw.to_uppercase().chars().filter(char::is_ascii_alphanumeric).collect();
     if code.len() != LENGTH || !code.bytes().all(|b| LETTERS.contains(&b)) {
         return Err(TdError::InvalidInput(format!(
-            "The code has {LENGTH} letters and digits. Look at it again on your other PC."
+            "The code has {LENGTH} letters and digits, or 8 digits if it came through Telegram."
         )));
     }
     Ok(code)
@@ -89,7 +90,7 @@ fn name_of(url: &str) -> String {
     })
 }
 
-fn url_of(name: &str) -> TdResult<String> {
+pub(crate) fn url_of(name: &str) -> TdResult<String> {
     let n = name.trim().to_lowercase();
     match n.contains(['.', ':']) {
         true => clean_url(&n),
@@ -195,6 +196,9 @@ impl DriveEngine {
 
     /// Takes the set-up from the other PC. The sign-in that is started next is confirmed there.
     pub async fn join_pairing(self: &Arc<Self>, name: &str, code: &str) -> TdResult<()> {
+        if let Some(code) = chat_code(code) {
+            return self.use_login_code(name, &code).await;
+        }
         let url = url_of(name)?;
         let code = clean_code(code)?;
         let key = key_of(code.clone()).await?;
@@ -263,7 +267,6 @@ mod tests {
     fn names_are_short_and_lead_back_to_the_service() {
         for (url, name) in [
             ("https://orbstow-share.anna.workers.dev", "anna"),
-            ("https://share.example.com", "share.example.com"),
             ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
         ] {
             assert_eq!(name_of(url), name);

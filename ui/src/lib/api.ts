@@ -1,5 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type {
+import type { Visit,
   Added,
   AppConfig,
   ChatRef,
@@ -14,6 +14,8 @@ import type {
   MountTools,
   NewDrive,
   Pairing,
+  PcFolderSize,
+  PcPlace,
   SameName,
   SettingsPatch,
   SetupFile,
@@ -70,6 +72,8 @@ export const api = {
   offerPairing: () => call<Pairing>("offer_pairing"),
   cancelPairing: () => call<void>("cancel_pairing"),
   joinPairing: (name: string, code: string) => call<void>("join_pairing", { name, code }),
+  /** The user's own bot sends a code to their chat. */
+  requestLoginCode: (name: string) => call<void>("request_login_code", { name }),
   stopJoining: () => call<void>("stop_joining"),
   importSetup: (content: string, passphrase: string) => call<void>("import_setup", { content, passphrase }),
 
@@ -122,16 +126,35 @@ export const api = {
   resolveConflict: (driveId: string, id: string, choice: "keep-both" | "keep-newer" | "keep-older") =>
     call<boolean>("resolve_conflict", { driveId, id, choice }),
 
+  /** Folders of Windows that people usually back up. */
+  pcPlaces: () => call<PcPlace[]>("pc_places"),
+  measurePcFolder: (source: string) => call<PcFolderSize>("measure_pc_folder", { source }),
+  addPcFolder: (source: string, driveId: string, deleteToo: boolean) => call<void>("add_pc_folder", { source, driveId, deleteToo }),
+  changePcFolder: (id: string, deleteToo: boolean, paused: boolean) => call<void>("change_pc_folder", { id, deleteToo, paused }),
+  checkPcFolder: (id: string) => call<void>("check_pc_folder", { id }),
+  removePcFolder: (id: string) => call<void>("remove_pc_folder", { id }),
+  openPcFolder: (id: string) => call<void>("open_pc_folder", { id }),
+
   /** What was chosen in Explorer. */
   shareTarget: () => call<ShareTarget | null>("share_target"),
   shareable: (driveId: string, path: string) => call<Shareable>("shareable", { driveId, path }),
   share: (driveId: string, path: string, settings: LinkSettings) => call<SharedLink>("share", { driveId, path, settings }),
   sharedLinks: () => call<SharedLink[]>("shared_links"),
   changeLink: (token: string, settings: LinkSettings) => call<SharedLink>("change_link", { token, settings }),
+  linkVisits: (token: string) => call<Visit[]>("link_visits", { token }),
   removeLink: (token: string) => call<void>("remove_link", { token }),
-  setupSharing: (token: string) => call<void>("setup_sharing", { token }),
+  /** Whether right-clicks show the full menu at once; null if Windows has only that one. */
+  fullMenu: () => call<boolean | null>("full_menu"),
+  setFullMenu: (on: boolean) => call<void>("set_full_menu", { on }),
+  restartExplorer: () => call<void>("restart_explorer"),
+  /** `replace` agrees to leave the Cloudflare account that has the links now. */
+  setupSharing: (token: string, replace = false) => call<void>("setup_sharing", { token, replace }),
   connectSharing: (url: string, key: string) => call<void>("connect_sharing", { url, key }),
   disconnectSharing: () => call<void>("disconnect_sharing"),
 
+  /** Where a path in Windows lies: on a drive, or somewhere else on this PC. */
+  locate: (path: string) => call<ShareTarget>("locate", { path }),
+  /** A picture (SVG) that phones read as this text. */
+  qrCode: (text: string) => call<string>("qr_code", { text }),
   openUrl: (url: string) => call<void>("open_url", { url }),
 };

@@ -932,7 +932,8 @@ impl StorageBackend for DriveStorage {
                                 self.pool.abouts.lock().unwrap().insert(key, about.clone());
                                 about
                             }
-                            Err(Fail::Rpc(_)) => continue,
+                            // A problem of Telegram's must not look like a channel that is gone.
+                            Err(Fail::Rpc(e)) if e.code < 500 => continue,
                             Err(f) => return Err(f.into()),
                         }
                     }

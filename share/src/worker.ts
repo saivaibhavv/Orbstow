@@ -1,8 +1,9 @@
 // The share service: /s/<token> is the page of a link, /api is for the app.
-import type { How } from "./gate";
+import type { How, Who } from "./gate";
 import { baseName, disposition, parseRange, same, typeOf } from "./http";
 import type { Wanted } from "./pipe";
-import type { LinkInput } from "./types";
+import type { LinkInput, Progress } from "./types";
+import { factsOf, isId, newId } from "./visitors";
 import { zipSize } from "./zip";
 
 export { Gate } from "./gate";
@@ -34,6 +35,12 @@ const cookie = (req: Request, name: string) =>
     .find((c) => c.startsWith(`${name}=`))
     ?.slice(name.length + 1);
 
+/** Two marks that only this link gets: one for the visit, one to know the browser again. */
+function whoOf(req: Request, token: string): Who {
+  const [visit, device] = [cookie(req, `v_${token}`), cookie(req, `d_${token}`)];
+  return { visit: isId(visit) ? visit : null, device: isId(device) ? device : newId(), facts: factsOf(req) };
+}
+
 async function api(req: Request, env: Env, ctx: ExecutionContext, path: string[]): Promise<Response> {
   const key = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
   if (!(await same(key, env.KEY))) return empty(404);
@@ -49,7 +56,18 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, path: string[]
       return json({ ok: false, why: (e as Error).message });
     }
   }
+  if (what === "owner" && req.method === "GET") return json({ setup: await g.setup() });
+  if (what === "owner" && req.method === "DELETE") return await g.forgetOwner(), empty(204);
+  if (what === "owner" && req.method === "PUT") {
+    const { chat, setup, replaces } = await req.json<{ chat?: number; setup?: string; replaces?: string | null }>();
+    if (!Number.isSafeInteger(chat) || typeof setup !== "string" || setup.length > PAIR_MAX) return empty(400);
+    if (!(await g.setOwner(chat!, setup, replaces))) return empty(409);
+    // A bot may write only to people who have started it.
+    return json({ reachable: await bot(env, "sendChatAction", { chat_id: chat, action: "typing" }) });
+  }
   if (what === "links" && token && TOKEN.test(token)) {
+    if (req.method === "PUT" && path[2] === "progress") return json({ watching: await g.report(token, await req.json<Progress>()) });
+    if (req.method === "GET" && path[2] === "visits") return json(await g.visits(token));
     if (req.method === "PUT") {
       const l = await req.json<LinkInput>();
       await g.put(token, l);
@@ -70,6 +88,41 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, path: string[]
     if (req.method === "DELETE") return await g.endPair(token), empty(204);
   }
   return empty(404);
+}
+
+/** Writes as the user's bot. */
+async function bot(env: Env, method: string, data: object): Promise<boolean> {
+  const { token } = JSON.parse(env.ACCESS) as { token?: string };
+  const headers = { "content-type": "application/json" };
+  const r = await fetch(`${env.BOT_API ?? "https://api.telegram.org"}/bot${token}/${method}`, { method: "POST", headers, body: JSON.stringify(data) }).catch(() => null);
+  await r?.body?.cancel();
+  return !!r?.ok;
+}
+
+/** Signs in another PC with a code that the bot sends to the owner's own chat. */
+async function login(req: Request, env: Env): Promise<Response> {
+  const who = req.headers.get("cf-connecting-ip") ?? "";
+  if (!(await env.LIMIT.limit({ key: `${who} login` })).success) return empty(429);
+  const g = gate(env);
+  if (req.method === "POST") {
+    const c = await g.newCode();
+    if (c === "nobody") return empty(404);
+    if (c === "too-many") return empty(429);
+    const { city, country } = (req.cf ?? {}) as Partial<IncomingRequestCfProperties>;
+    const place = [city, country].filter(Boolean).join(", ");
+    const text = [
+      `Your Orbstow code: ${c.code.slice(0, 4)} ${c.code.slice(4)}`,
+      `It signs in another PC and works for 10 minutes.${place ? ` It was asked for near ${place}.` : ""}`,
+      "Nobody from Orbstow will ask you for it. If this was not you, do nothing.",
+    ].join("\n\n");
+    return empty((await bot(env, "sendMessage", { chat_id: c.chat, text, protect_content: true })) ? 204 : 502);
+  }
+  if (req.method === "PUT") {
+    const { code } = await req.json<{ code?: string }>().catch(() => ({ code: undefined }));
+    const setup = typeof code === "string" && /^\d{8}$/.test(code) ? await g.redeem(code) : null;
+    return setup ? json({ key: env.KEY, setup }) : empty(404);
+  }
+  return empty(405);
 }
 
 /** For a PC that is not signed in yet. It knows the room only if it knows the code. */
@@ -96,7 +149,7 @@ async function page(req: Request, env: Env, token: string): Promise<Response> {
     "cache-control": "no-store",
     // Scripts only from here. Media may come from memory, where the player puts converted video.
     "content-security-policy":
-      "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+      `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob: ${new URL(req.url).origin.replace(/^http/, "ws")}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,
   };
   const res = new Response(html.body, { headers });
   if (!title) return res;
@@ -113,10 +166,11 @@ async function file(req: Request, env: Env, token: string, path: string | null, 
   const resumes = !!asked && !/^bytes=0-/.test(asked.trim());
   // Looking at the headers only is not a download.
   const how: How = !wantsDownload ? "view" : resumes || req.method === "HEAD" ? "resume" : "download";
-  let a = await gate(env).access(token, path, cookie(req, `p_${token}`), how);
+  const who = whoOf(req, token);
+  let a = await gate(env).access(token, path, cookie(req, `p_${token}`), how, who);
   if ("refused" in a && how === "resume" && a.refused === "view-only" && req.method === "GET") {
     // With a limit a download can't be continued, so it starts again and counts.
-    a = await gate(env).access(token, path, cookie(req, `p_${token}`), "download");
+    a = await gate(env).access(token, path, cookie(req, `p_${token}`), "download", who);
   }
   if ("refused" in a) return empty(a.refused === "password" ? 401 : a.refused === "view-only" ? 403 : 404);
 
@@ -137,7 +191,10 @@ async function file(req: Request, env: Env, token: string, path: string | null, 
   const item = { ...found, ...play };
   const type = play ? "video/mp4" : typeOf(path);
   const inline = !wantsDownload && type !== "application/octet-stream";
-  const etag = `"${item.parts.map((p) => `${p.c}-${p.m}`).join("-").slice(0, 200)}-${item.size}"`;
+  // Names every part: a download that goes on must never mix two versions of a large file.
+  const mark = new TextEncoder().encode(JSON.stringify([item.size, item.parts.map((p) => [p.c, p.m])]));
+  const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", mark), 0, 16);
+  const etag = `"${[...sum].map((b) => b.toString(16).padStart(2, "0")).join("")}"`;
   const headers: Record<string, string> = {
     ...common,
     "content-type": type,
@@ -174,12 +231,22 @@ async function link(req: Request, env: Env, token: string, rest: string, url: UR
     return file(req, env, token, path, url);
   }
   const who = req.headers.get("cf-connecting-ip") ?? "";
+  if (rest === "live") {
+    if (req.headers.get("upgrade") !== "websocket") return empty(426, { upgrade: "websocket" });
+    if (req.headers.get("origin") !== url.origin) return empty(403);
+    return (await env.LIMIT.limit({ key: `${who} live` })).success ? gate(env).fetch(req) : empty(429);
+  }
   if (!(await env.LIMIT.limit({ key: `${who} ${token}` })).success) return json({ state: "password", wait: 60 }, { status: 429 });
   if (rest === "info" && req.method === "GET") {
-    const seen = cookie(req, `v_${token}`) !== undefined;
-    const shown = await gate(env).show(token, cookie(req, `p_${token}`), !seen);
-    const mark: Record<string, string> = shown.state === "open" && !seen ? { "set-cookie": `v_${token}=1; Max-Age=3600; ${secure}` } : {};
-    return json(shown, { headers: mark });
+    const who = whoOf(req, token);
+    const shown = await gate(env).show(token, cookie(req, `p_${token}`), who);
+    const res = json(shown);
+    if (shown.state === "open") {
+      // A visit ends an hour after the page has asked for the last time.
+      res.headers.append("set-cookie", `v_${token}=${shown.visit}; Max-Age=3600; ${secure}`);
+      res.headers.append("set-cookie", `d_${token}=${who.device}; Max-Age=7776000; ${secure}`);
+    }
+    return res;
   }
   if (rest === "unlock" && req.method === "POST") {
     const { password } = await req.json<{ password?: string }>().catch(() => ({ password: undefined }));
@@ -197,6 +264,7 @@ export default {
     if (first === "api") return api(req, env, ctx, [second ?? "", ...rest]);
     if (first === "s" && second && TOKEN.test(second)) return link(req, env, second, rest.join("/"), url);
     if (first === "pair" && second && TOKEN.test(second) && !rest.length) return pair(req, env, second);
+    if (first === "login" && second === undefined) return login(req, env);
     return env.ASSETS.fetch(req);
   },
   async scheduled(_event, env) {

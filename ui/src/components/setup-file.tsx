@@ -34,7 +34,7 @@ export function ExportSetupDialog({ open, onClose }: { open: boolean; onClose: (
       onOpenChange={close}
       size="sm"
       title="Save a setup file"
-      description="Open it on your other PC and only the sign-in is left to do. Your sign-in and the passphrases of encrypted drives are not in the file."
+      description="Open it on your other PC and only the sign-in at Telegram is left to do. The file opens your encrypted drives and your Cloudflare access, so choose a good password."
       footer={
         <Button size="md" type="submit" form="export-form" loading={busy === "export"} disabled={!ready}>
           Save file

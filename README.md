@@ -51,17 +51,23 @@ Closing the window keeps the app next to the clock and your drives connected. Ri
 
 - **Real drive letters.** Works in Explorer and in every program. Copies land on your disk first and are uploaded in
   the background, also after a restart or a lost connection.
-- **Share with a link.** Right-click a file or folder and send the link. Others watch, read or download it in any
-  browser. Set a password, an end date or a download limit, and see how often it was opened.
+- **Folder backup.** Choose folders of this PC, such as Pictures. New and changed files go to your drive on their own, and
+  deleted ones stay there unless you choose otherwise.
+- **Share with a link.** Right-click any file or folder on this PC and send the link. Others watch, read or download it in
+  any browser. Set a password, an end date or a download limit, and see who opened it, when and for how long.
+  Windows 11 hides the entry under "Show more options". **Full right-click menu** in the settings shows it at once.
 - **Files of any size.** Large files are split into parts and shown as one file. You can skip through videos without
   downloading them first.
 - **Folders are channels.** Each folder at the top of a drive has its own private channel, and all channels of a drive
   are grouped in one Telegram folder.
+- **The same on all your PCs.** Sign in, and your drives, names and settings are there. If a letter is taken on a PC, the
+  drive uses another one there.
 - **Several drives, accounts and PCs.** A drive can use one account or spread its folders over all of them. Changes
   from two PCs are merged. If both changed the same file, you choose which version to keep.
 - **Safe against loss.** Telegram keeps a second copy of each file in another channel, without a second upload. Older
   versions stay for 30 days, deleted files go to a Trash, and a drive can be brought back from Telegram alone.
-- **A new PC in a minute.** Type a name and a code from your signed-in PC, or open a setup file.
+- **A new PC in a minute.** Type a name and a code. It comes from your signed-in PC, or from
+  your own bot in Telegram. A setup file works too.
 - **Optional encryption.** AES-256-GCM on your PC, before anything is sent.
 - **Chats as folders.** Files from your chats can appear on a drive without being copied.
 - **Updates.** The app tells you about new versions, and can install them on its own.
@@ -77,7 +83,10 @@ visitors never see your Telegram account.
 
 - Anyone with the link can open it, so use a password for anything private. *View only* hides the download button, but
   cannot stop someone who really wants a copy.
-- Cloudflare's free plan is made for sharing with people you know, not for running a public video site.
+- You see the visits of a link with device, browser and rough place. The page tells visitors so, and no full IP address is
+  kept.
+- Cloudflare's free plan is made for sharing with people you know, not for running a public video site. Publicly sharing
+  films or music that is not yours can cost you your Cloudflare and Telegram accounts.
 - Browsers cannot play every format. AVI, WMV, MPG and WMA get an MP4 copy; FLV and some DVD films can only be downloaded.
 
 ## Please read this first

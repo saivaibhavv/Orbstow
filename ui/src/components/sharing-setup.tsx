@@ -1,5 +1,5 @@
-import { Cloud, ExternalLink, Link2, Unplug } from "lucide-react";
-import { useState } from "react";
+import { Cloud, ExternalLink, Link2, MousePointerClick, Unplug } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Alert } from "@/knowns/ui/alert";
 import { Badge } from "@/knowns/ui/badge";
 import { Button } from "@/knowns/ui/button";
@@ -8,7 +8,8 @@ import { Dialog } from "@/knowns/ui/dialog";
 import { Field, Input } from "@/knowns/ui/input";
 import { PasswordField } from "@/knowns/ui/password-field";
 import { Spinner } from "@/knowns/ui/spinner";
-import { api, messageOf } from "@/lib/api";
+import { Switch } from "@/knowns/ui/switch";
+import { api, ApiError, messageOf } from "@/lib/api";
 import { refresh, useSnap } from "@/lib/store";
 import { Row, useAction, useConfirm } from "./common";
 
@@ -30,17 +31,26 @@ export function SharingForm({ onDone, managed }: { onDone?: () => void; managed?
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const { run } = useAction();
+  const ask = useConfirm();
 
-  const start = async () => {
+  const start = async (replace = false): Promise<void> => {
     setWorking(true);
     setError(null);
     try {
-      await api.setupSharing(token.trim());
+      await api.setupSharing(token.trim(), replace);
       setToken("");
       await refresh();
       onDone?.();
     } catch (e) {
-      setError(messageOf(e));
+      if (!replace && e instanceof ApiError && e.code === "exists") {
+        const ok = await ask({
+          title: "Use another Cloudflare account?",
+          description: "Your links belong to the account you used before. They stop working within a day, and new links get another address. To keep them, use a token of that account.",
+          confirm: "Use this account",
+          danger: true,
+        });
+        if (ok) return await start(true);
+      } else setError(messageOf(e));
     } finally {
       setWorking(false);
     }
@@ -123,7 +133,7 @@ function ConnectDialog({ open, onClose }: { open: boolean; onClose: () => void }
       onOpenChange={onClose}
       size="sm"
       title="Enter an address and key"
-      description="For a service that you installed by hand."
+      description="For a service in your own Cloudflare account that is already running."
       footer={
         <Button size="md" type="submit" form="service-form" loading={busy === "connect"} disabled={!ready}>
           Connect
@@ -139,13 +149,45 @@ function ConnectDialog({ open, onClose }: { open: boolean; onClose: () => void }
         }}
       >
         <Field id="service-url" label="Address">
-          <Input id="service-url" size="lg" autoComplete="off" spellCheck={false} placeholder="https://" value={url} onChange={(e) => setUrl(e.target.value)} />
+          <Input id="service-url" size="lg" autoComplete="off" spellCheck={false} placeholder="orbstow-share.your-name.workers.dev" value={url} onChange={(e) => setUrl(e.target.value)} />
         </Field>
         <Field id="service-key" label="Key">
           <PasswordField id="service-key" size="lg" autoComplete="off" capsLockWarning={false} value={key} onChange={(e) => setKey(e.target.value)} />
         </Field>
       </form>
     </Dialog>
+  );
+}
+
+/** Windows 11 hides the entry of the app one click deeper. */
+function RightClick() {
+  const [full, setFull] = useState<boolean | null>(null);
+  const { busy, run } = useAction();
+  const ask = useConfirm();
+  useEffect(() => void api.fullMenu().then(setFull, () => {}), []);
+  if (full === null) return null;
+  const change = async (on: boolean) => {
+    const done = await run("menu", () => api.setFullMenu(on).then(() => true));
+    if (!done) return;
+    setFull(on);
+    const now = await ask({
+      title: "Restart Explorer now?",
+      description: "The new menu appears after that. Folder windows close, and files that Explorer is copying right now stop. Otherwise it changes the next time you sign in to Windows.",
+      confirm: "Restart Explorer",
+    });
+    if (now) await run("menu", api.restartExplorer);
+  };
+  return (
+    <Row
+      icon={<MousePointerClick />}
+      title="Full right-click menu"
+      description={
+        full
+          ? "“Share with Orbstow” is in the menu at once. This applies to the entries of all programs."
+          : "Windows 11 shows “Share with Orbstow” only under “Show more options”. Switch this on to see all entries at once."
+      }
+      control={<Switch checked={full} disabled={busy !== null} onCheckedChange={(on) => void change(on)} aria-label="Full right-click menu" />}
+    />
   );
 }
 
@@ -209,6 +251,7 @@ export function SharingSettings() {
           </Button>
         }
       />
+      <RightClick />
       <Row
         icon={<Unplug />}
         title="This PC"

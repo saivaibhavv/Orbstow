@@ -23,7 +23,7 @@ export function SignIn() {
   const [method, setMethod] = useState<Method>("qr");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [phone, setPhone] = useState("");
+  const [phone, setPhone] = useState(useSnap((s) => (s.config.known_phone ? `+${s.config.known_phone.replace(/^\+/, "")}` : "")));
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [focused, setFocused] = useState(false);

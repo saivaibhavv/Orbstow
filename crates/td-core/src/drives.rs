@@ -50,6 +50,9 @@ pub struct DriveProfile {
     /// Keeps a second copy of every file in a channel of its own.
     #[serde(default = "on")]
     pub safety_copies: bool,
+    /// Age of the name and the colour, see `devices.rs`.
+    #[serde(default)]
+    pub look_at: i64,
     pub created_at_ms: i64,
 }
 
@@ -92,6 +95,7 @@ impl DriveProfile {
             encryption_enabled: false,
             auto_mount: false,
             safety_copies: true,
+            look_at: 0,
             created_at_ms: now_ms(),
         }
     }

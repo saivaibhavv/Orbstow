@@ -36,6 +36,7 @@ flate2 = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
+notify = "9"
 rusqlite = { version = "0.44", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]

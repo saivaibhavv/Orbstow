@@ -70,6 +70,12 @@ impl From<Fail> for TdError {
     }
 }
 
+/// Telegram itself had no answer in time (`-503 Timeout`), which long downloads meet now and then.
+/// As with a lost reply, nobody knows whether the request was carried out.
+fn is_late(e: &RpcError) -> bool {
+    matches!(e.code.abs(), 502..=504)
+}
+
 fn is_signed_out(e: &RpcError) -> bool {
     (e.code == 401 && e.name != "SESSION_PASSWORD_NEEDED") || e.name == "AUTH_KEY_DUPLICATED"
 }
@@ -192,6 +198,7 @@ pub struct UserInfo {
     pub user_id: i64,
     pub name: String,
     pub phone: Option<String>,
+    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +357,7 @@ impl AccountClient {
                 self.flood.lock().unwrap().record(s);
                 Fail::Flood(s)
             }
+            InvocationError::Rpc(e) if is_late(&e) => Fail::Offline("no answer in time".into()),
             InvocationError::Rpc(e) => Fail::Rpc(e),
             InvocationError::Session(e) => Fail::Offline(format!("session file: {e}")),
             e => Fail::Offline(e.to_string()),
@@ -600,7 +608,8 @@ fn user_info(u: tl::enums::User) -> Option<UserInfo> {
         u.first_name.unwrap_or_default(),
         u.last_name.unwrap_or_default()
     );
-    let name = match (full.trim(), u.username) {
+    let username = u.username;
+    let name = match (full.trim(), username.clone()) {
         ("", Some(n)) => format!("@{n}"),
         ("", None) => "Telegram user".into(),
         (n, _) => n.into(),
@@ -609,5 +618,25 @@ fn user_info(u: tl::enums::User) -> Option<UserInfo> {
         user_id: u.id,
         name,
         phone: u.phone.map(|p| format!("+{p}")),
+        username,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_answer_is_not_a_refusal() {
+        let error = |code: i32, text: &str| {
+            RpcError::from(tl::types::RpcError {
+                error_code: code,
+                error_message: text.into(),
+            })
+        };
+        assert!(is_late(&error(-503, "Timeout")));
+        for (code, text) in [(500, "RPC_CALL_FAIL"), (400, "FILE_ID_INVALID"), (420, "FLOOD_WAIT_3")] {
+            assert!(!is_late(&error(code, text)), "{text}");
+        }
+    }
 }

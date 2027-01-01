@@ -9,6 +9,7 @@ import { Empty } from "@/knowns/ui/empty";
 import { PageHeader, useAction } from "@/components/common";
 import { DriveHero } from "@/components/drive-hero";
 import { DriveList } from "@/components/drive-list";
+import { FolderBackup } from "@/components/folder-backup";
 import { MediaTiles } from "@/components/media-tiles";
 import { api } from "@/lib/api";
 import { age, bytes, plural } from "@/lib/format";
@@ -149,6 +150,7 @@ export function DrivesPage() {
       )}
       <DriveHero key={health.drive.id} health={health} onSettings={() => editDrive(health.drive.id)} onInstall={installTools} />
       <DriveList />
+      <FolderBackup />
       <div className="grid items-start gap-5 lg:grid-cols-2">
         <ResponseTime />
         <Channels driveId={health.drive.id} />

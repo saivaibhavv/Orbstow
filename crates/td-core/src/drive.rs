@@ -4,7 +4,7 @@
 //! one deleted in the app behave the same.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::crypto::DriveKey;
+use crate::crypto::{CryptoMetadata, DriveKey};
 use crate::db::DriveDb;
 use crate::drives::DriveProfile;
 use crate::error::{TdError, TdResult};
@@ -80,6 +80,9 @@ pub struct DriveRuntime {
     pub telemetry: Mutex<TelemetryStore>,
     pub events: EventBus,
     key: StdRwLock<Option<Arc<DriveKey>>>,
+    spare_key: Mutex<Option<DriveKey>>,
+    /// The index was compared with Telegram since the start.
+    pub(crate) synced: AtomicBool,
     pub(crate) uploads: UploadQueue,
     pub(crate) folder_state: FolderState,
     pub(crate) safety: SafetyState,
@@ -136,6 +139,8 @@ impl DriveRuntime {
             storage,
             events,
             key: StdRwLock::new(key),
+            spare_key: Mutex::default(),
+            synced: Default::default(),
             uploads: UploadQueue::new(limiter),
             sync_lock: Default::default(),
             last_change_ms: AtomicI64::new(0),
@@ -182,7 +187,16 @@ impl DriveRuntime {
         self.key.read().unwrap().clone()
     }
 
-    fn store_key(&self, key: DriveKey) -> TdResult<()> {
+    /// A key that the user's other PC has left. It is used if the drive turns out to be encrypted.
+    pub(crate) fn offer_key(&self, key: DriveKey) {
+        *self.spare_key.lock().unwrap() = Some(key);
+    }
+
+    pub(crate) fn take_spare_key(&self, meta: &CryptoMetadata) -> Option<DriveKey> {
+        self.spare_key.lock().unwrap().take().filter(|k| k.matches(meta))
+    }
+
+    pub(crate) fn store_key(&self, key: DriveKey) -> TdResult<()> {
         crate::secrets::write_secret(&self.dir.join("key.dat"), &key.to_bytes())?;
         *self.key.write().unwrap() = Some(Arc::new(key));
         Ok(())
@@ -245,7 +259,15 @@ impl DriveRuntime {
         if is_in_trash(path) {
             return self.delete_forever(path).await;
         }
+        self.delete_if(path, |_| true).await.map(drop)
+    }
+
+    /// Only if `check` still agrees when nobody else can change the drive. False when it does not.
+    pub(crate) async fn delete_if(&self, path: &str, check: impl FnOnce(&IndexStore) -> bool + Send) -> TdResult<bool> {
         let mut idx = self.index.write().await;
+        if !check(&idx) {
+            return Ok(false);
+        }
         let node = idx
             .get(path)
             .cloned()
@@ -276,7 +298,7 @@ impl DriveRuntime {
             self.folders_changed();
         }
         self.touch();
-        Ok(())
+        Ok(true)
     }
 
     pub async fn delete_forever(&self, path: &str) -> TdResult<()> {
@@ -327,10 +349,26 @@ impl DriveRuntime {
 
     /// Moves or copies. Returns whether something at the destination was replaced.
     pub async fn move_or_copy(&self, from: &str, to: &str, overwrite: bool, copy: bool) -> TdResult<bool> {
+        let done = self.move_or_copy_if(from, to, overwrite, copy, |_| true).await?;
+        Ok(done.unwrap_or(false))
+    }
+
+    /// Like [`Self::delete_if`]. `None` when nothing was done.
+    pub(crate) async fn move_or_copy_if(
+        &self,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        copy: bool,
+        check: impl FnOnce(&IndexStore) -> bool + Send,
+    ) -> TdResult<Option<bool>> {
         Self::check_writable(from)?;
         Self::check_writable(to)?;
         let (replaced, removed) = {
             let mut idx = self.index.write().await;
+            if !check(&idx) {
+                return Ok(None);
+            }
             let same = key_of(from) == key_of(to);
             let replaced = !same && idx.get(to).is_some();
             let (src, size, mtime) = idx
@@ -373,7 +411,7 @@ impl DriveRuntime {
         }
         self.folders_changed();
         self.touch();
-        Ok(replaced)
+        Ok(Some(replaced))
     }
 
     pub async fn set_mtime(&self, path: &str, mtime: i64) -> TdResult<()> {
