@@ -92,9 +92,10 @@ export function TurnOnSharing() {
   return (
     <div className="grid gap-4">
       <div>
-        <h2 className="text-[14.5px] font-semibold tracking-tight">Turn on sharing</h2>
+        <h2 className="text-[14.5px] font-semibold tracking-tight">Connect Cloudflare to share</h2>
         <p className="mt-1 text-[12.5px] leading-relaxed text-muted-foreground">
-          Links open in any browser. They run on your own Cloudflare account, and your files stay on Telegram.
+          Connect your own Cloudflare account to make links that open in any browser. Your files stay on Telegram. If another PC of yours shares already, use the same account
+          and your links appear here too.
         </p>
       </div>
       <SharingForm />
@@ -162,14 +163,6 @@ export function SharingSettings() {
           <TurnOnSharing />
         </div>
         <div className="flex flex-wrap gap-2 bg-muted/30 px-5 py-3.5">
-          <Button
-            size="md"
-            variant="secondary"
-            loading={busy === "find"}
-            onClick={() => void run("find", api.findSharing, (found) => (found ? "Sharing is on" : "No other PC has turned on sharing yet"))}
-          >
-            I use it on another PC
-          </Button>
           <Button size="md" variant="ghost" onClick={() => setByHand(true)}>
             Enter an address and key
           </Button>

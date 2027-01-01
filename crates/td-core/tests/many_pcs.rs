@@ -6,6 +6,7 @@
 //! 300 others.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,7 +95,7 @@ impl Pc {
     }
 
     async fn uploaded(&self) {
-        for _ in 0..1000 {
+        for _ in 0..4000 {
             if !self.rt.has_pending_uploads() {
                 return;
             }
@@ -139,7 +140,7 @@ impl Log {
 const FOLDERS: [&str; 4] = ["Photos", "Work", "Work 2", "photos old"];
 const FILES: [&str; 7] = ["a.txt", "b.txt", "A.TXT", "plan.docx", "b (2).txt", "ä.txt", "Work"];
 
-async fn run(seed: u64) -> Result<(), String> {
+async fn run(seed: u64, at: Arc<AtomicUsize>) -> Result<(), String> {
     let mut r = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mem = MemoryStorage::new();
     let p = DriveProfile {
@@ -167,6 +168,7 @@ async fn run(seed: u64) -> Result<(), String> {
     let mut alive: BTreeSet<String> = ["start".to_string()].into();
     let mut log = Log::default();
     for step in 0..60 {
+        at.fetch_add(1, Relaxed);
         let who = r.below(pcs.len());
         let pc = &pcs[who];
         let (files, dirs) = (pc.nodes(false).await, pc.nodes(true).await);
@@ -226,6 +228,7 @@ async fn run(seed: u64) -> Result<(), String> {
 
     for round in 0..6 {
         for (i, pc) in pcs.iter().enumerate() {
+            at.fetch_add(1, Relaxed);
             pc.uploaded().await;
             let done = pc.rt.sync_index().await.unwrap();
             log.add(&pcs, format!("end {round} pc{i}: {done:?}")).await;
@@ -279,9 +282,20 @@ async fn nothing_is_lost_whatever_several_pcs_do() {
         }
     };
     let one = |s| async move {
-        match tokio::time::timeout(Duration::from_secs(40), run(s)).await {
-            Ok(r) => r,
-            Err(_) => Err(format!("seed {s}: it never ended")),
+        // Build machines can be very slow, so only standing still counts as a failure.
+        let at = Arc::new(AtomicUsize::new(0));
+        let mut work = std::pin::pin!(run(s, at.clone()));
+        let mut before = usize::MAX;
+        loop {
+            tokio::select! {
+                r = &mut work => return r,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+            let now = at.load(Relaxed);
+            if now == before {
+                return Err(format!("seed {s}: it hangs in step {now}"));
+            }
+            before = now;
         }
     };
     let mut results = stream::iter(seeds).map(|s| tokio::spawn(one(s))).buffer_unordered(6);

@@ -6,6 +6,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 
+use crate::cloudflare::Package;
 use crate::config::{AppConfig, ThemeMode};
 use crate::crypto::{CryptoMetadata, DriveKey};
 use crate::engine::DriveEngine;
@@ -76,6 +77,9 @@ struct Setup {
     /// The user's service for public links.
     #[serde(default)]
     sharing: Option<Access>,
+    /// The API token for that service, so the other PC is connected as well.
+    #[serde(default)]
+    cloudflare: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,6 +144,7 @@ impl DriveEngine {
                 })
                 .collect(),
             sharing: self.sharing_access(),
+            cloudflare: self.cloudflare().map(|c| c.0),
         };
         let phrase = passphrase.to_string();
         slow(move || {
@@ -184,7 +189,9 @@ impl DriveEngine {
         })?;
         self.apply_limits();
         if let Some(a) = s.sharing.filter(|_| self.sharing_access().is_none()) {
-            self.take_service(a)?;
+            // This PC updates the service with its next version, and never to an older one.
+            let version = Package::bundled().map(|p| p.version).unwrap_or_default();
+            self.take_service(a, s.cloudflare.map(|t| (t, version)))?;
         }
         Ok(())
     }

@@ -64,6 +64,16 @@ struct Service {
     /// that set it up.
     #[serde(default)]
     cloudflare: Option<(String, String)>,
+    /// The user entered the address and key of a service installed by hand.
+    #[serde(default)]
+    by_hand: bool,
+}
+
+impl Service {
+    /// Nothing is shared before the user has connected Cloudflare or a service of their own.
+    fn is_connected(&self) -> bool {
+        self.cloudflare.is_some() || self.by_hand
+    }
 }
 
 // ── What the service understands, see `share/src/types.ts` ───────────────────
@@ -310,7 +320,6 @@ pub(crate) struct Sharing {
     settled: tokio::sync::Notify,
     pub(crate) setup: tokio::sync::Mutex<()>,
     setup_step: Mutex<Option<String>>,
-    looked: std::sync::atomic::AtomicBool,
     next_sweep_ms: std::sync::atomic::AtomicI64,
 }
 
@@ -330,7 +339,7 @@ pub fn http_client() -> TdResult<reqwest::Client> {
 impl Sharing {
     pub fn load(dir: &std::path::Path) -> TdResult<Self> {
         let service = match read_secret(&dir.join(FILE)) {
-            Ok(Some(raw)) => serde_json::from_slice(&raw).ok(),
+            Ok(Some(raw)) => serde_json::from_slice(&raw).ok().filter(Service::is_connected),
             Ok(None) => None,
             Err(e) => {
                 // Sharing must not keep the drives from starting.
@@ -351,7 +360,6 @@ impl Sharing {
             settled: Default::default(),
             setup: Default::default(),
             setup_step: Default::default(),
-            looked: Default::default(),
             next_sweep_ms: std::sync::atomic::AtomicI64::new(now_ms() + 10 * 60_000),
         })
     }
@@ -557,7 +565,7 @@ impl DriveEngine {
     pub fn sharing_status(&self) -> SharingStatus {
         let service = self.sharing.service.read().unwrap();
         SharingStatus {
-            ready: service.is_some(),
+            ready: service.as_ref().is_some_and(Service::is_connected),
             url: service.as_ref().map(|s| s.access.url.clone()),
             managed: service.as_ref().is_some_and(|s| s.cloudflare.is_some()),
             setup: self.sharing.setup_step.lock().unwrap().clone(),
@@ -590,7 +598,8 @@ impl DriveEngine {
             url: clean_url(url)?,
             key: key.trim().into(),
         };
-        self.use_service(access).await
+        self.use_service(access).await?;
+        self.change_service(|s| s.by_hand = true)
     }
 
     pub(crate) async fn use_service(&self, access: Access) -> TdResult<()> {
@@ -600,7 +609,8 @@ impl DriveEngine {
         self.save_service(Some(Service {
             access,
             channels: known.as_ref().map(|s| s.channels.clone()).unwrap_or_default(),
-            cloudflare: known.and_then(|s| s.cloudflare),
+            cloudflare: known.as_ref().and_then(|s| s.cloudflare.clone()),
+            by_hand: known.is_some_and(|s| s.by_hand),
         }))?;
         *self.sharing.known.lock().unwrap() = Known::default();
         self.take_list(state);
@@ -609,11 +619,12 @@ impl DriveEngine {
     }
 
     /// For a setup file: checked with the first use.
-    pub(crate) fn take_service(&self, access: Access) -> TdResult<()> {
+    pub(crate) fn take_service(&self, access: Access, cloudflare: Option<(String, String)>) -> TdResult<()> {
         self.save_service(Some(Service {
             access,
             channels: Vec::new(),
-            cloudflare: None,
+            by_hand: cloudflare.is_none(),
+            cloudflare,
         }))
     }
 
@@ -638,31 +649,21 @@ impl DriveEngine {
     pub fn disconnect_sharing(&self) -> TdResult<()> {
         self.save_service(None)?;
         *self.sharing.known.lock().unwrap() = Known::default();
-        // Otherwise it would be found again at once.
-        self.sharing.looked.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
-    /// Another PC of the user may have set sharing up. Its service is written in the channel.
-    pub async fn find_sharing(&self, again: bool) -> TdResult<bool> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.sharing.access().is_some() {
-            return Ok(true);
-        }
-        if !again && self.sharing.looked.load(Relaxed) {
-            return Ok(false);
-        }
+    /// The service that another PC of the user has set up, as written in the channel. It is only
+    /// used after the user has connected Cloudflare here too.
+    pub async fn noted_service(&self) -> TdResult<Option<(String, String)>> {
         let st = self.storage_for(None);
         for chat in self.shared_channels().await? {
             if let Some((access, _)) = self.read_note(&*st, &chat).await? {
-                if self.connect_sharing(&access.url, &access.key).await.is_ok() {
-                    self.change_service(|s| s.channels.push(chat))?;
-                    return Ok(true);
+                if self.read_state(&access).await.is_ok() {
+                    return Ok(Some((access.url, access.key)));
                 }
             }
         }
-        self.sharing.looked.store(true, Relaxed);
-        Ok(false)
+        Ok(None)
     }
 
     async fn shared_channels(&self) -> TdResult<Vec<ChatRef>> {
@@ -810,7 +811,7 @@ impl DriveEngine {
 
     /// All links of the user, newest first.
     pub async fn shared_links(&self) -> TdResult<Vec<SharedLink>> {
-        if !self.find_sharing(false).await? {
+        if self.sharing.access().is_none() {
             return Ok(Vec::new());
         }
         self.refresh_list(3_000).await?;
@@ -842,8 +843,7 @@ impl DriveEngine {
     /// What the share window shows for a file or folder.
     pub async fn shareable(&self, drive: Option<&str>, path: &str) -> TdResult<Shareable> {
         let rt = self.runtime(drive).await?;
-        let ready = self.find_sharing(false).await?;
-        if ready {
+        if self.sharing.access().is_some() {
             self.refresh_list(3_000).await?;
         }
         let (root, files) = {

@@ -11,7 +11,7 @@
 - Each link can have a password, an end date, a download limit, or be view only. The new **Shared** page lists all links with their visits and switches them off.
 - MKV, MOV and TS films play in the browser without waiting. For AVI, WMV, MPG and WMA, Windows makes an MP4 copy.
 - Renamed, moved and edited files keep their link. Files of encrypted drives are shared as a readable copy, but only after you agree.
-- Links run on your own free Cloudflare account. The app installs and updates the service there.
+- Links run on your own free Cloudflare account, and sharing stays off until you connect it. The app installs and updates the service there.
 
 **Keeping files safe**
 

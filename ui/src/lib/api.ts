@@ -131,7 +131,6 @@ export const api = {
   removeLink: (token: string) => call<void>("remove_link", { token }),
   setupSharing: (token: string) => call<void>("setup_sharing", { token }),
   connectSharing: (url: string, key: string) => call<void>("connect_sharing", { url, key }),
-  findSharing: () => call<boolean>("find_sharing"),
   disconnectSharing: () => call<void>("disconnect_sharing"),
 
   openUrl: (url: string) => call<void>("open_url", { url }),

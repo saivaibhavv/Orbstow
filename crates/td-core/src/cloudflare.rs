@@ -370,10 +370,14 @@ impl DriveEngine {
             .await
             .map_err(|e| TdError::Storage(e.to_string()))??;
         // Another PC may have set it up. Its links and its key stay valid.
-        if self.find_sharing(true).await? {
+        let known = match self.sharing_access() {
+            Some(a) => Some(a),
+            None => self.noted_service().await?.map(|(url, key)| Access { url, key }),
+        };
+        if let Some(access) = known {
             self.set_setup_step(Some("Updating your service"));
-            let url = cf.install(&package, None).await?;
-            if self.sharing_access().is_some_and(|a| a.url == url) {
+            if cf.install(&package, None).await? == access.url {
+                self.use_service(access).await?;
                 return self.keep_cloudflare(token, &package.version);
             }
         }

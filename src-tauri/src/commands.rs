@@ -521,11 +521,6 @@ async fn connect_sharing(state: App<'_>, url: String, key: String) -> Answer<()>
 
 /// Looks for a service that another PC of the user set up.
 #[tauri::command]
-async fn find_sharing(state: App<'_>) -> Answer<bool> {
-    Ok(state.engine.find_sharing(true).await?)
-}
-
-#[tauri::command]
 fn disconnect_sharing(state: App<'_>) -> Answer<()> {
     Ok(state.engine.disconnect_sharing()?)
 }
@@ -626,7 +621,6 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         remove_link,
         setup_sharing,
         connect_sharing,
-        find_sharing,
         disconnect_sharing,
         open_url,
     ]

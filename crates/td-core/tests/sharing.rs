@@ -384,7 +384,12 @@ async fn lost_copies_are_made_again_and_other_pcs_find_the_service() {
     // Forgets the service and finds it again through Telegram, as a second PC does.
     w.e.disconnect_sharing().unwrap();
     assert!(w.e.shared_links().await.unwrap().is_empty());
-    assert!(w.e.find_sharing(true).await.unwrap());
+    let (url, key) = w.e.noted_service().await.unwrap().expect("the channel names it");
+    assert!(
+        !w.e.sharing_status().ready,
+        "nothing is shared before the user connects it"
+    );
+    w.e.connect_sharing(&url, &key).await.unwrap();
     assert_eq!(w.e.shared_links().await.unwrap().len(), 2);
     assert!(w.e.discover_drives().await.unwrap().is_empty(), "it is not a drive");
 }
