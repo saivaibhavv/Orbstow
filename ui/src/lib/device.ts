@@ -19,7 +19,9 @@ const BROWSERS: [RegExp, string][] = [
   [/Version\/(\d+)[\d.]* (?:Mobile\/\w+ )?Safari/, "Safari"],
 ];
 
-function systemOf(v: Visit, agent: string): string | null {
+type Facts = Pick<Visit, "agent" | "model" | "system">;
+
+function systemOf(v: Facts, agent: string): string | null {
   // Browsers say “Windows NT 10.0” for both. The exact version comes separately: 13 and up is Windows 11.
   const [name, version] = [v.system?.replace(/ [\d.]*$/, ""), Number(v.system?.match(/ (\d+)/)?.[1])];
   if (name === "Windows") return version ? `Windows ${version >= 13 ? 11 : 10}` : "Windows";
@@ -37,7 +39,7 @@ function systemOf(v: Visit, agent: string): string | null {
 }
 
 /** What a browser says about itself, in words. */
-export function deviceOf(v: Visit): { kind: DeviceKind; title: string; browser: string | null; system: string | null } {
+export function deviceOf(v: Facts): { kind: DeviceKind; title: string; browser: string | null; system: string | null } {
   const agent = v.agent ?? "";
   const hit = BROWSERS.map(([re, name]) => ({ name, version: agent.match(re)?.[1] })).find((b) => b.version);
   const browser = hit ? `${hit.name} ${hit.version}` : null;
@@ -74,4 +76,4 @@ const region = names("region");
 export const languageOf = names("language");
 export const countryOf = (code: string | null) => (code === "T1" ? "Tor network" : code === "XX" ? null : region(code));
 
-export const placeOf = (v: Visit) => [v.city, v.region !== v.city && v.region, countryOf(v.country)].filter(Boolean).join(", ") || null;
+export const placeOf = (v: Pick<Visit, "city" | "region" | "country">) => [v.city, v.region !== v.city && v.region, countryOf(v.country)].filter(Boolean).join(", ") || null;

@@ -5,6 +5,7 @@ import { BottomNav, BottomNavItem } from "@/knowns/ui/bottom-nav";
 import { StatusDot, type StatusDotTone } from "@/knowns/ui/status-dot";
 import { useNav, type Page } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
+import { waitFor } from "@/lib/format";
 import { Logo } from "./logo";
 import { QuickActions } from "./quick-actions";
 import { UpdateNotice } from "./update-notice";
@@ -30,7 +31,7 @@ function Connection() {
   ];
   const [tone, text]: [StatusDotTone, string] =
     wait > 0
-      ? ["warning", `Telegram asks to wait ${wait} s`]
+      ? ["warning", `Telegram asks to wait ${waitFor(wait)}`]
       : latency === undefined
         ? ["neutral", "Signed in"]
         : latency === null

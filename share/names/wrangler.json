@@ -1,0 +1,14 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "names",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": { "ROOT": "orbstow-share.workers.dev" },
+  "durable_objects": { "bindings": [{ "name": "NAMES", "class_name": "Names" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Names"] }],
+  "ratelimits": [{ "name": "LIMIT", "namespace_id": "4811", "simple": { "limit": 20, "period": 60 } }],
+  "triggers": { "crons": ["43 4 * * *"] },
+  "observability": { "enabled": false }
+}

@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  test: { include: ["test/**/*.test.ts"] },
   plugins: [
     {
       // Telegram is replaced by memory. Everything else is the real service.

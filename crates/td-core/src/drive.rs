@@ -229,7 +229,7 @@ impl DriveRuntime {
     // ── File operations ──────────────────────────────────────────────────────
 
     /// Refuses folders Windows creates on its own, and direct changes inside the Trash.
-    fn check_writable(path: &str) -> TdResult<()> {
+    pub(crate) fn check_writable(path: &str) -> TdResult<()> {
         if is_system_path(path) {
             return Err(TdError::PermissionDenied(
                 "Windows system folders are not stored".into(),
@@ -239,6 +239,12 @@ impl DriveRuntime {
             return Err(TdError::PermissionDenied("Use the app to manage the Trash".into()));
         }
         Ok(())
+    }
+
+    /// Whether the last part of the path is stored with other upper and lower case letters.
+    pub(crate) async fn has_other_case(&self, path: &str) -> bool {
+        let idx = self.index.read().await;
+        idx.get(path).is_some_and(|n| n.name() != base_of(path))
     }
 
     pub async fn create_folder(&self, path: &str) -> TdResult<Node> {
@@ -437,6 +443,12 @@ impl DriveRuntime {
             }
         }
         Ok(())
+    }
+
+    /// No message waits for its deletion.
+    #[doc(hidden)]
+    pub fn nothing_to_delete(&self) -> TdResult<bool> {
+        Ok(self.db.due_garbage(0, 1)?.is_empty())
     }
 
     /// Deletes messages that no file uses. Anything still referenced is simply forgotten here.

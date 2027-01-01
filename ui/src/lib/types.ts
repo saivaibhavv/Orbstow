@@ -270,12 +270,40 @@ export interface Pairing {
 
 export interface SharingStatus {
   ready: boolean;
+  /** Where people find the links and the page. */
   url: string | null;
+  /** The name the user has chosen for it. */
+  name: string | null;
   /** This PC can install new versions of the service. */
   managed: boolean;
   /** What the set-up does right now. */
   setup: string | null;
   jobs: SharingJob[];
+  /** The page with all files is on. `null` when the service is too old for it. */
+  web: boolean | null;
+  /** Why the app leaves the service alone for a while. */
+  trouble: string | null;
+}
+
+/** Whether a name for the address can be taken. */
+export type NameState = "free" | "taken" | "yours" | "invalid" | "full" | "unknown" | "busy" | "away";
+
+/** One sign-in on the page with all files. */
+export interface WebSignIn {
+  id: string;
+  at: number;
+  last: number;
+  /** It can still use the page. */
+  active: boolean;
+  uploads: number;
+  agent: string | null;
+  model: string | null;
+  system: string | null;
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  network: string | null;
+  ip: string | null;
 }
 
 /** A folder of this PC and its backup on a drive. */

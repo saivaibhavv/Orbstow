@@ -3,26 +3,32 @@
 //!     cargo run --release -p td-core --example live_check -- <data folder to copy the sign-in from>
 //!
 //! With `ORBSTOW_SHARE_URL` and `ORBSTOW_SHARE_KEY` it also checks links with a sharing service,
-//! and with `ORBSTOW_FILM` (an AVI or WMV file) a film that is converted for the browser.
+//! or with `--my-service` with the one of the data folder. What it keeps for the user's other PCs is put back afterwards.
+//! With `ORBSTOW_FILM` (an AVI or WMV file) a film that is converted for the browser.
 //!
 //! With `--large` it only stores and reads a file with a part of 1900 MiB, and with `--setup` it only
 //! checks how another PC gets the set-up.
+//!
+//! With `--on-drive <name>` and `--my-service` it checks the page and links in a new folder of a drive that
+//! exists, which needs no new channel. The folder is deleted afterwards. `--links` leaves the page out.
 //!
 //! It works in a temporary data folder with a *copy* of the sign-in. It creates two drives called
 //! "TD-TEST …" and at the end deletes exactly the channels that carry the tags of such drives.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
 use grammers_client::tl;
+use serde_json::{json, Value};
 use td_core::config::AppConfig;
 use td_core::engine::{DriveEngine, DrivePatch, NewDrive};
 use td_core::index::{ChatRef, FilePart, Node};
-use td_core::sharing::LinkSettings;
+use td_core::sharing::{LinkSettings, NameState};
 use td_core::storage::StorageBackend;
 use td_core::telegram::{AccountClient, DriveStorage};
 
@@ -36,6 +42,8 @@ fn copy_sign_in(from: &Path, to: &Path) -> Result<()> {
     cfg.active_drive_id = None;
     cfg.accounts.truncate(1);
     cfg.auto_sync_interval_min = 0;
+    // Drives of the user must not come along on their own.
+    cfg.same_drives = false;
     let id = cfg.accounts.first().context("no account in that folder")?.id.clone();
     let target = to.join("accounts").join(&id);
     fs::create_dir_all(&target)?;
@@ -283,8 +291,20 @@ async fn run(e: &Arc<DriveEngine>, tags: &mut Vec<String>) -> Result<()> {
     );
     if let (Ok(url), Ok(key)) = (std::env::var("ORBSTOW_SHARE_URL"), std::env::var("ORBSTOW_SHARE_KEY")) {
         e.connect_sharing(&url, &key).await?;
+        // A page that is in use already belongs to the user.
+        match e.sharing_status().web {
+            Some(false) => {
+                let r = web_page(e, &c.id, &url, "/Docs").await;
+                if r.is_err() {
+                    e.turn_web_off().await?;
+                }
+                r?;
+            }
+            Some(true) => println!("web page                     not checked: it is in use"),
+            None => println!("web page                     not checked: the service is too old"),
+        }
         let mut links = Vec::new();
-        let r = sharing(e, &c.id, &big, &mut links).await;
+        let r = sharing(e, &c.id, "/Docs", &big, &mut links).await;
         for l in links {
             e.remove_link(&l).await?;
         }
@@ -316,24 +336,111 @@ async fn visit(url: &str, name: &str) -> Result<Vec<u8>> {
         ensure!(t.elapsed() < Duration::from_secs(90), "the link shows {v}");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let file = format!("{url}/f/{}?dl=1", urlencoding::encode(name));
-    Ok(web.get(file).send().await?.error_for_status()?.bytes().await?.to_vec())
+    fetch(&format!("{url}/f/{}?dl=1", urlencoding::encode(name))).await
 }
 
-async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<String>) -> Result<()> {
+/// A file through several connections, as downloaders do. Some networks slow each connection to `workers.dev` down.
+async fn fetch(url: &str) -> Result<Vec<u8>> {
+    const PIECE: usize = MIB;
+    let web = td_core::sharing::http_client()?;
+    let first = web
+        .get(url)
+        .header("range", "bytes=0-0")
+        .send()
+        .await?
+        .error_for_status()?;
+    let size: usize = match first.headers().get("content-range") {
+        Some(h) => h.to_str()?.rsplit('/').next().context("no size")?.parse()?,
+        None => return Ok(first.bytes().await?.to_vec()),
+    };
+    let next = AtomicUsize::new(0);
+    let lanes = (0..12.min(size.div_ceil(PIECE))).map(|_| async {
+        let web = reqwest::Client::builder()
+            .http1_only()
+            .read_timeout(Duration::from_secs(30))
+            .build()?;
+        let mut got = Vec::new();
+        loop {
+            let at = next.fetch_add(PIECE, Relaxed);
+            if at >= size {
+                return Ok::<_, anyhow::Error>(got);
+            }
+            let range = format!("bytes={at}-{}", (at + PIECE).min(size) - 1);
+            let r = web.get(url).header("range", range).send().await?.error_for_status()?;
+            got.push((at, r.bytes().await?));
+        }
+    });
+    let mut all: Vec<_> = futures_util::future::try_join_all(lanes).await?.concat();
+    all.sort_by_key(|p| p.0);
+    Ok(all.into_iter().flat_map(|p| p.1).collect())
+}
+
+/// The service reads with one of four helpers, chosen by the link. Each of them has its own sign-in.
+async fn all_helpers(e: &Arc<DriveEngine>, links: &mut Vec<String>) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let helper = |t: &str| t.bytes().fold(0u32, |n, c| n.wrapping_mul(31).wrapping_add(c.into())) % 4;
+    let (mut seen, t) = ([false; 4], Instant::now());
+    while seen.contains(&false) {
+        ensure!(links.len() < 40, "too many links");
+        let (path, data) = (dir.path().join(format!("{}.txt", links.len())), noise(1000));
+        fs::write(&path, &data)?;
+        let open = LinkSettings {
+            open: true,
+            ..Default::default()
+        };
+        let l = e.share(Some(""), &path.to_string_lossy(), open).await?;
+        links.push(l.token.clone());
+        let n = helper(&l.token) as usize;
+        if std::mem::replace(&mut seen[n], true) {
+            e.remove_link(&l.token).await?;
+            continue;
+        }
+        let file = format!("{}/f/{}.txt", l.url, links.len() - 1);
+        let (since, web) = (Instant::now(), td_core::sharing::http_client()?);
+        loop {
+            let r = web.get(&file).send().await?;
+            if r.status().is_success() {
+                ensure!(r.bytes().await? == data, "the file differs");
+                break;
+            }
+            ensure!(
+                since.elapsed() < Duration::from_secs(40),
+                "helper {n} answers {}",
+                r.status()
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        println!("  helper {n} reads after       {:?}", since.elapsed());
+    }
+    println!("all helpers of the service   {:?}", t.elapsed());
+    Ok(())
+}
+
+async fn sharing(e: &Arc<DriveEngine>, id: &str, dir: &str, big: &[u8], links: &mut Vec<String>) -> Result<()> {
     let open = || LinkSettings {
         open: true,
         ..Default::default()
     };
-    save(e, id, "/Docs/note.txt", b"first".to_vec()).await?;
+    if std::env::var("ORBSTOW_HOLD").is_ok() {
+        // A file of this PC, because other PCs of the user do not touch its link.
+        let here = tempfile::tempdir()?;
+        let path = here.path().join("big.bin");
+        fs::write(&path, big)?;
+        let b = e.share(Some(""), &path.to_string_lossy(), open()).await?;
+        links.push(b.token.clone());
+        println!("link of this PC: {}", b.url);
+        return hold(&b.url, big.len()).await;
+    }
+    all_helpers(e, links).await?;
+    save(e, id, &format!("{dir}/note.txt"), b"first".to_vec()).await?;
     let t = Instant::now();
-    let l = e.share(Some(id), "/Docs/note.txt", open()).await?;
+    let l = e.share(Some(id), &format!("{dir}/note.txt"), open()).await?;
     links.push(l.token.clone());
     println!("make a link                  {:?}", t.elapsed());
     ensure!(visit(&l.url, "note.txt").await? == b"first");
     println!("a visitor has the file after {:?}", t.elapsed());
 
-    save(e, id, "/Docs/note.txt", b"second".to_vec()).await?;
+    save(e, id, &format!("{dir}/note.txt"), b"second".to_vec()).await?;
     let t = Instant::now();
     while visit(&l.url, "note.txt").await? != b"second" {
         ensure!(t.elapsed() < Duration::from_secs(90), "the link still has the old file");
@@ -341,19 +448,24 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<Str
     }
     println!("a changed file               {:?}", t.elapsed());
     let t = Instant::now();
-    e.rename_path(Some(id), "/Docs/note.txt", "/Docs/Nötiz 2.txt").await?;
+    e.rename_path(Some(id), &format!("{dir}/note.txt"), &format!("{dir}/Nötiz 2.txt"))
+        .await?;
     ensure!(visit(&l.url, "Nötiz 2.txt").await? == b"second");
     println!("a renamed file               {:?}", t.elapsed());
 
-    let b = e.share(Some(id), "/Docs/big.bin", open()).await?;
+    let b = e.share(Some(id), &format!("{dir}/big.bin"), open()).await?;
     links.push(b.token.clone());
+    if !dir.starts_with("/Docs") {
+        hold(&b.url, big.len()).await?;
+    }
     let t = Instant::now();
     let got = visit(&b.url, "big.bin").await?;
     ensure!(got == big, "the shared file differs");
-    println!("80 MiB through a link        {}", rate(got.len(), t.elapsed()));
+    println!("a large file through a link  {}", rate(got.len(), t.elapsed()));
 
     let t = Instant::now();
-    e.share(Some(id), "/Docs/big.bin", LinkSettings::default()).await?;
+    e.share(Some(id), &format!("{dir}/big.bin"), LinkSettings::default())
+        .await?;
     ensure!(
         td_core::sharing::http_client()?
             .get(format!("{}/f/big.bin", b.url))
@@ -369,7 +481,7 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<Str
     if let Ok(film) = std::env::var("ORBSTOW_FILM") {
         let (name, data) = (Path::new(&film).file_name().context("no name")?, fs::read(&film)?);
         let name = name.to_string_lossy();
-        let path = format!("/Docs/{name}");
+        let path = format!("{dir}/{name}");
         save(e, id, &path, data.clone()).await?;
         let playable = LinkSettings {
             playable: Some(true),
@@ -401,6 +513,11 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<Str
         }
     }
 
+    // A drive of the user stays as it is.
+    if !dir.starts_with("/Docs") {
+        return Ok(());
+    }
+
     // An encrypted drive.
     let secret = DrivePatch {
         encryption_enabled: Some(true),
@@ -408,14 +525,283 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, big: &[u8], links: &mut Vec<Str
         ..Default::default()
     };
     e.update_drive(id, secret).await?;
-    save(e, id, "/Docs/secret.bin", big[..3 * MIB].to_vec()).await?;
-    ensure!(e.share(Some(id), "/Docs/secret.bin", open()).await.is_err());
+    save(e, id, &format!("{dir}/secret.bin"), big[..3 * MIB].to_vec()).await?;
+    ensure!(e.share(Some(id), &format!("{dir}/secret.bin"), open()).await.is_err());
     let plain = LinkSettings { plain: true, ..open() };
     let t = Instant::now();
-    let s = e.share(Some(id), "/Docs/secret.bin", plain).await?;
+    let s = e.share(Some(id), &format!("{dir}/secret.bin"), plain).await?;
     links.push(s.token.clone());
     ensure!(visit(&s.url, "secret.bin").await? == big[..3 * MIB]);
     println!("an encrypted file, readable  {:?}", t.elapsed());
+    Ok(())
+}
+
+/// The page with all files, used as somebody at another computer does.
+struct Browser {
+    web: reqwest::Client,
+    at: String,
+    drive: String,
+    cookie: String,
+}
+
+impl Browser {
+    async fn ask(&self, method: &str, path: &str, body: Option<Vec<u8>>, ticket: &str) -> Result<reqwest::Response> {
+        let mut r = self
+            .web
+            .request(method.parse()?, format!("{}/web/{path}", self.at))
+            .header("origin", &self.at)
+            .header("cookie", &self.cookie)
+            .header("x-ticket", ticket);
+        if let Some(b) = body {
+            r = r.body(b);
+        }
+        Ok(r.send().await?)
+    }
+
+    async fn json(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        let body = (!body.is_null()).then(|| body.to_string().into_bytes());
+        let r = self.ask(method, path, body, "").await?;
+        let (status, text) = (r.status(), r.text().await?);
+        ensure!(status.is_success(), "{path} answers {status}: {text}");
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Waits until a folder shows `name`, and returns what the page knows about it.
+    async fn wait_for(&self, folder: &str, name: &str) -> Result<Value> {
+        let t = Instant::now();
+        let path = format!("d/{}/list?p={}", self.drive, urlencoding::encode(folder));
+        loop {
+            let r = self.ask("GET", &path, None, "").await?;
+            let status = r.status();
+            let v: Value = serde_json::from_str(&r.text().await?).unwrap_or_default();
+            let all = v["entries"].as_array().cloned().unwrap_or_default();
+            if let Some(e) = all.into_iter().find(|e| e["name"] == name && e["closed"].is_null()) {
+                return Ok(e);
+            }
+            ensure!(
+                t.elapsed() < Duration::from_secs(120),
+                "the page answers {status} and shows {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    async fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let path: Vec<_> = path.split('/').skip(1).map(urlencoding::encode).collect();
+        let r = self
+            .ask("GET", &format!("d/{}/f/{}", self.drive, path.join("/")), None, "")
+            .await?;
+        Ok(r.error_for_status()?.bytes().await?.to_vec())
+    }
+
+    async fn upload(&self, drive: &str, path: &str, data: &[u8]) -> Result<()> {
+        let wish = json!({ "drive": drive, "path": path, "size": data.len(), "mtime": 1_690_000_000_000_i64 });
+        let t = self.json("POST", "up", wish).await?;
+        let (ticket, piece) = (t["ticket"].as_str().context("no ticket")?, t["piece"].as_u64());
+        let piece = piece.context("no piece size")? as usize;
+        for (i, part) in data.chunks(piece).enumerate() {
+            // As the page does: a piece that got lost is sent again.
+            let mut tries = 0;
+            loop {
+                let path = format!("up/0/{}", i * piece);
+                let why = match self.ask("PUT", &path, Some(part.to_vec()), ticket).await {
+                    Ok(r) if r.status().is_success() => break,
+                    Ok(r) => format!("{} {}", r.status(), r.text().await?),
+                    Err(e) => format!("{e:#}"),
+                };
+                tries += 1;
+                println!("  a piece again              {why}");
+                ensure!(tries < 4, "a piece does not arrive");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+        self.json("POST", "up/part", json!({ "ticket": ticket, "n": 0 }))
+            .await?;
+        self.json("POST", "up/end", json!({ "ticket": ticket })).await?;
+        Ok(())
+    }
+}
+
+/// How many bots are in the channels of the test drive.
+async fn bots_in(e: &DriveEngine, rooms: &[ChatRef]) -> Result<usize> {
+    let account = e.config().accounts[0].id.clone();
+    let client = e.accounts().get(&account).context("signed out")?;
+    let mut n = 0;
+    for c in rooms {
+        let channel = tl::types::InputChannel {
+            channel_id: c.id.parse()?,
+            access_hash: c.access_hash.context("no access")?,
+        };
+        let req = tl::functions::channels::GetParticipants {
+            channel: channel.into(),
+            filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsBots,
+            offset: 0,
+            limit: 10,
+            hash: 0,
+        };
+        if let tl::enums::channels::ChannelParticipants::Participants(p) = client.raw().invoke(&req).await? {
+            n += p.participants.len();
+        }
+    }
+    Ok(n)
+}
+
+/// This run has turned the page on, and not the user.
+static OUR_PAGE: AtomicBool = AtomicBool::new(false);
+
+/// Everything after this goes through a name, as with a user who has taken one.
+async fn named(e: &Arc<DriveEngine>, url: &str) -> Result<String> {
+    let name = format!("td-test-{}", std::process::id());
+    let t = Instant::now();
+    ensure!(e.check_name(&name).await? == NameState::Free, "the name is not free");
+    let works = e.take_name(&name).await?;
+    println!("a name, works: {works}          {:?}", t.elapsed());
+    ensure!(e.check_name(&name).await? == NameState::Yours);
+    let named = e.sharing_status().url.context("no address")?;
+    ensure!(named != url && named.contains(&name));
+    let web = td_core::sharing::http_client()?;
+    for path in ["api/state", "login", "name-check"] {
+        let status = web.get(format!("{named}/{path}")).send().await?.status().as_u16();
+        ensure!(
+            status == if path == "name-check" { 204 } else { 404 },
+            "{path} answers {status}"
+        );
+    }
+    let t = Instant::now();
+    for _ in 0..10 {
+        web.get(format!("{named}/"))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+    }
+    let through = t.elapsed() / 10;
+    let t = Instant::now();
+    for _ in 0..10 {
+        web.get(format!("{url}/"))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+    }
+    println!("the page by name / without   {through:?} / {:?}", t.elapsed() / 10);
+    Ok(named)
+}
+
+async fn web_page(e: &Arc<DriveEngine>, id: &str, url: &str, dir: &str) -> Result<()> {
+    let rt = e.runtime(Some(id)).await?;
+    let tag = rt.profile().marker_tag;
+    let rooms: Vec<ChatRef> = {
+        let idx = rt.index.read().await;
+        let m = idx.meta();
+        m.home
+            .iter()
+            .chain(m.folders.values().map(|f| &f.chat))
+            .cloned()
+            .collect()
+    };
+    save(e, id, &format!("{dir}/for the page.bin"), noise(5 * MIB + 3)).await?;
+    let password = uuid::Uuid::new_v4().to_string();
+    let t = Instant::now();
+    OUR_PAGE.store(true, Relaxed);
+    e.set_web_password(&password).await?;
+    let mut b = Browser {
+        web: td_core::sharing::http_client()?,
+        at: url.trim_end_matches('/').to_string(),
+        drive: urlencoding::encode(&tag).into_owned(),
+        cookie: String::new(),
+    };
+    let wrong = json!({ "password": "not this one", "keep": false }).to_string();
+    b.ask("POST", "in", Some(wrong.into_bytes()), "").await?;
+    ensure!(b.ask("GET", "live", None, "").await?.status() == 401);
+    let right = json!({ "password": password, "keep": false }).to_string();
+    let r = b.ask("POST", "in", Some(right.into_bytes()), "").await?;
+    let set = r.headers().get_all("set-cookie").iter();
+    let all: Vec<&str> = set.filter_map(|c| c.to_str().ok()?.split(';').next()).collect();
+    b.cookie = all.join("; ");
+    let status = r.status();
+    ensure!(!b.cookie.is_empty(), "signing in: {status} {}", r.text().await?);
+
+    b.wait_for(dir, "for the page.bin").await?;
+    println!("the page shows the drive     {:?}", t.elapsed());
+    let n = bots_in(e, &rooms).await?;
+    ensure!(n == rooms.len(), "the bot is in {n} of {} channels", rooms.len());
+    ensure!(
+        b.read(&format!("{dir}/for the page.bin")).await? == noise(5 * MIB + 3),
+        "the page sends a different file"
+    );
+
+    let sent = noise(9 * MIB + 17);
+    let t = Instant::now();
+    b.upload(&tag, &format!("{dir}/Aus dem Büro.bin"), &sent).await?;
+    println!("9 MiB through the page       {}", rate(sent.len(), t.elapsed()));
+    ensure!(
+        b.read(&format!("{dir}/Aus dem Büro.bin")).await? == sent,
+        "the upload differs"
+    );
+    let wait = |path: String, there: bool| async move {
+        let t = Instant::now();
+        let (folder, _) = path.rsplit_once('/').context("no folder")?;
+        loop {
+            let all = e.list_folder(Some(id), folder).await.unwrap_or_default();
+            if all.iter().any(|n| n.path == path) == there {
+                return Ok::<_, anyhow::Error>(());
+            }
+            ensure!(t.elapsed() < Duration::from_secs(120), "{path} on the drive");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    wait(format!("{dir}/Aus dem Büro.bin"), true).await?;
+    println!("it is on the drive after     {:?}", t.elapsed());
+    let list = e.list_folder(Some(id), dir).await?;
+    let got = list
+        .iter()
+        .find(|n| n.path == format!("{dir}/Aus dem Büro.bin"))
+        .context("gone")?;
+    ensure!(got.size == sent.len() as u64, "the drive has {} bytes", got.size);
+    // Read as Windows does, straight from Telegram with the account of the user.
+    let letter = rt.profile().letter;
+    e.mount(id).await?;
+    let file = PathBuf::from(format!("{letter}:{}\\Aus dem Büro.bin", dir.replace('/', "\\")));
+    let got = blocking(move || fs::read(file)).await?;
+    e.unmount(id).await?;
+    ensure!(got == sent, "the drive has a different file");
+
+    // On a test drive this is a top folder, which has to get a channel.
+    let new = match dir {
+        "/Docs" => "/From the page".to_string(),
+        _ => format!("{dir}/From the page"),
+    };
+    let (a, c) = (format!("{new}/a.txt"), format!("{new}/b.txt"));
+    // A new folder gets its own channel on the PC. What was sent before goes there too.
+    b.upload(&tag, &a, b"new folder").await?;
+    wait(a.clone(), true).await?;
+    let t = Instant::now();
+    let wish = json!([{ "do": "move", "from": a, "to": c }]);
+    b.json("POST", &format!("d/{}/do", b.drive), wish).await?;
+    wait(c.clone(), true).await?;
+    println!("renamed on the page          {:?}", t.elapsed());
+    b.wait_for(&new, "b.txt").await?;
+    ensure!(b.read(&c).await? == b"new folder");
+
+    let t = Instant::now();
+    save(e, id, &format!("{dir}/live.txt"), b"live".to_vec()).await?;
+    b.wait_for(dir, "live.txt").await?;
+    println!("a new file is on the page    {:?}", t.elapsed());
+
+    e.turn_web_off().await?;
+    ensure!(b.ask("GET", "live", None, "").await?.status() == 401);
+    let t = Instant::now();
+    while bots_in(e, &rooms).await? > 0 {
+        ensure!(
+            t.elapsed() < Duration::from_secs(120),
+            "the bot is still in the channels"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    println!("off, and the bot is out      {:?}", t.elapsed());
     Ok(())
 }
 
@@ -484,9 +870,10 @@ async fn pc_file(e: &Arc<DriveEngine>, links: &mut Vec<String>) -> Result<()> {
     links.push(l.token.clone());
     let web = td_core::sharing::http_client()?;
     loop {
-        let r = web.get(format!("{}/f/from%20this%20pc.bin?dl=1", l.url)).send().await?;
+        let file = format!("{}/f/from%20this%20pc.bin?dl=1", l.url);
+        let r = web.get(&file).header("range", "bytes=0-0").send().await?;
         if r.status().is_success() {
-            ensure!(r.bytes().await? == data, "the shared file of this PC differs");
+            ensure!(fetch(&file).await? == data, "the shared file of this PC differs");
             break;
         }
         ensure!(t.elapsed() < Duration::from_secs(120), "the file never arrived");
@@ -509,7 +896,9 @@ async fn code_from_the_chat(e: &Arc<DriveEngine>) -> Result<()> {
     let url = e.sharing_status().url.context("no service")?;
     let web = td_core::sharing::http_client()?;
     let key = std::env::var("ORBSTOW_SHARE_KEY")?;
-    let state = web.get(format!("{url}/api/state")).bearer_auth(key).send().await?;
+    // Names lead visitors to the service, and not the PCs.
+    let service = std::env::var("ORBSTOW_SHARE_URL")?;
+    let state = web.get(format!("{service}/api/state")).bearer_auth(key).send().await?;
     let state: serde_json::Value = serde_json::from_str(&state.text().await?)?;
     let bot = state["bot"].as_str().context("the service has no bot")?;
     let t = Instant::now();
@@ -574,6 +963,211 @@ async fn other_pcs(e: &Arc<DriveEngine>, from: &Path) -> Result<()> {
         .await?;
     code_from_the_chat(e).await?;
     setup_after_a_plain_sign_in(from).await
+}
+
+/// Only the page with all files.
+async fn only_the_page(e: &Arc<DriveEngine>, tags: &mut Vec<String>) -> Result<()> {
+    let var = |n: &str| std::env::var(n).with_context(|| format!("set {n}"));
+    let url = var("ORBSTOW_SHARE_URL")?;
+    e.accounts().all().first().context("signed out")?.1.me().await?;
+    let d = e
+        .create_drive(NewDrive {
+            label: "TD-TEST Page".into(),
+            letter: "Y".into(),
+            ..Default::default()
+        })
+        .await?;
+    tags.push(d.marker_tag.clone());
+    e.create_folder(Some(&d.id), "/Docs").await?;
+    e.connect_sharing(&url, &var("ORBSTOW_SHARE_KEY")?).await?;
+    ensure!(e.sharing_status().web == Some(false), "the page is in use");
+    let r = web_page(e, &d.id, &url, "/Docs").await;
+    e.turn_web_off().await?;
+    r
+}
+
+/// What the drive has outside of `dir`, with the messages that hold it.
+async fn others(e: &DriveEngine, id: &str, dir: &str) -> Result<Vec<(String, u64, i64, Vec<String>)>> {
+    let rt = e.runtime(Some(id)).await?;
+    let idx = rt.index.read().await;
+    let ours = |p: &str| p == dir || p.starts_with(&format!("{dir}/"));
+    let all = idx
+        .iter()
+        .filter(|n| !ours(&n.path) && !n.trashed_from.as_deref().is_some_and(ours));
+    let line = |n: &Node| {
+        let parts = n.parts.iter().map(|p| format!("{:?}", p.tag())).collect();
+        (n.path.clone(), n.size, n.mtime, parts)
+    };
+    Ok(all.map(line).collect())
+}
+
+/// Deletes a folder of this test, and what the Trash has of it.
+async fn remove_for_good(e: &DriveEngine, id: &str, dir: &str) -> Result<()> {
+    let rt = e.runtime(Some(id)).await?;
+    if rt.index.read().await.get(dir).is_some() {
+        e.delete_path(Some(id), dir).await?;
+    }
+    let gone: Vec<String> = {
+        let idx = rt.index.read().await;
+        let ours = |f: &str| f == dir || f.starts_with(&format!("{dir}/"));
+        idx.iter()
+            .filter(|n| n.trashed_from.as_deref().is_some_and(ours))
+            .map(|n| n.path.clone())
+            .collect()
+    };
+    for p in &gone {
+        if rt.index.read().await.get(p).is_some() {
+            e.delete_path(Some(id), p).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Page and links on a drive that the user has, in a folder of their own. Needs no new channel.
+/// Nothing else there is changed, and the drive is never removed.
+async fn on_drive(e: &Arc<DriveEngine>, from: &Path, label: &str) -> Result<()> {
+    let var = |n: &str| std::env::var(n).with_context(|| format!("set {n}"));
+    let (url, key) = (var("ORBSTOW_SHARE_URL")?, var("ORBSTOW_SHARE_KEY")?);
+    let real = AppConfig::load(&from.join("config.json"))?.drives;
+    let real = real.into_iter().find(|d| d.label == label).context("no such drive")?;
+    ensure!(!real.encryption_enabled, "the drive is encrypted");
+    e.accounts().all().first().context("signed out")?.1.me().await?;
+    let used = td_core::mount::used_letters();
+    let letter = ('N'..='Z').rev().map(String::from).find(|l| !used.contains(l));
+    let n = NewDrive {
+        label: real.label.clone(),
+        color: real.color.clone(),
+        letter: letter.context("no free letter")?,
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let d = e.restore_drive(&real.marker_tag, n).await?;
+    println!("the drive is here            {:?}", t.elapsed());
+    let rt = e.runtime(Some(&d.id)).await?;
+    let top = {
+        let idx = rt.index.read().await;
+        let all = idx.meta().folders.values().filter(|f| !f.detached);
+        let there = all.map(|f| f.path.clone()).find(|p| idx.get(p).is_some());
+        there
+    };
+    println!("in a folder with a channel   {}", top.is_some());
+    let top = top.unwrap_or_default();
+    // What a run left that was broken off.
+    let old: Vec<String> = {
+        let idx = rt.index.read().await;
+        let ours = |n: &Node| {
+            let number = n.name().strip_prefix("Orbstow test ").map(str::to_string);
+            n.is_dir() && number.is_some_and(|r| r.parse::<u32>().is_ok())
+        };
+        let all = idx.list(if top.is_empty() { "/" } else { &top });
+        all.into_iter().filter(ours).map(|n| n.path).collect()
+    };
+    for p in old {
+        println!("removing what an earlier run left");
+        remove_for_good(e, &d.id, &p).await?;
+    }
+    let dir = format!("{top}/Orbstow test {}", std::process::id());
+    let before = others(e, &d.id, &dir).await?;
+    println!("files and folders there      {}", before.len());
+    let r = on_drive_in(e, &d.id, &dir, &url, &key).await;
+    if let Err(e) = &r {
+        println!("FAILED: {e:#}");
+    }
+
+    if OUR_PAGE.load(Relaxed) && e.sharing_status().web == Some(true) {
+        e.turn_web_off().await?;
+        // The bot leaves the channels, which only this engine knows to do.
+        tokio::time::sleep(Duration::from_secs(40)).await;
+    }
+    remove_for_good(e, &d.id, &dir).await?;
+    rt.sync_index().await?;
+    let after = others(e, &d.id, &dir).await?;
+    let lost = before.iter().filter(|x| !after.contains(x)).count();
+    let new = after.iter().filter(|x| !before.contains(x)).count();
+    println!("other files: {lost} changed or gone, {new} new");
+    let t = Instant::now();
+    while !rt.nothing_to_delete()? {
+        rt.collect_garbage().await?;
+        if t.elapsed() > Duration::from_secs(150) {
+            println!("NOTE: some messages of the test are deleted later by the app");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    rt.sync_index().await?;
+    ensure!(lost == 0, "other files of the drive have changed");
+    r
+}
+
+/// Waits until a large file is there, and measures it.
+async fn hold(url: &str, size: usize) -> Result<()> {
+    let web = td_core::sharing::http_client()?;
+    let file = format!("{url}/f/big.bin?dl=1");
+    let t = Instant::now();
+    let mut last = String::new();
+    loop {
+        let status = web.get(&file).header("range", "bytes=0-9").send().await?.status();
+        if status == 206 {
+            break;
+        }
+        let info = web.get(format!("{url}/info")).send().await?.text().await?;
+        let now = format!("{status} {info}");
+        if now != last {
+            println!(
+                "  after {:.1?}: {}",
+                t.elapsed(),
+                now.chars().take(300).collect::<String>()
+            );
+            last = now;
+        }
+        ensure!(t.elapsed() < Duration::from_secs(120), "the link does not open");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    println!("a large file by link         {:?}", t.elapsed());
+    // For a look at it from outside.
+    if let Ok(s) = std::env::var("ORBSTOW_HOLD") {
+        println!("for {s} s: {url}");
+        tokio::time::sleep(Duration::from_secs(s.parse()?)).await;
+    }
+    let t = Instant::now();
+    let got = fetch(&file).await?;
+    ensure!(got.len() == size, "the file is not complete");
+    println!("through 12 connections       {}", rate(size, t.elapsed()));
+    Ok(())
+}
+
+async fn on_drive_in(e: &Arc<DriveEngine>, id: &str, dir: &str, url: &str, key: &str) -> Result<()> {
+    e.create_folder(Some(id), dir).await?;
+    let big = noise(20 * MIB + 7);
+    let t = Instant::now();
+    save(e, id, &format!("{dir}/big.bin"), big.clone()).await?;
+    println!("upload of 20 MiB             {}", rate(big.len(), t.elapsed()));
+    e.connect_sharing(url, key).await?;
+    let with_name = std::env::args().any(|a| a == "--name") && e.sharing_status().name.is_none();
+    let mut links = Vec::new();
+    let r = async {
+        let url = match with_name {
+            true => named(e, url).await?,
+            false => url.to_string(),
+        };
+        match e.sharing_status().web {
+            _ if std::env::args().any(|a| a == "--links") => {}
+            Some(false) => web_page(e, id, &url, dir).await?,
+            on => println!("web page                     not checked: {on:?}"),
+        }
+        sharing(e, id, dir, &big, &mut links).await
+    }
+    .await;
+    for l in links {
+        e.remove_link(&l).await?;
+    }
+    if with_name {
+        let name = e.sharing_status().url.unwrap_or_default();
+        e.give_up_name().await?;
+        let status = td_core::sharing::http_client()?.get(&name).send().await?.status();
+        println!("the name is given up         it answers {status}");
+    }
+    r
 }
 
 /// A file with a part of the largest size. Takes a while: 2 GB up and down.
@@ -670,18 +1264,105 @@ async fn delete_test_channels(client: &AccountClient, storage: &DriveStorage, ta
     Ok(())
 }
 
+/// The set-up that the sharing service keeps. The tests must not leave anything of theirs in it.
+struct KeptSetUp {
+    url: String,
+    key: String,
+    before: Option<String>,
+}
+
+impl KeptSetUp {
+    async fn read(url: &str, key: &str) -> Result<Option<String>> {
+        let web = td_core::sharing::http_client()?;
+        let r = web.get(format!("{url}/api/owner")).bearer_auth(key).send().await?;
+        ensure!(r.status().is_success(), "the service answers {}", r.status());
+        let v: Value = serde_json::from_slice(&r.bytes().await?)?;
+        Ok(v["setup"].as_str().map(String::from))
+    }
+
+    async fn remember(url: String, key: String) -> Result<Self> {
+        let before = Self::read(&url, &key).await?;
+        println!("the service keeps a set-up   {}", before.is_some());
+        Ok(Self { url, key, before })
+    }
+
+    async fn put_back(&self, chat: i64) -> Result<()> {
+        if Self::read(&self.url, &self.key).await? == self.before {
+            println!("the kept set-up is unchanged");
+            return Ok(());
+        }
+        let web = td_core::sharing::http_client()?;
+        let Some(setup) = &self.before else {
+            // This also closes links, so only when there are none.
+            let state = web.get(format!("{}/api/state", self.url)).bearer_auth(&self.key);
+            let state: Value = serde_json::from_slice(&state.send().await?.bytes().await?)?;
+            if state["links"].as_array().is_none_or(|l| !l.is_empty()) || state["web"]["on"] == true {
+                println!("NOTE: the service had no set-up before and has one of this test now");
+                return Ok(());
+            }
+            let gone = web.delete(format!("{}/api/owner", self.url)).bearer_auth(&self.key);
+            ensure!(gone.send().await?.status().is_success(), "the set-up was not removed");
+            println!("the set-up of this test was removed");
+            return Ok(());
+        };
+        let body = json!({ "chat": chat, "setup": setup });
+        let put = web.put(format!("{}/api/owner", self.url)).bearer_auth(&self.key);
+        ensure!(
+            put.json(&body).send().await?.status().is_success(),
+            "the set-up was not put back"
+        );
+        ensure!(Self::read(&self.url, &self.key).await? == self.before);
+        println!("the kept set-up was put back");
+        Ok(())
+    }
+}
+
+/// Address and key of the service that the app in this folder uses. They stay in this process.
+fn use_service_of(from: &Path) -> Result<()> {
+    let raw = td_core::secrets::read_secret(&from.join("sharing.dat"))?.context("no service in that folder")?;
+    let v: Value = serde_json::from_slice(&raw)?;
+    for (name, part) in [("ORBSTOW_SHARE_URL", "url"), ("ORBSTOW_SHARE_KEY", "key")] {
+        std::env::set_var(name, v["access"][part].as_str().context("not connected")?);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `RUST_LOG=td_core=debug` shows what the engine has to say.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let from: PathBuf = std::env::args_os()
         .nth(1)
         .context("name the data folder to copy the sign-in from")?
         .into();
+    if std::env::args().any(|a| a == "--my-service") {
+        use_service_of(&from)?;
+    }
+    let kept = match (std::env::var("ORBSTOW_SHARE_URL"), std::env::var("ORBSTOW_SHARE_KEY")) {
+        (Ok(url), Ok(key)) => Some(KeptSetUp::remember(url, key).await?),
+        _ => None,
+    };
     let tmp = tempfile::tempdir()?;
     copy_sign_in(&from, tmp.path())?;
     let e = DriveEngine::open(tmp.path().into(), false).await?;
-    // Never the channel with the real copies, nor its note about the real service.
-    e.use_test_channel(SHARED);
+    let on: Option<String> = std::env::args().skip_while(|a| a != "--on-drive").nth(1);
+    if on.is_none() {
+        // Never the channel with the real copies, nor its note about the real service.
+        e.use_test_channel(SHARED);
+    }
     e.start();
+    if let Some(label) = on {
+        let r = on_drive(&e, &from, &label).await;
+        let chat = e.config().accounts[0].user_id;
+        // Without removing the drive: that would also change the chats on Telegram.
+        e.shutdown().await;
+        if let Some(k) = kept {
+            k.put_back(chat).await?;
+        }
+        return r;
+    }
     // `--clean <tag>…` only deletes what other tests of the app left behind.
     let mut tags: Vec<String> = std::env::args().skip_while(|a| a != "--clean").skip(1).collect();
     ensure!(
@@ -690,6 +1371,7 @@ async fn main() -> Result<()> {
     );
     let result = match tags.is_empty() {
         true if std::env::args().any(|a| a == "--large") => largest_part(&e, &mut tags).await,
+        true if std::env::args().any(|a| a == "--page") => only_the_page(&e, &mut tags).await,
         true if std::env::args().any(|a| a == "--setup") => other_pcs(&e, &from).await,
         true => run(&e, &mut tags).await,
         false => Ok(()),
@@ -705,6 +1387,10 @@ async fn main() -> Result<()> {
         e.remove_drive(&d.id, true).await?; // also removes the Telegram folder
     }
     delete_test_channels(&client, &storage, &tags).await?;
+    let chat = e.config().accounts[0].user_id;
     e.shutdown().await;
+    if let Some(k) = kept {
+        k.put_back(chat).await?;
+    }
     result
 }

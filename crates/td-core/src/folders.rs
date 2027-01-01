@@ -79,7 +79,7 @@ fn lost_message(lost: usize, saved: usize) -> String {
     }
 }
 
-fn is_top_level(path: &str) -> bool {
+pub(crate) fn is_top_level(path: &str) -> bool {
     let n = norm_path(path);
     n != "/" && parent_of(&n) == "/"
 }

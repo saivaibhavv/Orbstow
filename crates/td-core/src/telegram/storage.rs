@@ -507,7 +507,7 @@ impl DriveStorage {
         let turn = self.pool.next.fetch_add(1, Ordering::Relaxed) % all.len();
         all.rotate_left(turn);
         all.into_iter()
-            .min_by_key(|(_, c)| (c.is_signed_out(), c.flood_wait().remaining_seconds()))
+            .min_by_key(|(_, c)| (c.is_signed_out(), c.channel_wait(), c.flood_wait().remaining_seconds()))
             .ok_or_else(|| TdError::AuthRequired("Sign in with your Telegram account first".into()))
     }
 

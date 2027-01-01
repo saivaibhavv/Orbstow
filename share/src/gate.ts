@@ -2,6 +2,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { checkPassword, hashPassword, same, sign, sum, typeOf } from "./http";
 import type { Facts, Item, LinkInput, LinkState, Part, Progress, Shown, Visit } from "./types";
+import { forgetTries, forgive, nameless, TRIES_TABLE, tryOnce } from "./tries";
 import { newId } from "./visitors";
 
 const DAY = 86_400_000;
@@ -11,8 +12,6 @@ const PAIR_MS = 10 * 60_000;
 const CODE_MS = 10 * 60_000;
 const CODE_TRIES = 5;
 const CODES = { hour: 3, day: 10 };
-const TRIES = 8;
-const TRIES_MS = 15 * 60_000;
 /** Open pages of one link that are told about changes. Others see them after a refresh. */
 const WATCHERS = 2_000;
 /** Visits that are kept for a link, for how long, and what one of them can note. */
@@ -51,7 +50,7 @@ export type Access = { items: Item[]; name: string; limited: boolean } | { refus
 const today = (now: number) => new Date(now).toISOString().slice(0, 10);
 
 /** A short name for a text, for everything that is not about security. */
-function short(text: string): string {
+export function short(text: string): string {
   let [a, b] = [0xdeadbeef, 0x41c6ce57];
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
@@ -61,11 +60,16 @@ function short(text: string): string {
   return ((b >>> 0) * 2 ** 20 + (a >>> 12)).toString(36);
 }
 
+/** The mark of connections from PCs. No link has such a short one. */
+const PC = "pc";
+
 export class Gate extends DurableObject<Env> {
   sql = this.ctx.storage.sql;
   /** Only in memory: the app reports again in a moment. */
   #progress = new Map<string, Progress & { at: number }>();
   #hinted = new Map<string, number>();
+  /** What the PCs hear in a moment. */
+  #news = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -80,7 +84,7 @@ export class Gate extends DurableObject<Env> {
         token TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, parts TEXT NOT NULL, origin TEXT NOT NULL, playable TEXT,
         PRIMARY KEY (token, path)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS days (token TEXT NOT NULL, day TEXT NOT NULL, opens INTEGER NOT NULL, PRIMARY KEY (token, day)) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS tries (token TEXT NOT NULL, who TEXT NOT NULL, count INTEGER NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (token, who)) WITHOUT ROWID;
+      ${TRIES_TABLE}
       CREATE TABLE IF NOT EXISTS pairs (room TEXT PRIMARY KEY, offer TEXT NOT NULL, answer TEXT, until INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS visits (
         id TEXT PRIMARY KEY, token TEXT NOT NULL, device TEXT NOT NULL, at INTEGER NOT NULL, last INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
@@ -166,18 +170,20 @@ export class Gate extends DurableObject<Env> {
       this.sql.exec("DELETE FROM tries WHERE token = ?", token);
     });
     this.#tell(token);
+    this.#call("links");
   }
 
   remove(token: string): void {
     this.sql.exec("DELETE FROM seen WHERE visit IN (SELECT id FROM visits WHERE token = ?)", token);
     for (const t of ["links", "items", "days", "tries", "visits"]) this.sql.exec(`DELETE FROM ${t} WHERE token = ?`, token);
     this.#tell(token);
+    this.#call("links");
   }
 
   /** Once a day. Ended links stay in the app's list until the app removes the copies on Telegram. */
   clean(): void {
     this.sql.exec("DELETE FROM days WHERE day < ?", today(Date.now() - 90 * DAY));
-    this.sql.exec("DELETE FROM tries WHERE since < ?", Date.now() - TRIES_MS);
+    forgetTries(this.sql);
     this.sql.exec("DELETE FROM pairs WHERE until < ?", Date.now());
     this.sql.exec("DELETE FROM visits WHERE at < ?", Date.now() - VISITS_MS);
     this.sql.exec("DELETE FROM visits WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY token ORDER BY at DESC) AS n FROM visits) WHERE n > ?)", VISITS);
@@ -210,6 +216,7 @@ export class Gate extends DurableObject<Env> {
   #begin(token: string, who: Who): string {
     const [id, now] = [newId(), Date.now()];
     this.sql.exec("INSERT INTO visits VALUES (?, ?, ?, ?, ?, 0, ?)", id, token, who.device, now, now, JSON.stringify(who.facts));
+    this.#call("visits");
     return id;
   }
 
@@ -217,6 +224,7 @@ export class Gate extends DurableObject<Env> {
     const now = Date.now();
     this.sql.exec(`INSERT INTO seen VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET ${what} = ${what} + 1, at = ?5`, visit, path, what === "opened" ? 1 : 0, what === "downloads" ? 1 : 0, now);
     this.sql.exec("UPDATE visits SET last = ? WHERE id = ?", now, visit);
+    this.#call("visits");
   }
 
   // ── Messages between two PCs of the user ──────────────────────────────────
@@ -232,7 +240,9 @@ export class Gate extends DurableObject<Env> {
   }
 
   answer(room: string, answer: string): boolean {
-    return this.sql.exec("UPDATE pairs SET answer = ? WHERE room = ? AND until > ?", answer, room, Date.now()).rowsWritten > 0;
+    const there = this.sql.exec("UPDATE pairs SET answer = ? WHERE room = ? AND until > ?", answer, room, Date.now()).rowsWritten > 0;
+    if (there) this.#call("pair");
+    return there;
   }
 
   endPair(room: string): void {
@@ -263,6 +273,21 @@ export class Gate extends DurableObject<Env> {
     this.sql.exec("UPDATE links SET open = 0");
     this.sql.exec("DELETE FROM items");
     for (const { token } of open) this.#tell(token);
+  }
+
+  /** The user's name in the address, if they have taken one. All PCs show it. */
+  ownName(): string | null {
+    return this.ctx.storage.kv.get<string>("name") ?? null;
+  }
+
+  setOwnName(name: string | null): void {
+    if (name === null) this.ctx.storage.kv.delete("name");
+    else this.ctx.storage.kv.put("name", name);
+    this.#call("links");
+  }
+
+  ownerChat(): number | null {
+    return this.sql.exec<{ chat: number }>("SELECT chat FROM owner").toArray()[0]?.chat ?? null;
   }
 
   setup(): string | null {
@@ -297,9 +322,10 @@ export class Gate extends DurableObject<Env> {
 
   // ── Open pages ────────────────────────────────────────────────────────────
 
-  /** A page that wants to know about changes. It learns only that there is one, and asks again. */
+  /** A page or a PC that wants to know about changes. It learns only that there is one, and asks again. */
   async fetch(req: Request): Promise<Response> {
-    const token = new URL(req.url).pathname.split("/")[2]!;
+    const { pathname } = new URL(req.url);
+    const token = pathname === "/pc" ? PC : pathname.split("/")[2]!;
     if (this.ctx.getWebSockets(token).length >= WATCHERS) return new Response(null, { status: 503 });
     const { 0: theirs, 1: ours } = new WebSocketPair();
     this.ctx.acceptWebSocket(ours, [token]);
@@ -309,6 +335,7 @@ export class Gate extends DurableObject<Env> {
   /** A page says which visit it belongs to and which file it shows. */
   webSocketMessage(ws: WebSocket, text: string | ArrayBuffer): void {
     const token = this.ctx.getTags(ws)[0]!;
+    if (token === PC) return; // PCs only listen.
     let said: { visit?: unknown; file?: unknown } | null = null;
     try {
       if (typeof text === "string" && text.length < 5_000) said = JSON.parse(text);
@@ -325,6 +352,7 @@ export class Gate extends DurableObject<Env> {
       before = null;
     }
     ws.serializeAttachment({ visit, since: before?.since ?? Date.now(), notes } satisfies Here);
+    if (!before) this.#call("visits");
     const { file } = said;
     if (typeof file === "string" && this.sql.exec("SELECT 1 FROM items WHERE token = ? AND path = ?", token, file).toArray().length) this.#note(visit, file, "opened");
   }
@@ -333,6 +361,7 @@ export class Gate extends DurableObject<Env> {
     const here = ws.deserializeAttachment() as Here | null;
     if (!here) return;
     ws.serializeAttachment(null);
+    this.#call("visits");
     const now = Date.now();
     // Two tabs of one visit count once: the one that stays goes on from where the first began.
     for (const other of this.ctx.getWebSockets(this.ctx.getTags(ws)[0]!)) {
@@ -363,6 +392,17 @@ export class Gate extends DurableObject<Env> {
   #reported(token: string): Progress | null {
     const p = this.#progress.get(token);
     return p && Date.now() - p.at < PROGRESS_MS ? { path: p.path, done: p.done, total: p.total } : null;
+  }
+
+  /** Tells the PCs, so that none of them has to ask again and again. Several changes of one moment are one message. */
+  #call(what: "links" | "visits" | "pair"): void {
+    if (!this.#news.size) {
+      setTimeout(() => {
+        for (const n of this.#news) this.#tell(PC, n);
+        this.#news.clear();
+      }, 200);
+    }
+    this.#news.add(what);
   }
 
   #tell(token: string, what = "changed"): number {
@@ -440,30 +480,15 @@ export class Gate extends DurableObject<Env> {
   }
 
   async unlock(token: string, password: string, address: string): Promise<{ pass: string; seconds: number } | Shown> {
-    // Enough to count the tries of one visitor, without keeping the address.
-    const who = await sign(this.env.KEY, `try\n${address}`);
+    const who = await nameless(this.env.KEY, address);
     const r = this.#row(token);
     const ended = this.#ended(r);
     if (ended || !r) return { state: ended ?? "gone" };
-    const now = Date.now();
-    // Counted before checking, so many guesses at the same moment do not help.
-    const count = (w: string) =>
-      this.sql
-        .exec<{ count: number; since: number }>(
-          `INSERT INTO tries VALUES (?1, ?2, 1, ?3) ON CONFLICT DO UPDATE SET
-             count = CASE WHEN since < ?4 THEN 1 ELSE count + 1 END, since = CASE WHEN since < ?4 THEN ?3 ELSE since END
-           RETURNING count, since`,
-          token, w, now, now - TRIES_MS,
-        )
-        .one();
-    const [mine, all] = [count(who), count("*")];
-    if (mine.count > TRIES || all.count > TRIES * 10) {
-      const since = mine.count > TRIES ? mine.since : all.since;
-      return { state: "password", wait: Math.ceil((since + TRIES_MS - now) / 1000) };
-    }
+    const wait = tryOnce(this.sql, token, who);
+    if (wait) return { state: "password", wait };
     if (r.password !== null && !(await checkPassword(password, r.password))) return { state: "password", wrong: true };
-    this.sql.exec("DELETE FROM tries WHERE token = ? AND who = ?", token, who);
-    return { pass: await this.#pass(r, now + PASS_MS), seconds: PASS_MS / 1000 };
+    forgive(this.sql, token, who);
+    return { pass: await this.#pass(r, Date.now() + PASS_MS), seconds: PASS_MS / 1000 };
   }
 
   /** May this visitor read this now? A download is counted here. */

@@ -83,7 +83,11 @@ async function film(f: Item) {
 
 /** Photos from cameras carry a small one inside. */
 async function image(f: Item) {
-  if (f.size <= SMALL) return { src: urlOf(f), turn: 0 };
+  if (f.size <= SMALL) {
+    // Kept here, because the browser may not keep files of the page with all files.
+    const r = await fetch(urlOf(f));
+    return r.ok ? { src: URL.createObjectURL(await r.blob()), turn: 0 } : null;
+  }
   const r = await fetch(urlOf(f), { headers: { range: `bytes=0-${HEAD - 1}` } });
   if (r.status !== 206) {
     void r.body?.cancel();

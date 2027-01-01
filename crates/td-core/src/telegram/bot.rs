@@ -23,6 +23,13 @@ pub struct Bot {
     pub token: String,
 }
 
+/// A bot as one account sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct BotUser {
+    id: i64,
+    access_hash: i64,
+}
+
 impl std::fmt::Debug for Bot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Bot({})", self.username)
@@ -187,12 +194,22 @@ impl AccountClient {
         ))
     }
 
+    pub async fn find_bot(&self, username: &str) -> TdResult<BotUser> {
+        let (id, access_hash) = self.user_by_name(username).await?;
+        Ok(BotUser { id, access_hash })
+    }
+
     /// Lets the bot read a channel, and nothing else of this account.
     pub async fn admit_bot(&self, channel: &ChatRef, username: &str) -> TdResult<()> {
-        let (user_id, access_hash) = self.user_by_name(username).await?;
+        let bot = self.find_bot(username).await?;
+        self.set_bot_rights(channel, bot, true).await
+    }
+
+    /// Lets the bot read a channel and send files to it, or takes it out again.
+    pub async fn set_bot_rights(&self, channel: &ChatRef, bot: BotUser, admitted: bool) -> TdResult<()> {
         let rights = tl::types::ChatAdminRights {
             change_info: false,
-            post_messages: true, // for files that others send through an upload link
+            post_messages: admitted, // for files that are sent from the web page
             edit_messages: false,
             delete_messages: false,
             ban_users: false,
@@ -201,7 +218,7 @@ impl AccountClient {
             add_admins: false,
             anonymous: false,
             manage_call: false,
-            other: true,
+            other: admitted,
             manage_topics: false,
             post_stories: false,
             edit_stories: false,
@@ -213,7 +230,11 @@ impl AccountClient {
         };
         let req = tl::functions::channels::EditAdmin {
             channel: channel_of(channel)?,
-            user_id: tl::types::InputUser { user_id, access_hash }.into(),
+            user_id: tl::types::InputUser {
+                user_id: bot.id,
+                access_hash: bot.access_hash,
+            }
+            .into(),
             admin_rights: rights.into(),
             rank: None,
         };

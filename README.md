@@ -56,6 +56,8 @@ Closing the window keeps the app next to the clock and your drives connected. Ri
 - **Share with a link.** Right-click any file or folder on this PC and send the link. Others watch, read or download it in
   any browser. Set a password, an end date or a download limit, and see who opened it, when and for how long.
   Windows 11 hides the entry under "Show more options". **Full right-click menu** in the settings shows it at once.
+- **Your files in any browser.** At another computer, open your own page, type your password, and drop files on it or use
+  your drives as in Explorer. Changes show on both sides without reloading.
 - **Files of any size.** Large files are split into parts and shown as one file. You can skip through videos without
   downloading them first.
 - **Folders are channels.** Each folder at the top of a drive has its own private channel, and all channels of a drive
@@ -72,14 +74,25 @@ Closing the window keeps the app next to the clock and your drives connected. Ri
 - **Chats as folders.** Files from your chats can appear on a drive without being copied.
 - **Updates.** The app tells you about new versions, and can install them on its own.
 - **Private.** No telemetry. The app only talks to Telegram, to GitHub to look for updates (you can turn that off), and to
-  your own Cloudflare account if you turn on sharing.
+  your own Cloudflare account if you turn on sharing. If you choose a name for your address, also to the project's
+  service for names.
 
 ### Sharing
 
 Links need a place on the web. Orbstow uses a free [Cloudflare](https://www.cloudflare.com) account that belongs to you:
 open **Settings → Sharing**, create a token on the page that opens, and paste it. The app installs its service there and
-creates a Telegram bot that may only read the channel with your shared files. Nobody else's server is involved, and
-visitors never see your Telegram account.
+creates a Telegram bot that may only read the channel with your shared files. Visitors never see your Telegram
+account, and nobody else's server is involved, unless you choose a name.
+
+**An address with your name**, such as `your-name.orbstow-share.workers.dev`, is optional. Visits then pass through the
+project's Cloudflare account on the way to yours. It stores which name leads to which service, and nothing about visits or
+files, but the traffic runs through it. Its free plan is shared by everybody with a name. The address without a name always
+works too.
+
+**Your files in any browser** is off until you choose a password for it. The bot is then let into the channels of your
+drives that are not encrypted, and your Cloudflare account keeps the names of the files there. Turning it off takes both
+back. Use a password that you have nowhere else: whoever has it can open, change and delete these files. Deleted files go
+to the Trash.
 
 - Anyone with the link can open it, so use a password for anything private. *View only* hides the download button, but
   cannot stop someone who really wants a copy.

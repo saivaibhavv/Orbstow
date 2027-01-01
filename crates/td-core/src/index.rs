@@ -251,6 +251,13 @@ pub struct IndexMeta {
     /// Name and colour on all PCs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub look: Option<DriveLook>,
+    /// The last change from the web page that is part of this index.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub web_op: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl IndexMeta {
@@ -1385,6 +1392,7 @@ fn merge_meta(base: &IndexMeta, local: &IndexMeta, remote: &IndexMeta) -> IndexM
         safety: merge_channel(base, local, remote, |m| &m.safety),
         crypto: local.crypto.clone().or_else(|| remote.crypto.clone()),
         look: DriveLook::newest(local, remote),
+        web_op: local.web_op.max(remote.web_op),
     }
 }
 

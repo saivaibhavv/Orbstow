@@ -1,6 +1,6 @@
 //! One Telegram account: its connections, request retries, and sign-in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -14,6 +14,7 @@ use grammers_mtsender::{ConnectionParams, InvocationError, NoRetries, RpcError, 
 use grammers_session::updates::UpdatesLike;
 use grammers_session::Session;
 use grammers_tl_types as tl;
+use rand::Rng;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
@@ -59,6 +60,12 @@ impl From<Fail> for TdError {
                 | "CHAT_WRITE_FORBIDDEN"
                 | "CHAT_ADMIN_REQUIRED" => TdError::ChannelMissing(e.name),
                 "CHANNELS_TOO_MUCH" | "CHANNELS_ADMIN_PUBLIC_TOO_MUCH" | "USER_RESTRICTED" => TdError::ChannelLimit,
+                "PEER_FLOOD" => TdError::PermissionDenied(
+                    "Telegram limits this account at the moment. Write to @SpamBot on Telegram to see why.".into(),
+                ),
+                "BOTS_TOO_MUCH" | "ADMINS_TOO_MUCH" | "USERS_TOO_MUCH" => {
+                    TdError::PermissionDenied("Telegram allows no more members or bots in this channel".into())
+                }
                 "API_ID_INVALID" | "API_ID_PUBLISHED_FLOOD" => TdError::InvalidInput(
                     "Telegram does not accept these app credentials. Check both values on my.telegram.org.".into(),
                 ),
@@ -231,10 +238,47 @@ pub struct AccountClient {
     /// Data centres this account's authorization was copied to.
     ready_dcs: tokio::sync::Mutex<HashSet<i32>>,
     flood: Mutex<FloodWaitState>,
+    /// Telegram counts each kind of request on its own. Asking again before the end helps nobody, and new
+    /// channels can be refused for a day while files still go through.
+    waits: Waits,
     signed_out: AtomicBool,
     pending: tokio::sync::Mutex<PendingLogin>,
     pub(crate) updates: Arc<Updates>,
     pub(crate) transfers: Transfers,
+}
+
+fn classify(e: InvocationError) -> Fail {
+    match e {
+        // FLOOD_WAIT, FLOOD_PREMIUM_WAIT and SLOWMODE_WAIT all carry the seconds.
+        InvocationError::Rpc(e) if e.code == 420 => Fail::Flood(e.value.unwrap_or(5) as u64),
+        InvocationError::Rpc(e) if is_late(&e) => Fail::Offline("no answer in time".into()),
+        InvocationError::Rpc(e) => Fail::Rpc(e),
+        InvocationError::Session(e) => Fail::Offline(format!("session file: {e}")),
+        e => Fail::Offline(e.to_string()),
+    }
+}
+
+/// A little more than asked, and not the same for all who wait.
+async fn pause(seconds: u64) {
+    let more = rand::rng().random_range(200..900);
+    tokio::time::sleep(Duration::from_secs(seconds) + Duration::from_millis(more)).await;
+}
+
+/// Until when each kind of request is refused, by the name of its type.
+#[derive(Default)]
+struct Waits(Mutex<HashMap<&'static str, FloodWaitState>>);
+
+impl Waits {
+    fn left<R>(&self) -> u64 {
+        let all = self.0.lock().unwrap();
+        all.get(std::any::type_name::<R>())
+            .map_or(0, FloodWaitState::remaining_seconds)
+    }
+
+    fn note<R>(&self, seconds: u64) {
+        let mut all = self.0.lock().unwrap();
+        all.entry(std::any::type_name::<R>()).or_default().record(seconds);
+    }
 }
 
 impl AccountClient {
@@ -253,6 +297,7 @@ impl AccountClient {
             next_lane: AtomicUsize::new(0),
             ready_dcs: Default::default(),
             flood: Default::default(),
+            waits: Waits::default(),
             signed_out: AtomicBool::new(false),
             pending: Default::default(),
             updates,
@@ -287,6 +332,11 @@ impl AccountClient {
         self.call_on(&self.main, None, req, CALL_TIMEOUT, 1).await
     }
 
+    /// How long this account cannot make channels.
+    pub(crate) fn channel_wait(&self) -> u64 {
+        self.waits.left::<tl::functions::channels::CreateChannel>()
+    }
+
     /// Sends part of a file over the next transfer connection.
     pub(crate) async fn transfer<R: tl::RemoteCall>(&self, dc: Option<i32>, req: &R) -> Result<R::Return, Fail> {
         let lane = &self.lanes[self.next_lane.fetch_add(1, Ordering::Relaxed) % self.lanes.len()];
@@ -307,6 +357,15 @@ impl AccountClient {
     ) -> Result<R::Return, Fail> {
         let (mut attempt, mut waits) = (0, 0);
         loop {
+            match self.waits.left::<R>() {
+                0 => {}
+                s if s <= MAX_SILENT_WAIT && waits < 4 => {
+                    waits += 1;
+                    pause(s).await;
+                    continue;
+                }
+                s => return Err(Fail::Flood(s)),
+            }
             let client = lane.client();
             let sent = async {
                 match dc {
@@ -319,18 +378,16 @@ impl AccountClient {
                     lane.timeouts.store(0, Ordering::Relaxed);
                     return Ok(r);
                 }
-                Ok(Err(e)) => self.classify(e),
+                Ok(Err(e)) => classify(e),
                 Err(_) => {
                     lane.on_timeout();
                     Fail::Offline("no answer".into())
                 }
             };
             match fail {
-                // The request was refused, not executed, so repeating it is always safe.
-                Fail::Flood(s) if s <= MAX_SILENT_WAIT && waits < 4 => {
-                    waits += 1;
-                    tokio::time::sleep(Duration::from_secs(s) + Duration::from_millis(300)).await;
-                }
+                // The request was refused, not executed, so repeating it is always safe. The wait
+                // is at the start of the next round, for everybody who asks the same.
+                Fail::Flood(s) => self.note_wait::<R>(s),
                 Fail::Offline(_) if attempt + 1 < attempts => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(400 << attempt)).await;
@@ -349,18 +406,12 @@ impl AccountClient {
         }
     }
 
-    fn classify(&self, e: InvocationError) -> Fail {
-        match e {
-            // FLOOD_WAIT, FLOOD_PREMIUM_WAIT and SLOWMODE_WAIT all carry the seconds.
-            InvocationError::Rpc(e) if e.code == 420 => {
-                let s = e.value.unwrap_or(5) as u64;
-                self.flood.lock().unwrap().record(s);
-                Fail::Flood(s)
-            }
-            InvocationError::Rpc(e) if is_late(&e) => Fail::Offline("no answer in time".into()),
-            InvocationError::Rpc(e) => Fail::Rpc(e),
-            InvocationError::Session(e) => Fail::Offline(format!("session file: {e}")),
-            e => Fail::Offline(e.to_string()),
+    fn note_wait<R>(&self, seconds: u64) {
+        self.waits.note::<R>(seconds);
+        // Without new channels, files still go to those that are there. So it is no trouble of the whole drive.
+        let name = std::any::type_name::<tl::functions::channels::CreateChannel>;
+        if std::any::type_name::<R>() != name() {
+            self.flood.lock().unwrap().record(seconds);
         }
     }
 
@@ -430,7 +481,7 @@ impl AccountClient {
         let client = self.main.client();
         let phone = format!("+{digits}");
         let sent = client.request_login_code(&phone, &self.api_hash);
-        let token = self.within(sent).await?.map_err(|e| self.classify(e))?;
+        let token = self.within(sent).await?.map_err(classify)?;
         *self.pending.lock().await = PendingLogin {
             code: Some(token),
             ..Default::default()
@@ -470,7 +521,7 @@ impl AccountClient {
                     return Err(TdError::InvalidInput("The code has expired. Request a new one.".into()));
                 }
                 p.code = Some(token);
-                Err(self.classify(e).into())
+                Err(classify(e).into())
             }
             Err(e) => {
                 p.code = Some(token);
@@ -493,7 +544,7 @@ impl AccountClient {
                 Err(TdError::InvalidInput("That password is not correct".into()))
             }
             Err(SignInError::Other(e)) => {
-                let fail = self.classify(e);
+                let fail = classify(e);
                 // The check used up the challenge. A fresh one lets the user try again.
                 p.password = self.password_challenge().await.ok();
                 Err(fail.into())
@@ -625,6 +676,30 @@ fn user_info(u: tl::enums::User) -> Option<UserInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_wait_for_new_channels_is_kept_and_stops_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let acc = AccountClient::open(&dir.path().join("a.session"), 1, "x").unwrap();
+        acc.note_wait::<tl::functions::channels::CreateChannel>(66_517);
+        assert_eq!(acc.flood_wait().remaining_seconds(), 0);
+        assert_eq!(acc.waits.left::<tl::functions::messages::SendMedia>(), 0);
+
+        let req = tl::functions::channels::CreateChannel {
+            broadcast: true,
+            megagroup: false,
+            for_import: false,
+            forum: false,
+            title: "x".into(),
+            about: String::new(),
+            geo_point: None,
+            address: None,
+            ttl_period: None,
+        };
+        // At once, so Telegram was not asked.
+        let again = tokio::time::timeout(Duration::from_millis(200), acc.call_once(&req)).await;
+        assert!(matches!(again, Ok(Err(Fail::Flood(66_000..=66_517)))));
+    }
 
     #[test]
     fn a_late_answer_is_not_a_refusal() {

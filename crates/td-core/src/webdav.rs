@@ -126,6 +126,10 @@ fn authorize(token: &str, headers: &HeaderMap, raw_path: &str) -> Option<(String
     Some((format!("/{token}"), decode(rest)?))
 }
 
+fn is_rclone(headers: &HeaderMap) -> bool {
+    header_str(headers, "user-agent").is_some_and(|a| a.starts_with("rclone/"))
+}
+
 async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
     let Some((prefix, path)) = authorize(&s.token, req.headers(), req.uri().path()) else {
         return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
@@ -142,6 +146,11 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
             )],
         )
             .into_response()),
+        // For rclone a name in other case is another name. Before it renames "a.txt" to "A.txt", it looks for "A.txt" and
+        // deletes that. Here both are one file, so it must neither find nor delete it.
+        "PROPFIND" | "DELETE" if is_rclone(&headers) && d.has_other_case(&path).await => {
+            Err(TdError::NotFound(path.clone()))
+        }
         // The Trash belongs to the app window, and Windows' own folders are never stored.
         _ if is_in_trash(&path) || is_system_path(&path) => match method.as_str() {
             "PUT" | "MKCOL" | "MOVE" | "COPY" => Ok(StatusCode::FORBIDDEN.into_response()),
@@ -289,6 +298,10 @@ async fn put(d: &Arc<DriveRuntime>, req: Request, headers: &HeaderMap, path: &st
     let w = d
         .write_file(path, req.into_body().into_data_stream(), expected, mtime)
         .await?;
+    if is_rclone(headers) && d.has_other_case(path).await {
+        // It replaced a file whose name it did not know yet, and now looks for it under its own.
+        d.move_or_copy(path, path, true, false).await?;
+    }
     let status = if w.replaced {
         StatusCode::NO_CONTENT
     } else {

@@ -1,5 +1,5 @@
 import { Download, ExternalLink, FileUp, Gauge, KeyRound, DatabaseBackup, LockKeyhole, HardDrive, Heart, Info, LogOut, Monitor, MonitorSmartphone, Moon, Paintbrush, Plus, Power, Puzzle, RefreshCw, SlidersHorizontal, Sparkles, Sun, Trash2, UserRound, Wrench } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Fold } from "@/knowns/lib/motion";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/knowns/ui/accordion";
 import { Badge } from "@/knowns/ui/badge";
@@ -20,7 +20,7 @@ import { SharingSettings } from "@/components/sharing-setup";
 import { api, ApiError } from "@/lib/api";
 import { setEffects, useChosenEffects, useEffects, type Effects } from "@/lib/effects";
 import { ago, bytes, plural } from "@/lib/format";
-import { useNav } from "@/lib/nav";
+import { settingsStart, useNav } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
 import { SOURCE, useUpdate, WEBSITE } from "@/lib/update";
 import type { Account, SettingsPatch, ThemeMode } from "@/lib/types";
@@ -497,7 +497,8 @@ function About() {
 const PANEL = { general: General, drives: Drives, accounts: Accounts, sharing: SharingSettings, updates: Updates, about: About };
 
 export function SettingsPage() {
-  const [tab, setTab] = useState<keyof typeof PANEL>("general");
+  const [tab, setTab] = useState<keyof typeof PANEL>(settingsStart.tab);
+  useEffect(() => void (settingsStart.tab = "general"), []);
   const order = TABS.map((t) => t.id);
   const Panel = PANEL[tab];
   return (

@@ -24,6 +24,8 @@ import type { Visit,
   ShareTarget,
   Snapshot,
   UpdateInfo,
+  NameState,
+  WebSignIn,
 } from "./types";
 
 export const inApp = isTauri();
@@ -151,6 +153,15 @@ export const api = {
   setupSharing: (token: string, replace = false) => call<void>("setup_sharing", { token, replace }),
   connectSharing: (url: string, key: string) => call<void>("connect_sharing", { url, key }),
   disconnectSharing: () => call<void>("disconnect_sharing"),
+  suggestedName: () => call<string | null>("suggested_name"),
+  checkName: (name: string) => call<NameState>("check_name", { name }),
+  /** Resolves to whether the new address works already. */
+  takeName: (name: string) => call<boolean>("take_name", { name }),
+  giveUpName: () => call<void>("give_up_name"),
+  setWebPassword: (password: string) => call<void>("set_web_password", { password }),
+  turnWebOff: () => call<void>("turn_web_off"),
+  webSignIns: () => call<WebSignIn[]>("web_sign_ins"),
+  endWebSessions: () => call<void>("end_web_sessions"),
 
   /** Where a path in Windows lies: on a drive, or somewhere else on this PC. */
   locate: (path: string) => call<ShareTarget>("locate", { path }),

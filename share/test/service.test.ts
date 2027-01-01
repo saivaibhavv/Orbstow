@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { frontKey } from "../src/front";
 import type { Item, LinkInput, LinkState, Visit } from "../src/types";
 import { zip, zipSize } from "../src/zip";
 import { content } from "./telegram.fake";
@@ -33,6 +34,65 @@ const state = async (t: string) => {
   return (await r.json<{ links: LinkState[] }>()).links.find((l) => l.token === t);
 };
 
+describe("a visit through the user's name", () => {
+  const about = (name: string) => encodeURIComponent(JSON.stringify({ name, origin: "https://anna.names.test", ip: "203.0.113.7", cf: { country: "IN", city: "Pune" } }));
+  it("looks as if there were nothing in between", async () => {
+    const t = await share();
+    const headers = { "x-orbstow-front": await frontKey("test-key", "anna"), "x-orbstow-visitor": about("anna") };
+    expect((await SELF.fetch(`${AT}/name-check`, { headers })).status).toBe(204);
+    const r = await SELF.fetch(`${AT}/s/${t}/info`, { headers });
+    expect(r.status).toBe(200);
+    await r.body?.cancel();
+    const page = await SELF.fetch(`${AT}/s/${t}`, { headers });
+    expect(page.headers.get("content-security-policy")).toContain("wss://anna.names.test");
+    await page.body?.cancel();
+    const live = (origin: string) => SELF.fetch(`${AT}/s/${t}/live`, { headers: { ...headers, upgrade: "websocket", origin } });
+    const ok = await live("https://anna.names.test");
+    expect(ok.status).toBe(101);
+    ok.webSocket!.accept();
+    ok.webSocket!.close();
+    expect((await live("https://elsewhere.test")).status).toBe(403);
+    const visits = (await (await SELF.fetch(`${AT}/api/links/${t}/visits`, { headers: auth })).json()) as Visit[];
+    expect(visits[0]).toMatchObject({ country: "IN", city: "Pune", ip: "203.0.113.x" });
+  });
+  it("is believed only with the right key", async () => {
+    // The PCs make the same one, see `sharing/names.rs`.
+    expect(await frontKey("test-key", "anna")).toBe("Ij7OMjaHmCdkrj-QOMkaLFy0zQMfLvfoAxsEi9EECBc");
+    for (const front of ["x".repeat(43), await frontKey("test-key", "bert"), await frontKey("other", "anna")]) {
+      const r = await SELF.fetch(`${AT}/name-check`, { headers: { "x-orbstow-front": front, "x-orbstow-visitor": about("anna") } });
+      expect(r.status).toBe(404);
+    }
+    expect((await SELF.fetch(`${AT}/name-check`)).status).toBe(404);
+  });
+  it("is told to all PCs", async () => {
+    const set = (name: unknown) => SELF.fetch(`${AT}/api/name`, { method: "PUT", headers: auth, body: JSON.stringify({ name }) });
+    const now = async () => ((await (await SELF.fetch(`${AT}/api/state`, { headers: auth })).json()) as { name: string | null }).name;
+    expect(await now()).toBe(null);
+    expect((await set("anna")).status).toBe(204);
+    expect(await now()).toBe("anna");
+    expect((await set("a.b")).status).toBe(400);
+    expect((await set(null)).status).toBe(204);
+    expect(await now()).toBe(null);
+  });
+});
+
+it("a short trouble of an object is tried again, an overloaded one is left alone", async () => {
+  const { patiently } = await import("../src/send");
+  const run = async (method: string, e: object, times: number) => {
+    let asked = 0;
+    const r = await patiently(new Request(AT, { method }), async () => {
+      if (++asked <= times) throw Object.assign(new Error("away"), e);
+      return new Response("here");
+    });
+    return [r.status, asked, r.headers.get("retry-after")];
+  };
+  expect(await run("GET", { retryable: true }, 2)).toEqual([200, 3, null]);
+  expect(await run("GET", { retryable: true }, 9)).toEqual([503, 3, "5"]);
+  expect(await run("POST", { retryable: true }, 1)).toEqual([503, 1, "5"]);
+  expect(await run("GET", { retryable: true, overloaded: true }, 1)).toEqual([503, 1, "30"]);
+  expect(await run("GET", {}, 1)).toEqual([503, 1, "5"]);
+});
+
 describe("the app's side", () => {
   it("needs the key", async () => {
     for (const headers of [{}, { authorization: "Bearer wrong" }] as Record<string, string>[]) {
@@ -53,6 +113,31 @@ describe("the app's side", () => {
     expect(await (await own("GET")).json()).toEqual({ answer: "request" });
     await own("DELETE");
     expect((await other("GET")).status).toBe(404);
+  });
+
+  it("calls connected PCs, so that they need not ask", async () => {
+    const live = (headers: Record<string, string>) => SELF.fetch(`${AT}/api/live`, { headers: { ...headers, upgrade: "websocket" } });
+    expect((await live({})).status).toBe(404);
+    const ws = (await live(auth)).webSocket!;
+    const heard: unknown[] = [];
+    ws.accept();
+    ws.addEventListener("message", (e) => void heard.push(e.data));
+    await new Promise((r) => setTimeout(r, 300));
+    heard.length = 0; // from the test before
+    const t = await share();
+    await expect.poll(() => heard).toEqual(["links"]);
+    await share({ viewOnly: true }, t);
+    await share({ viewOnly: false }, t); // two at once are one call
+    await expect.poll(() => heard).toEqual(["links", "links"]);
+    await info(t);
+    await expect.poll(() => heard.at(-1)).toBe("visits");
+    const room = token();
+    await SELF.fetch(`${AT}/api/pair/${room}`, { method: "PUT", headers: auth, body: JSON.stringify({ offer: "locked" }) });
+    await SELF.fetch(`${AT}/pair/${room}`, { method: "PUT", body: JSON.stringify({ answer: "request" }) });
+    await expect.poll(() => heard.at(-1)).toBe("pair");
+    ws.send("nonsense");
+    await state(t);
+    ws.close();
   });
 
   it("keeps the address and the counters when a link changes", async () => {

@@ -107,7 +107,8 @@ impl Setup {
             self.keep_keys = old.keep_keys;
         }
         for d in old.drives {
-            if !self.drives.iter().any(|x| x.tag == d.tag) {
+            let test = d.tag.starts_with(crate::devices::TEST_TAG);
+            if !test && !self.drives.iter().any(|x| x.tag == d.tag) {
                 self.drives.push(d);
             }
         }

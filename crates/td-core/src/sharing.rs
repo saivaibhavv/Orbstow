@@ -29,11 +29,20 @@ use crate::secrets::{read_secret, write_secret};
 use crate::storage::{PartSource, StorageBackend, UploadRequest};
 use crate::transcode::{needs_copy, to_mp4};
 use crate::util::{
-    base_of, format_bytes, free_disk_space, is_in_trash, is_system_file, is_temp_name, join_path, now_ms,
+    base_of, format_bytes, free_disk_space, is_in_trash, is_system_file, is_temp_name, join_path, key_of, now_ms,
 };
 use local::{LocalShares, Pc};
+use rest::{Refusal, Rest};
 
+mod address;
+mod live;
 mod local;
+mod names;
+mod rest;
+mod web;
+
+pub use names::NameState;
+pub use web::WebSignIn;
 
 const FILE: &str = "sharing.dat";
 /// Folder for files on their way.
@@ -51,6 +60,8 @@ const PLAIN_PART: u64 = 1900 * 1024 * 1024;
 const FORWARD_BATCH: usize = 50;
 const LIST_FRESH_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
+/// A PC that is on saves its list of files long before this has passed.
+const CATCH_UP_MS: i64 = 60 * 60_000;
 const MARKS: usize = 8;
 const AWAY_MS: i64 = 60_000;
 
@@ -74,6 +85,9 @@ struct Service {
     /// The user entered the address and key of a service installed by hand.
     #[serde(default)]
     by_hand: bool,
+    /// The name people see in the address, see `sharing/names.rs`. All PCs get it from the service.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 impl Service {
@@ -157,6 +171,16 @@ struct ServiceState {
     version: u32,
     bot: Option<String>,
     links: Vec<LinkState>,
+    /// Older services do not have the page with all files.
+    #[serde(default)]
+    web: Option<WebState>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WebState {
+    on: bool,
 }
 
 #[derive(Serialize)]
@@ -192,6 +216,27 @@ struct Source {
     /// The file lies on this PC and not on a drive. Then `path` is a path in Windows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pc: Option<Pc>,
+    /// The PC that wrote the files of this link last, and when. Others may not know these files yet.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    by: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    at: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+impl Source {
+    /// The same except for who wrote it.
+    fn means(&self, other: &Source) -> bool {
+        let plain = |s: &Source| Source {
+            by: String::new(),
+            at: 0,
+            ..s.clone()
+        };
+        plain(self) == plain(other)
+    }
 }
 
 // ── What the window shows ────────────────────────────────────────────────────
@@ -199,12 +244,19 @@ struct Source {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SharingStatus {
     pub ready: bool,
+    /// Where people find the links and the page.
     pub url: Option<String>,
+    /// The name the user has chosen for it.
+    pub name: Option<String>,
     /// This PC can install new versions of the service.
     pub managed: bool,
     /// What the set-up does right now.
     pub setup: Option<String>,
     pub jobs: Vec<SharingJob>,
+    /// The page with all files is on. Not set when the service is too old for it.
+    pub web: Option<bool>,
+    /// Why the service does not answer, and it is not only for a moment.
+    pub trouble: Option<String>,
 }
 
 /// Work on a link that takes longer than a moment.
@@ -377,11 +429,20 @@ struct Trouble {
     next_ms: i64,
 }
 
+struct KnownVisits {
+    news: u64,
+    at_ms: i64,
+    all: Vec<Visit>,
+}
+
 #[derive(Default)]
 struct Known {
     links: BTreeMap<String, Link>,
     bot: Option<String>,
     listed_ms: i64,
+    /// The reports about links and visits that the list already contains.
+    listed_news: (u64, u64),
+    visits: HashMap<String, KnownVisits>,
     /// Drive revision for which a link was last compared.
     checked: HashMap<String, u64>,
     trouble: HashMap<String, Trouble>,
@@ -414,6 +475,12 @@ pub(crate) struct Sharing {
     /// The set-up that the service has, and when to send it again.
     pub(crate) owner_told: Mutex<(String, i64)>,
     local: LocalShares,
+    web: web::WebPage,
+    pub(crate) live: live::Live,
+    rest: Rest,
+    names: names::Names,
+    /// The name is changed one at a time.
+    naming: tokio::sync::Mutex<()>,
 }
 
 #[allow(deprecated)] // The successor needs a C compiler and more to build on Windows.
@@ -457,6 +524,11 @@ impl Sharing {
             next_sweep_ms: std::sync::atomic::AtomicI64::new(now_ms() + 10 * 60_000),
             owner_told: Mutex::default(),
             local: LocalShares::load(dir),
+            web: Default::default(),
+            rest: Rest::default(),
+            live: Default::default(),
+            names: Default::default(),
+            naming: Default::default(),
         })
     }
 
@@ -486,6 +558,20 @@ impl Sharing {
         self.service.read().unwrap().as_ref().map(|s| s.access.clone())
     }
 
+    pub(crate) fn name(&self) -> Option<String> {
+        self.service.read().unwrap().as_ref().and_then(|s| s.name.clone())
+    }
+
+    /// What people see. The PCs themselves use the address in [`Access`].
+    fn public_url(&self) -> Option<String> {
+        let s = self.service.read().unwrap();
+        let s = s.as_ref()?;
+        Some(match &s.name {
+            Some(n) => self.names.address(n),
+            None => s.access.url.clone(),
+        })
+    }
+
     pub(crate) async fn call(
         &self,
         access: &Access,
@@ -493,31 +579,77 @@ impl Sharing {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> TdResult<bytes::Bytes> {
-        let mut req = self
-            .http
-            .request(method, format!("{}/api/{path}", access.url))
-            .bearer_auth(&access.key);
-        if let Some(b) = body {
-            req = req.header("content-type", "application/json").body(b);
-        }
         let away =
             |_| TdError::Storage("The sharing service cannot be reached. Check your internet connection.".into());
-        let res = req.send().await.map_err(away)?;
-        match res.status().as_u16() {
-            200..=299 => res.bytes().await.map_err(away),
-            404 => Err(TdError::PermissionDenied(
-                "The sharing service does not know this key. Turn sharing off and on again.".into(),
-            )),
-            409 => Err(TdError::AlreadyExists(
-                "Another PC changed this at the same time".into(),
-            )),
-            429 => Err(TdError::Storage(
-                "Today's free requests at Cloudflare are used up. Links work again after midnight UTC.".into(),
-            )),
-            n => Err(TdError::Storage(format!(
-                "The sharing service answered with error {n}. Try again later."
-            ))),
+        // All of these may arrive twice, and a short trouble of the network should not be noticed.
+        let mut left = if method == reqwest::Method::POST { 0 } else { 2 };
+        let res = loop {
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{}/api/{path}", access.url))
+                .bearer_auth(&access.key);
+            if let Some(b) = &body {
+                req = req.header("content-type", "application/json").body(b.clone());
+            }
+            let again = match req.send().await {
+                Ok(r) if !matches!(r.status().as_u16(), 502..=504) => break Ok(r),
+                Err(e) if e.is_connect() || e.is_timeout() => break Err(e),
+                r => r,
+            };
+            if left == 0 {
+                break again;
+            }
+            left -= 1;
+            let pause = 400 * (2 - left) as u64 + rand::Rng::random_range(&mut rand::rng(), 0..300);
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+        };
+        let (refusal, e) = match res {
+            Err(e) => (Some(Refusal::Unknown), away(e)),
+            Ok(res) => match res.status().as_u16() {
+                200..=299 => {
+                    self.rest.works();
+                    return res.bytes().await.map_err(away);
+                }
+                404 => (
+                    // Elsewhere it may only mean that the service is older than this app.
+                    (path == "state").then_some(Refusal::Unknown),
+                    TdError::PermissionDenied(
+                        "The sharing service does not know this key. Turn sharing off and on again.".into(),
+                    ),
+                ),
+                409 => (
+                    None,
+                    TdError::AlreadyExists("Another PC changed this at the same time".into()),
+                ),
+                429 => match res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok()?.parse().ok())
+                {
+                    Some(seconds) => (Some(Refusal::Seconds(seconds)), TdError::FloodWait { seconds }),
+                    None => (
+                        Some(Refusal::Day),
+                        TdError::Storage(format!(
+                            "Today's free requests at Cloudflare are used up. Links work again at {}.",
+                            rest::new_day()
+                        )),
+                    ),
+                },
+                n => (
+                    (n >= 500).then_some(Refusal::Unknown),
+                    TdError::Storage(format!("The sharing service answered with error {n}. Try again later.")),
+                ),
+            },
+        };
+        if let Some(r) = refusal {
+            self.rest.refused(access, r, &e.user_message());
         }
+        Err(e)
+    }
+
+    /// Work that nobody waits for has to wait.
+    fn is_resting(&self) -> bool {
+        self.access().is_some_and(|a| self.rest.is_on(&a))
     }
 }
 
@@ -585,6 +717,25 @@ fn find(idx: &IndexStore, kind: LinkKind, src: &mut Source) -> Option<Vec<Wanted
         src.marks = marks;
     }
     Some(wanted)
+}
+
+/// Whether another PC has put something into the link that this index has never seen. Everything
+/// that was replaced or deleted here is still in the Trash, so it counts as seen.
+fn lags_behind(idx: &IndexStore, source: &Source, have: &[Item], found: &[Wanted], gone: bool) -> bool {
+    let seen: HashSet<String> = idx.iter().filter(|n| !n.parts.is_empty()).map(content_of).collect();
+    let unseen = |content: &String| !content.is_empty() && !seen.contains(content);
+    if have.iter().any(|i| unseen(&i.from)) || source.marks.iter().any(|m| unseen(&m.1)) {
+        return true;
+    }
+    // Files that were still on their way have no content to compare.
+    if gone {
+        let key = key_of(&source.path);
+        return !idx
+            .iter()
+            .any(|n| n.trashed_from.as_ref().is_some_and(|f| key_of(f) == key));
+    }
+    have.iter()
+        .any(|i| i.from.is_empty() && i.size > 0 && !found.iter().any(|w| w.path == i.path))
 }
 
 fn is_encrypted(n: &Node) -> bool {
@@ -694,13 +845,17 @@ impl DriveEngine {
     // ── Turning it on and off ────────────────────────────────────────────────
 
     pub fn sharing_status(&self) -> SharingStatus {
+        let url = self.sharing.public_url();
         let service = self.sharing.service.read().unwrap();
         SharingStatus {
             ready: service.as_ref().is_some_and(Service::is_connected),
-            url: service.as_ref().map(|s| s.access.url.clone()),
+            url,
+            name: service.as_ref().and_then(|s| s.name.clone()),
             managed: service.as_ref().is_some_and(|s| s.cloudflare.is_some()),
             setup: self.sharing.setup_step.lock().unwrap().clone(),
             jobs: self.sharing.known.lock().unwrap().jobs.values().cloned().collect(),
+            web: self.sharing.web.on(),
+            trouble: service.as_ref().and_then(|s| self.sharing.rest.why(&s.access)),
         }
     }
 
@@ -725,8 +880,13 @@ impl DriveEngine {
 
     /// Uses a service that is already running.
     pub async fn connect_sharing(&self, url: &str, key: &str) -> TdResult<()> {
+        // With a name of the user's own, the service itself is somewhere else.
+        let found = match url.contains('.') {
+            true => self.services_named(url).await?.into_iter().next(),
+            false => None,
+        };
         let access = Access {
-            url: clean_url(url)?,
+            url: found.map_or_else(|| clean_url(url), Ok)?,
             key: key.trim().into(),
         };
         self.use_service(access).await?;
@@ -742,6 +902,7 @@ impl DriveEngine {
             channels: known.as_ref().map(|s| s.channels.clone()).unwrap_or_default(),
             cloudflare: known.as_ref().and_then(|s| s.cloudflare.clone()),
             by_hand: known.is_some_and(|s| s.by_hand),
+            name: state.name.clone(),
         }))?;
         *self.sharing.known.lock().unwrap() = Known::default();
         self.take_list(state);
@@ -756,6 +917,7 @@ impl DriveEngine {
             channels: Vec::new(),
             by_hand: cloudflare.is_none(),
             cloudflare,
+            name: None,
         }))
     }
 
@@ -781,6 +943,7 @@ impl DriveEngine {
     pub fn disconnect_sharing(&self) -> TdResult<()> {
         self.save_service(None)?;
         *self.sharing.known.lock().unwrap() = Known::default();
+        self.sharing.web.set_on(None);
         Ok(())
     }
 
@@ -898,6 +1061,9 @@ impl DriveEngine {
     }
 
     fn take_list(&self, s: ServiceState) {
+        if let Err(e) = self.keep_name(s.name.clone()) {
+            tracing::info!("The name in the address was not saved: {e}");
+        }
         let mut k = self.sharing.known.lock().unwrap();
         let mut old = std::mem::take(&mut k.links);
         for state in s.links {
@@ -910,18 +1076,35 @@ impl DriveEngine {
             k.links.insert(state.token.clone(), Link { state, items });
         }
         k.bot = s.bot;
+        self.sharing.web.set_on(s.web.map(|w| w.on));
         k.listed_ms = now_ms();
     }
 
     async fn refresh_list(&self, max_age_ms: i64) -> TdResult<()> {
-        if now_ms() - self.sharing.known.lock().unwrap().listed_ms < max_age_ms {
+        let live = &self.sharing.live;
+        let fresh = || {
+            let k = self.sharing.known.lock().unwrap();
+            let age = now_ms() - k.listed_ms;
+            if !live.hears_links() {
+                return age < max_age_ms;
+            }
+            // The service says when something has changed. Only windows show the visits.
+            let same_visits = max_age_ms > LIST_FRESH_MS || k.listed_news.1 == live.news.visits.load(Relaxed);
+            age < live::ASK_ANYWAY_MS && k.listed_news.0 == live.news.links.load(Relaxed) && same_visits
+        };
+        if fresh() {
             return Ok(());
         }
         let access = self.sharing.service()?.access;
         // A change that is being written must not be replaced by the state before it.
         let _w = self.sharing.writing.lock().await;
+        if fresh() {
+            return Ok(()); // Somebody else has asked meanwhile.
+        }
+        let news = (live.news.links.load(Relaxed), live.news.visits.load(Relaxed));
         let state = self.read_state(&access).await?;
         self.take_list(state);
+        self.sharing.known.lock().unwrap().listed_news = news;
         Ok(())
     }
 
@@ -932,11 +1115,7 @@ impl DriveEngine {
         let k = self.sharing.known.lock().unwrap();
         SharedLink {
             token: s.token.clone(),
-            url: format!(
-                "{}/s/{}",
-                self.sharing.access().map(|a| a.url).unwrap_or_default(),
-                s.token
-            ),
+            url: format!("{}/s/{}", self.sharing.public_url().unwrap_or_default(), s.token),
             kind: s.kind,
             name: s.name.clone(),
             open: s.open,
@@ -982,12 +1161,34 @@ impl DriveEngine {
     /// The newest visits of a link.
     pub async fn link_visits(&self, token: &str) -> TdResult<Vec<Visit>> {
         self.known_link(token)?;
+        let live = &self.sharing.live;
+        let news = live.news.visits.load(Relaxed);
+        if live.hears_links() {
+            let k = self.sharing.known.lock().unwrap();
+            if let Some(v) = k.visits.get(token) {
+                // The time of somebody who is there now goes on without a report.
+                let max = match v.all.iter().any(|v| v.here) {
+                    true => LIST_FRESH_MS / 2,
+                    false => live::ASK_ANYWAY_MS,
+                };
+                if v.news == news && now_ms() - v.at_ms < max {
+                    return Ok(v.all.clone());
+                }
+            }
+        }
         let access = self.sharing.service()?.access;
         let url = format!("links/{token}/visits");
         let raw = self.sharing.call(&access, reqwest::Method::GET, &url, None).await?;
         let all: Vec<Visit> = serde_json::from_slice(&raw)?;
         // A service of an older version answers with something else.
-        Ok(all.into_iter().filter(|v| !v.id.is_empty()).collect())
+        let all: Vec<Visit> = all.into_iter().filter(|v| !v.id.is_empty()).collect();
+        let known = KnownVisits {
+            news,
+            at_ms: now_ms(),
+            all: all.clone(),
+        };
+        self.sharing.known.lock().unwrap().visits.insert(token.into(), known);
+        Ok(all)
     }
 
     fn known_link(&self, token: &str) -> TdResult<Link> {
@@ -1085,6 +1286,8 @@ impl DriveEngine {
             path: what.path.clone(),
             plain,
             playable,
+            by: self.pc_id()?,
+            at: now_ms(),
             ..Default::default()
         };
         let wanted = find(&*rt.index.read().await, what.kind, &mut source).unwrap_or_default();
@@ -1251,6 +1454,7 @@ impl DriveEngine {
 
     pub(crate) async fn run_sharing(self: Arc<Self>) {
         let mut updated = false;
+        let mut looked: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 _ = self.stopped() => return,
@@ -1258,6 +1462,16 @@ impl DriveEngine {
                 _ = tokio::time::sleep(Duration::from_secs(15)) => {}
             }
             if self.sharing.access().is_none() {
+                continue;
+            }
+            if self.sharing.is_resting() {
+                // It is silent: the user may have given it a new address.
+                if looked.is_none_or(|t| t.elapsed() > address::LOOK_EVERY) {
+                    looked = Some(tokio::time::Instant::now());
+                    if let Err(e) = self.follow_address().await {
+                        tracing::info!("No new address of the service: {e}");
+                    }
+                }
                 continue;
             }
             if !updated {
@@ -1315,6 +1529,11 @@ impl DriveEngine {
         }
         self.sharing.settled.notify_one();
         if now_ms() >= self.sharing.next_sweep_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.sharing.name().is_some() {
+                if let Err(e) = self.confirm_name().await {
+                    tracing::info!("The name in the address was not confirmed: {e}");
+                }
+            }
             let wait = match self.clean_copies().await {
                 Ok(()) => DAY_MS,
                 Err(e) => {
@@ -1365,26 +1584,53 @@ impl DriveEngine {
         if link.has_ended() {
             return self.empty_link(token, &have).await;
         }
-        let mut source = link.source();
-        let found = find(&*rt.index.read().await, link.state.kind, &mut source);
-        source.gone = found.is_none();
-        let name = match source.gone {
-            true => link.state.name.clone(),
-            false => base_of(&source.path),
+        let before = link.source();
+        let me = self.pc_id()?;
+        let theirs = !before.by.is_empty() && before.by != me;
+        let mut exchanged = false;
+        let (mut source, name, mut plan) = loop {
+            let mut source = before.clone();
+            let idx = rt.index.read().await;
+            let found = find(&idx, link.state.kind, &mut source);
+            source.gone = found.is_none();
+            let name = match source.gone {
+                true => link.state.name.clone(),
+                false => base_of(&source.path),
+            };
+            let found = found.unwrap_or_default();
+            let behind = theirs && lags_behind(&idx, &before, &have, &found, source.gone);
+            drop(idx);
+            let plan = plan(found, &have);
+            let same = plan.items == have && plan.todo.is_empty() && source.means(&before) && name == link.state.name;
+            if same || !(theirs || rt.other_pc_active()) {
+                break (source, name, plan);
+            }
+            // Both PCs have to know the same files before one of them changes what visitors see.
+            if !exchanged {
+                rt.sync_index().await?;
+                exchanged = true;
+                continue;
+            }
+            if behind && now_ms() - before.at < CATCH_UP_MS {
+                tracing::info!("A link has files of another PC that are not known here yet");
+                return Ok(());
+            }
+            break (source, name, plan);
         };
-        let mut plan = plan(found.unwrap_or_default(), &have);
         let all = plan.todo.len();
         if !source.plain {
             plan.todo.retain(|(_, n)| !is_encrypted(n));
         }
         let refused = plan.todo.len() < all;
         let want_playable = source.playable;
+        let moved = !source.means(&before);
+        (source.by, source.at) = (me, now_ms());
         let source = serde_json::to_string(&source)?;
         let mut items = plan.items;
         if !want_playable {
             items.iter_mut().for_each(|i| i.playable = None);
         }
-        if items != have || source != link.state.source || name != link.state.name {
+        if items != have || moved || name != link.state.name || !plan.todo.is_empty() {
             self.put_items(token, &items, Some((&source, &name))).await?;
         }
         // Telegram copies most files on its side, many at once.

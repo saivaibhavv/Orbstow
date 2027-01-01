@@ -282,16 +282,19 @@ impl Drop for Busy<'_> {
 }
 
 impl DriveEngine {
-    fn this_pc(&self) -> TdResult<Pc> {
+    /// Names this PC for the service.
+    pub(super) fn pc_id(&self) -> TdResult<String> {
         let known = self.config().pc_id;
-        let id = match known.is_empty() {
-            false => known,
-            true => {
-                let id = random_text(9);
-                self.change_config(|c| c.pc_id = id.clone())?;
-                id
-            }
-        };
+        if !known.is_empty() {
+            return Ok(known);
+        }
+        let id = random_text(9);
+        self.change_config(|c| c.pc_id = id.clone())?;
+        Ok(id)
+    }
+
+    fn this_pc(&self) -> TdResult<Pc> {
+        let id = self.pc_id()?;
         let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
         Ok(Pc { id, name })
     }
@@ -404,7 +407,7 @@ impl DriveEngine {
                 _ = tokio::time::sleep(wait) => {}
             }
             wait = LOOK_EVERY;
-            if self.sharing.access().is_none() || self.limiter.is_paused() {
+            if self.sharing.access().is_none() || self.sharing.is_resting() || self.limiter.is_paused() {
                 continue;
             }
             let listed = self.refresh_list(10 * LIST_FRESH_MS).await;

@@ -201,3 +201,39 @@ async fn files_that_are_gone_from_telegram_are_refused_clearly() {
     f.telegram.delete_message_remotely(&part);
     assert_eq!(f.status("GET", "/a.bin", &[], "").await, 410);
 }
+
+#[tokio::test]
+async fn rclone_cannot_delete_a_file_by_renaming_it_in_other_case() {
+    let f = Fixture::new().await;
+    let rclone = ("User-Agent", "rclone/v1.76.1");
+    assert_eq!(f.status("PUT", "/a.txt", &[rclone], "one").await, 201);
+    let to = format!("{}/A.txt", f.server.url());
+    // What it does for a rename: it looks for the target, deletes it, and moves the file.
+    assert_eq!(f.status("PROPFIND", "/A.txt", &[rclone, ("Depth", "0")], "").await, 404);
+    assert_eq!(f.status("DELETE", "/A.txt", &[rclone], "").await, 404);
+    assert_eq!(
+        f.status("MOVE", "/a.txt", &[rclone, ("Destination", &to)], "").await,
+        201
+    );
+    assert_eq!(f.status("PROPFIND", "/A.txt", &[rclone, ("Depth", "0")], "").await, 207);
+    // It finds what it has written under the name it used.
+    assert_eq!(f.status("PUT", "/a.TXT", &[rclone], "two").await, 204);
+    assert_eq!(f.status("PROPFIND", "/a.TXT", &[rclone, ("Depth", "0")], "").await, 207);
+    // For Windows' own client both are one name.
+    assert_eq!(f.status("PROPFIND", "/A.txt", &[("Depth", "0")], "").await, 207);
+    assert_eq!(
+        f.send("GET", "/a.TXT", &[rclone], "").await.text().await.unwrap(),
+        "two"
+    );
+    assert_eq!(
+        f.drive
+            .index
+            .read()
+            .await
+            .list("/")
+            .iter()
+            .filter(|n| !n.is_dir())
+            .count(),
+        1
+    );
+}

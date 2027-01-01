@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 use crate::engine::DriveEngine;
 use crate::error::{TdError, TdResult};
-use crate::pairing::url_of;
 use crate::util::now_ms;
 
 const AGAIN_MS: i64 = 10 * 60_000;
@@ -48,6 +47,13 @@ fn away<E>(_: E) -> TdError {
 }
 
 impl DriveEngine {
+    /// The service that sends codes and takes them back. With a name of the user's own that is the
+    /// one it leads to, and nobody else gets the code.
+    async fn service_named(&self, name: &str) -> TdResult<String> {
+        let first = self.services_named(name).await?.into_iter().next();
+        first.ok_or_else(|| away(()))
+    }
+
     /// Leaves the set-up at the service, after each start and after every change.
     pub(crate) async fn keep_owner_known(&self) {
         let Ok(mark) = self.setup_mark().await else { return };
@@ -106,7 +112,7 @@ impl DriveEngine {
 
     /// Lets the service send a code to the user's own chat.
     pub async fn request_login_code(&self, name: &str) -> TdResult<()> {
-        let url = url_of(name)?;
+        let url = self.service_named(name).await?;
         let res = self.sharing.http.post(format!("{url}/login")).send().await;
         match res.map_err(away)?.status() {
             s if s.is_success() => Ok(()),
@@ -124,7 +130,7 @@ impl DriveEngine {
     }
 
     pub(crate) async fn use_login_code(&self, name: &str, code: &str) -> TdResult<()> {
-        let url = url_of(name)?;
+        let url = self.service_named(name).await?;
         let body = serde_json::json!({ "code": code });
         let res = self.sharing.http.put(format!("{url}/login")).json(&body).send().await;
         let res = res.map_err(away)?;

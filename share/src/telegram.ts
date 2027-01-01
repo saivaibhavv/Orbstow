@@ -15,6 +15,8 @@ export const BLOCK = 512 * 1024;
 const CONNECTIONS = 2;
 const AHEAD = 8;
 const IDLE_MS = 20_000;
+/** Cloudflare cuts a connection that gets too much in one piece. 64 KiB worked, 256 KiB did not. */
+const WRITE = 32 * 1024;
 /** Blocks kept in memory: players ask for many small pieces that lie next to each other. */
 const KEEP = 32;
 
@@ -82,9 +84,10 @@ class Connection implements ITelegramConnection {
     this.#rest = this.#rest.subarray(n);
     return n;
   }
-  write(data: Uint8Array) {
-    // mtcute uses its buffer again at once.
-    return this.#writer.write(data.slice());
+  async write(data: Uint8Array) {
+    // All at once and as copies: the next message must not get in between, and mtcute uses its buffer again.
+    const all = Array.from({ length: Math.ceil(data.length / WRITE) }, (_, i) => this.#writer.write(data.slice(i * WRITE, (i + 1) * WRITE)));
+    await Promise.all(all);
   }
   close() {
     this.socket.close().catch(() => {});
@@ -123,8 +126,26 @@ interface Located {
 }
 
 export class NotThere extends Error {}
+/** Telegram wants a pause. */
+export class Slower extends Error {
+  constructor(readonly seconds: number) {
+    super(`Telegram asks to wait ${seconds} seconds`);
+  }
+}
+
+/** A file on its way to Telegram. */
+export interface Sending {
+  id: string;
+  size: number;
+}
+const BIG_FILE = 10 * 1024 * 1024;
 
 const isError = (e: unknown, name: string) => e instanceof Error && (e as { text?: string }).text?.startsWith(name);
+
+const slower = (e: unknown) => {
+  const wait = e instanceof Error && (e as { text?: string }).text?.match(/^FLOOD(?:_PREMIUM)?_WAIT_(\d+|%d)/);
+  return wait ? new Slower(Number(wait[1]) || Number((e as { seconds?: number }).seconds) || 5) : e;
+};
 
 export class Telegram {
   #client: Promise<BaseTelegramClient> | null = null;
@@ -178,6 +199,8 @@ export class Telegram {
     if (this.kv.get("bot") !== token) {
       const auth = await client.call({ _: "auth.importBotAuthorization", flags: 0, apiId, apiHash, botAuthToken: token });
       await client.notifyLoggedIn(auth);
+      // The keys to channels were those of the other bot.
+      for (const [k] of [...this.kv.list({ prefix: "peer:" })]) this.kv.delete(k);
       this.kv.put("bot", token);
     }
     return client;
@@ -201,6 +224,18 @@ export class Telegram {
     await (await c?.catch(() => null))?.destroy().catch(() => {});
   }
 
+  /** Does something in a channel. Telegram may refuse a key that was kept for long, so it is asked for once more. */
+  async #in<T>(client: BaseTelegramClient, id: string, f: (c: tl.RawInputChannel) => Promise<T>): Promise<T> {
+    const kept = this.kv.get<string>(`peer:${id}`) !== undefined;
+    try {
+      return await f(await this.#channel(client, id));
+    } catch (e) {
+      if (!kept || !(isError(e, "CHANNEL_INVALID") || isError(e, "PEER_ID_INVALID"))) throw e;
+      this.kv.delete(`peer:${id}`);
+      return f(await this.#channel(client, id));
+    }
+  }
+
   /** Each account has its own key to a channel. A bot may ask for its key by number. */
   async #channel(client: BaseTelegramClient, id: string): Promise<tl.RawInputChannel> {
     const name = `peer:${id}`;
@@ -221,11 +256,7 @@ export class Telegram {
     let found = this.#files.get(key);
     if (!found) {
       found = (async () => {
-        const r = await client.call({
-          _: "channels.getMessages",
-          channel: await this.#channel(client, part.c),
-          id: [{ _: "inputMessageID", id: part.m }],
-        });
+        const r = await this.#in(client, part.c, (channel) => client.call({ _: "channels.getMessages", channel, id: [{ _: "inputMessageID", id: part.m }] }));
         const m = "messages" in r ? r.messages[0] : undefined;
         const d = m?._ === "message" && m.media?._ === "messageMediaDocument" ? m.media.document : undefined;
         if (d?._ !== "document") throw new NotThere("This file is no longer on Telegram");
@@ -275,6 +306,67 @@ export class Telegram {
   /** Signs in and looks a file up. Fails when the bot, its channel or the message is gone. */
   check(part?: Part): Promise<number> {
     return this.#use(async (c) => (part ? (await this.#locate(c, part)).size : 0));
+  }
+
+  /** Sends blocks that lie next to each other. `at` is where they begin in the file. */
+  async save(f: Sending, at: number, data: Uint8Array): Promise<void> {
+    const [count, fileId] = [Math.ceil(f.size / BLOCK), Long.fromString(f.id)];
+    await this.#use(async (client) => {
+      const send = async (n: number) => {
+        const bytes = data.subarray(n * BLOCK - at, (n + 1) * BLOCK - at);
+        const part = { fileId, filePart: n, bytes };
+        const ok = await client.call(f.size > BIG_FILE ? { _: "upload.saveBigFilePart", ...part, fileTotalParts: count } : { _: "upload.saveFilePart", ...part }, { kind: "upload", timeout: 60_000, maxRetryCount: 3 });
+        if (!ok) throw new Error("Telegram did not store a part of the file");
+      };
+      const all = Array.from({ length: Math.ceil(data.length / BLOCK) }, (_, i) => send(at / BLOCK + i));
+      const bad = (await Promise.allSettled(all)).find((r) => r.status === "rejected");
+      if (bad) throw slower(bad.reason);
+    });
+  }
+
+  /** Posts a file whose blocks are all there. Returns the number of the message. */
+  post(chat: string, f: Sending, name: string, type: string, caption: string): Promise<number> {
+    return this.#use(async (client) => {
+      const parts = Math.ceil(f.size / BLOCK);
+      const id = Long.fromString(f.id);
+      const r = await this.#in(client, chat, (channel) =>
+        client.call({
+          _: "messages.sendMedia",
+          silent: true,
+          peer: { ...channel, _: "inputPeerChannel" },
+          media: {
+            _: "inputMediaUploadedDocument",
+            forceFile: true,
+            file: f.size > BIG_FILE ? { _: "inputFileBig", id, parts, name } : { _: "inputFile", id, parts, name, md5Checksum: "" },
+            mimeType: type,
+            attributes: [{ _: "documentAttributeFilename", fileName: name }],
+          },
+          message: caption,
+          // The same number for the same file, so it is never posted twice.
+          randomId: id,
+        }),
+      ).catch((e) => {
+        throw slower(e);
+      });
+      const sent = "updates" in r ? r.updates.find((u) => u._ === "updateNewChannelMessage") : undefined;
+      const m = sent?._ === "updateNewChannelMessage" && sent.message._ === "message" ? sent.message : undefined;
+      const d = m?.media?._ === "messageMediaDocument" ? m.media.document : undefined;
+      if (!m || d?._ !== "document") throw new Error("Telegram did not confirm the file");
+      if (d.size !== f.size) {
+        await this.#delete(client, chat, [m.id]);
+        throw new Error("Telegram stored an incomplete file");
+      }
+      return m.id;
+    });
+  }
+
+  async #delete(client: BaseTelegramClient, chat: string, ids: number[]) {
+    await this.#in(client, chat, (channel) => client.call({ _: "channels.deleteMessages", channel, id: ids }));
+  }
+
+  /** Only messages of this bot can be deleted. */
+  delete(chat: string, ids: number[]): Promise<void> {
+    return this.#use((client) => this.#delete(client, chat, ids));
   }
 
   /** Streams bytes `[start, end)` of a file in parts. Stops asking when the reader goes away. */

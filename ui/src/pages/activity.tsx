@@ -13,7 +13,7 @@ import { SegmentedControl } from "@/knowns/ui/segmented-control";
 import { PageHeader, useAction, useConfirm } from "@/components/common";
 import { FileIcon } from "@/components/media-tiles";
 import { api } from "@/lib/api";
-import { age, ago, bytes, plural, remaining, speed } from "@/lib/format";
+import { age, ago, bytes, plural, remaining, speed, waitFor } from "@/lib/format";
 import { useSnap } from "@/lib/store";
 import type { QueueItem, QueueStatus } from "@/lib/types";
 
@@ -56,7 +56,7 @@ function detail(q: QueueItem): string {
   }
   if (q.status === "conflict") return "Changed on two PCs at the same time. Which one do you want to keep?";
   const wait = q.retry_at_ms ? Math.ceil((q.retry_at_ms - Date.now()) / 1000) : 0;
-  return [bytes(q.total_bytes), q.detail, q.status === "retrywait" && wait > 0 && `next try in ${wait} s`].filter(Boolean).join(" · ");
+  return [bytes(q.total_bytes), q.detail, q.status === "retrywait" && wait > 0 && `next try in ${waitFor(wait)}`].filter(Boolean).join(" · ");
 }
 
 function Row({ item: q, showDrive }: { item: QueueItem; showDrive: boolean }) {
@@ -335,7 +335,7 @@ export function ActivityPage() {
       <PageHeader title="Activity" />
       <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
         {wait > 0 && (
-          <Alert tone="warning" title={`Telegram asks to wait ${wait} seconds`}>
+          <Alert tone="warning" title={`Telegram asks to wait ${waitFor(wait)}`}>
             Uploads continue on their own afterwards.
           </Alert>
         )}

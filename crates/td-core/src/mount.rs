@@ -92,6 +92,38 @@ pub fn letter_in_use(letter: &str) -> bool {
     letter_bit(letter).is_some_and(|b| drive_mask() & b != 0)
 }
 
+/// A stick or another program can take the letter while rclone is still starting.
+#[cfg(windows)]
+fn is_rclone_drive(letter: &str) -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    if !letter_in_use(letter) {
+        return false;
+    }
+    let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    let mut name = [0u16; 64];
+    // SAFETY: both buffers outlive the call, and `root` ends with a zero.
+    let ok = unsafe {
+        let len = name.len() as u32;
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            len,
+        )
+    };
+    ok != 0 && String::from_utf16_lossy(&name).contains("rclone")
+}
+
+#[cfg(not(windows))]
+fn is_rclone_drive(letter: &str) -> bool {
+    letter_in_use(letter)
+}
+
 /// `h`, `H:` and `H:\` all mean `H`. A to C are reserved by Windows.
 pub fn normalize_letter(raw: &str) -> TdResult<String> {
     let t = raw.trim().trim_end_matches(['\\', '/', ':']);
@@ -200,12 +232,56 @@ impl Mount {
             label.trim()
         };
 
-        let mut cmd = Command::new(exe);
+        if unsaved_files(&req.cache_dir) > 0 {
+            if let Err(e) = Self::send_rest(req, exe, &conf, &log).await {
+                tracing::warn!("Unsaved files were not handed over before connecting: {e}");
+            }
+        }
+        let mut cmd = Self::rclone(req, exe, &conf, &log, &control)?;
         cmd.arg("mount").arg(format!("{REMOTE}:")).arg(format!("{letter}:"));
+        cmd.arg(format!("--volname={label}"));
+        // Otherwise Windows takes "a.txt" and "A.txt" for two files, and refuses to change the case of a folder's name.
+        cmd.arg("--mount-case-insensitive=true");
+        // Windows checks a program for viruses before it returns from starting it.
+        let mut child = tokio::task::spawn_blocking(move || cmd.spawn())
+            .await
+            .map_err(|e| TdError::Mount(format!("rclone could not be started: {e}")))?
+            .map_err(|e| TdError::Mount(format!("rclone could not be started: {e}")))?;
+        #[cfg(windows)]
+        let job = kill_with_this_process(&child);
+        #[cfg(not(windows))]
+        let job = None;
+
+        let mut patience = Patience::new();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Err(TdError::Mount(format!("rclone stopped ({status}). {}", log_tail(&log))));
+            }
+            if is_rclone_drive(letter) && tokio::fs::metadata(format!("{letter}:\\")).await.is_ok() {
+                return Ok(Kind::Rclone {
+                    child: Box::new(child),
+                    control,
+                    cache_dir: req.cache_dir.clone(),
+                    job,
+                });
+            }
+            if patience.is_over(|| control.is_listening()).await {
+                let _ = child.kill().await;
+                return Err(TdError::Mount(format!(
+                    "{letter}: did not become ready. {}",
+                    log_tail(&log)
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// What is common to all uses of rclone. Other options would give its cache another meaning.
+    fn rclone(req: &MountRequest<'_>, exe: &Path, conf: &Path, log: &Path, control: &Control) -> TdResult<Command> {
+        let mut cmd = Command::new(exe);
         cmd.arg(format!("--config={}", conf.display()));
         cmd.arg(format!("--cache-dir={}", req.cache_dir.display()));
-        cmd.arg(format!("--temp-dir={}", tmp.display()));
-        cmd.arg(format!("--volname={label}"));
+        cmd.arg(format!("--temp-dir={}", req.cache_dir.join("tmp").display()));
         cmd.args([
             // Everything is on this PC, so listings can be refreshed often.
             "--dir-cache-time=10s",
@@ -244,44 +320,66 @@ impl Mount {
         }
         // Not as arguments: command lines are visible to other programs.
         cmd.env("RCLONE_RC_USER", "td").env("RCLONE_RC_PASS", &control.password);
-        let err = std::fs::File::create(&log)?;
+        let err = std::fs::File::create(log)?;
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(err);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         // Whoever stops waiting for this function also ends rclone.
         cmd.kill_on_drop(true);
-        // Windows checks a program for viruses before it returns from starting it.
+        Ok(cmd)
+    }
+
+    /// Hands over the files that were not saved when the app ended. A mounted rclone does that as well, but until it
+    /// reads a folder again, such a file looks empty there, and a program that adds something to it loses the rest
+    /// (rclone issue 9876). So it happens before there is a drive letter.
+    async fn send_rest(req: &MountRequest<'_>, exe: &Path, conf: &Path, log: &Path) -> TdResult<()> {
+        const STUCK: Duration = Duration::from_secs(20);
+        let control = Control::new()?;
+        let mut cmd = Self::rclone(req, exe, conf, log, &control)?;
+        // Something has to open the files. Nobody knows the password of this server.
+        cmd.args(["serve", "webdav", "--addr=127.0.0.1:0"])
+            .arg(format!("{REMOTE}:"));
+        cmd.env("RCLONE_USER", "td").env("RCLONE_PASS", &control.password);
+        let failed = |e: String| TdError::Mount(format!("rclone could not be started: {e}"));
         let mut child = tokio::task::spawn_blocking(move || cmd.spawn())
             .await
-            .map_err(|e| TdError::Mount(format!("rclone could not be started: {e}")))?
-            .map_err(|e| TdError::Mount(format!("rclone could not be started: {e}")))?;
+            .map_err(|e| failed(e.to_string()))?
+            .map_err(|e| failed(e.to_string()))?;
         #[cfg(windows)]
-        let job = kill_with_this_process(&child);
-        #[cfg(not(windows))]
-        let job = None;
+        let _job = kill_with_this_process(&child);
 
         let mut patience = Patience::new();
+        let mut quiet_since = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
-                return Err(TdError::Mount(format!("rclone stopped ({status}). {}", log_tail(&log))));
+                return Err(TdError::Mount(format!("rclone stopped ({status}). {}", log_tail(log))));
             }
-            if letter_in_use(letter) && tokio::fs::metadata(format!("{letter}:\\")).await.is_ok() {
-                return Ok(Kind::Rclone {
-                    child: Box::new(child),
-                    control,
-                    cache_dir: req.cache_dir.clone(),
-                    job,
-                });
-            }
-            if patience.is_over(|| control.is_listening()).await {
-                let _ = child.kill().await;
-                return Err(TdError::Mount(format!(
-                    "{letter}: did not become ready. {}",
-                    log_tail(&log)
-                )));
+            if let Ok(v) = control.call("vfs/stats").await {
+                let n = |k: &str| v["diskCache"][k].as_u64().unwrap_or(0);
+                if n("uploadsInProgress") + n("uploadsQueued") == 0 {
+                    break;
+                }
+                if n("uploadsInProgress") > 0 {
+                    quiet_since = Instant::now();
+                }
+                // What cannot be sent now is tried again by the mounted rclone.
+                if quiet_since.elapsed() > STUCK {
+                    tracing::warn!("Some unsaved files could not be handed over yet");
+                    break;
+                }
+            } else if patience.is_over(|| control.is_listening()).await {
+                return Err(TdError::Mount(format!("rclone did not answer. {}", log_tail(log))));
+            } else {
+                quiet_since = Instant::now();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let asked = control.call("core/quit").await.is_ok();
+        let wait = Duration::from_secs(if asked { 8 } else { 0 });
+        if tokio::time::timeout(wait, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        Ok(())
     }
 
     async fn start_native(letter: &str, req: &MountRequest<'_>) -> TdResult<()> {

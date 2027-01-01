@@ -133,6 +133,11 @@ impl DriveRuntime {
         unpack(&raw).ok()
     }
 
+    /// The newest backup whose content this PC has.
+    pub(crate) fn snapshot(&self) -> i32 {
+        self.base_msg()
+    }
+
     fn base_msg(&self) -> i32 {
         self.db.get("base_msg").and_then(|s| s.parse().ok()).unwrap_or(0)
     }
@@ -368,6 +373,7 @@ impl DriveRuntime {
         ours.nodes.len() == theirs.nodes.len()
             && ours.meta.folders.len() == theirs.meta.folders.len()
             && ours.meta.look == theirs.meta.look
+            && ours.meta.web_op == theirs.meta.web_op
             && ours.nodes.iter().zip(&theirs.nodes).all(|(a, b)| {
                 let copies = |n: &Node| n.parts.iter().filter(|p| p.copy.is_some()).count();
                 a.path == b.path && a.mtime == b.mtime && same_parts(a, b) && copies(a) == copies(b)

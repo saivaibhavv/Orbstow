@@ -5,7 +5,9 @@ export type Open = Extract<Shown, { state: "open" }>;
 export type Item = Open["items"][number];
 export type Kind = "video" | "audio" | "image" | "pdf" | "text" | "code" | "table" | "archive" | "other";
 
-export const here = location.pathname.replace(/\/$/, "");
+/** Where the files come from: a link, or a drive on the page with all files. */
+export let here = location.pathname.replace(/\/$/, "");
+export const serveFrom = (place: string) => void (here = place);
 export const last = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 /** The version keeps a browser from mixing pieces of an old and a new file. */
 export const urlOf = (f: Item, q = "") => `${here}/f/${encodeURIComponent(f.path)}?v=${encodeURIComponent(f.version)}${q}`;

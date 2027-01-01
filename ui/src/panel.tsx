@@ -9,7 +9,7 @@ import { Logo } from "@/components/logo";
 import { FileIcon } from "@/components/media-tiles";
 import { api, messageOf } from "@/lib/api";
 import { setSystemReduced } from "@/lib/effects";
-import { bytes, plural, remaining, speed } from "@/lib/format";
+import { bytes, plural, remaining, speed, waitFor } from "@/lib/format";
 import { connect, refresh, useReady, useSnap } from "@/lib/store";
 import { setTheme } from "@/lib/theme";
 import type { DriveHealth } from "@/lib/types";
@@ -214,7 +214,7 @@ function Panel() {
             </Button>
           </div>
         )}
-        {wait > 0 && <p className="px-4 py-2.5 text-[12.5px] text-amber-600 dark:text-amber-400">Telegram asks to wait {wait} seconds. Uploads continue afterwards.</p>}
+        {wait > 0 && <p className="px-4 py-2.5 text-[12.5px] text-amber-600 dark:text-amber-400">Telegram asks to wait {waitFor(wait)}. Uploads continue afterwards.</p>}
 
         {signedIn ? (
           <>

@@ -15,6 +15,7 @@ import { Switch } from "@/knowns/ui/switch";
 import { useToast } from "@/knowns/ui/toast";
 import { api, ApiError, messageOf } from "@/lib/api";
 import { baseName, bytes, count, plural } from "@/lib/format";
+import { useFresh } from "@/lib/fresh";
 import { useSnap } from "@/lib/store";
 import type { Shareable, SharedLink, ShareTarget, LinkSettings } from "@/lib/types";
 import { useAction } from "./common";
@@ -370,29 +371,22 @@ export function SharePanel({ target, link, onChange }: { target: ShareTarget; li
   // A late answer must not undo a change that was made meanwhile.
   const asked = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (late: () => boolean) => {
     const turn = ++asked.current;
     try {
       const r = await api.shareable(drive_id, path);
-      if (turn !== asked.current) return;
+      if (late() || turn !== asked.current) return;
       setWhat(r);
       setError(null);
     } catch (e) {
-      if (turn !== asked.current) return;
+      if (late() || turn !== asked.current) return;
       // Windows hands a file over a few seconds after it was saved.
       if (e instanceof ApiError && e.code === "not-found") setMissing((n) => n + 1);
       else setError(messageOf(e));
     }
   }, [drive_id, path]);
 
-  useEffect(() => {
-    void load();
-    const t = setInterval(() => !document.hidden && void load(), EVERY);
-    return () => {
-      asked.current++;
-      clearInterval(t);
-    };
-  }, [load, ready, jobs]);
+  useFresh(load, EVERY, `${ready} ${jobs}`);
 
   if (!what) {
     const problem = error ?? (missing > 5 ? `“${baseName(path)}” is not there any more.` : null);

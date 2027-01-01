@@ -1,5 +1,5 @@
 import { Bot, ChevronDown, Download, Eye, Laptop, MapPin, Smartphone, Tablet, Tv, type LucideIcon } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useCallback, useId, useState } from "react";
 import { Fold } from "@/knowns/lib/motion";
 import { cn, focusRing } from "@/knowns/lib/utils";
 import { Alert } from "@/knowns/ui/alert";
@@ -9,6 +9,7 @@ import { SkeletonList } from "@/knowns/ui/skeleton";
 import { api, messageOf } from "@/lib/api";
 import { countryOf, deviceOf, languageOf, placeOf, type DeviceKind } from "@/lib/device";
 import { ago, baseName, count, dateTime, plural } from "@/lib/format";
+import { useFresh } from "@/lib/fresh";
 import type { SharedLink, Visit } from "@/lib/types";
 
 const EVERY = 5_000;
@@ -67,29 +68,20 @@ function Visitors({ link }: { link: SharedLink }) {
   const [error, setError] = useState<string | null>(null);
   const [all, setAll] = useState(false);
   const { token } = link;
-  useEffect(() => {
-    let over = false;
-    let t: ReturnType<typeof setTimeout>;
-    const load = async () => {
-      if (!document.hidden) {
-        try {
-          const v = await api.linkVisits(token);
-          if (over) return;
-          setVisits(v);
-          setError(null);
-        } catch (e) {
-          if (!over) setError(messageOf(e));
-        }
+  const load = useCallback(
+    async (late: () => boolean) => {
+      try {
+        const v = await api.linkVisits(token);
+        if (late()) return;
+        setVisits(v);
+        setError(null);
+      } catch (e) {
+        if (!late()) setError(messageOf(e));
       }
-      // Only after the answer, so that a slow one never replaces a newer one.
-      if (!over) t = setTimeout(() => void load(), EVERY);
-    };
-    void load();
-    return () => {
-      over = true;
-      clearTimeout(t);
-    };
-  }, [token]);
+    },
+    [token],
+  );
+  useFresh(load, EVERY);
 
   if (error && !visits) return <div className="border-t p-4"><Alert tone="danger">{error}</Alert></div>;
   if (!visits) return <div className="border-t p-4"><SkeletonList rows={2} label="Loading visits" /></div>;

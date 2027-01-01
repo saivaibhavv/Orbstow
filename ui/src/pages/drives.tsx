@@ -12,7 +12,7 @@ import { DriveList } from "@/components/drive-list";
 import { FolderBackup } from "@/components/folder-backup";
 import { MediaTiles } from "@/components/media-tiles";
 import { api } from "@/lib/api";
-import { age, bytes, plural } from "@/lib/format";
+import { age, bytes, plural, waitFor } from "@/lib/format";
 import { useNav } from "@/lib/nav";
 import { useActiveDrive, useSnap } from "@/lib/store";
 
@@ -144,7 +144,7 @@ export function DrivesPage() {
     <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
       <h1 className="sr-only">Drives</h1>
       {wait > 0 && (
-        <Alert tone="warning" title={`Telegram asks to wait ${wait} seconds`}>
+        <Alert tone="warning" title={`Telegram asks to wait ${waitFor(wait)}`}>
           Uploads continue on their own afterwards.
         </Alert>
       )}
