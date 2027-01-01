@@ -509,6 +509,7 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, dir: &str, big: &[u8], links: &
         let got = r.bytes().await?;
         ensure!(&got[4..8] == b"ftyp", "the copy is no MP4 file");
         println!("it plays in the browser      {:?}", t.elapsed());
+        look_from_outside("ORBSTOW_FILM_HOLD", &f.url).await?;
         if let Ok(to) = std::env::var("ORBSTOW_FILM_COPY") {
             fs::write(to, &got)?;
         }
@@ -1152,15 +1153,20 @@ async fn hold(url: &str, size: usize) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     println!("a large file by link         {:?}", t.elapsed());
-    // For a look at it from outside.
-    if let Ok(s) = std::env::var("ORBSTOW_HOLD") {
-        println!("for {s} s: {url}");
-        tokio::time::sleep(Duration::from_secs(s.parse()?)).await;
-    }
+    look_from_outside("ORBSTOW_HOLD", url).await?;
     let t = Instant::now();
     let got = fetch(&file).await?;
     ensure!(got.len() == size, "the file is not complete");
     println!("through 12 connections       {}", rate(size, t.elapsed()));
+    Ok(())
+}
+
+/// Keeps a link open for as many seconds as `var` says, for a look at it in a browser.
+async fn look_from_outside(var: &str, url: &str) -> Result<()> {
+    if let Ok(s) = std::env::var(var) {
+        println!("for {s} s: {url}");
+        tokio::time::sleep(Duration::from_secs(s.parse()?)).await;
+    }
     Ok(())
 }
 
