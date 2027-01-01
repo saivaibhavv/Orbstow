@@ -350,13 +350,16 @@ async fn propfind(d: &DriveRuntime, headers: &HeaderMap, prefix: &str, path: &st
 fn xml_value(xml: &[u8], names: &[&str]) -> Option<String> {
     use quick_xml::events::Event;
     let mut r = quick_xml::Reader::from_reader(xml);
-    let (mut buf, mut inside) = (Vec::new(), false);
+    let (mut buf, mut found) = (Vec::new(), None::<String>);
     loop {
-        match r.read_event_into(&mut buf).ok()? {
-            Event::Start(e) => inside = names.iter().any(|n| *n == e.local_name().as_ref()),
-            Event::Text(t) if inside => return Some(t.trim().to_string()),
-            Event::End(_) => inside = false,
-            Event::Eof => return None,
+        match (r.read_event_into(&mut buf).ok()?, &mut found) {
+            (Event::Start(e), _) => {
+                found = names.iter().any(|n| *n == e.local_name().as_ref()).then(String::new);
+            }
+            (Event::Text(t), Some(text)) => text.push_str(&t),
+            (Event::GeneralRef(c), Some(text)) => text.extend(c.resolve_char_ref().ok().flatten()),
+            (Event::End(_), Some(text)) => return Some(text.trim().to_string()),
+            (Event::Eof, _) => return None,
             _ => {}
         }
         buf.clear();
@@ -446,6 +449,8 @@ mod tests {
     fn modification_time_is_found_in_any_namespace() {
         let x = br#"<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><lastmodified xmlns="DAV:">1700000000</lastmodified></D:prop></D:set></D:propertyupdate>"#;
         assert_eq!(xml_value(x, &["lastmodified"]).as_deref(), Some("1700000000"));
+        let x = b"<a><lastmodified>17&#48;0</lastmodified></a>";
+        assert_eq!(xml_value(x, &["lastmodified"]).as_deref(), Some("1700"));
         assert_eq!(xml_value(b"<a>", &["lastmodified"]), None);
     }
 }
