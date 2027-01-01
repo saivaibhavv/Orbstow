@@ -1,19 +1,29 @@
+# Small updates come together once a month. Major versions often need changes in the code, so they are
+# done by hand. Security fixes are proposed at any time, whatever their version.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       rust:
         patterns: ["*"]
+        update-types: [patch]
   - package-ecosystem: npm
     directory: /ui
     schedule:
       interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       ui:
         patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:

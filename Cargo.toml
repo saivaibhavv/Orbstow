@@ -33,7 +33,7 @@ pbkdf2 = { version = "0.12", features = ["simple"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 urlencoding = "2"
-quick-xml = "0.37"
+quick-xml = "0.43"
 mime_guess = "2"
 directories = "6"
 qrcode = "0.14"
