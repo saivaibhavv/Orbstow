@@ -499,13 +499,22 @@ export class Files extends DurableObject<Env> {
     });
   }
 
-  posted(up: string, n: number): Part | null {
-    return this.sql.exec<Part & Record<string, SqlStorageValue>>("SELECT c, m, size FROM posted WHERE up = ? AND n = ?", up, n).toArray()[0] ?? null;
+  /** The file is complete, or this part of it is there. */
+  posted(up: string, n: number): boolean {
+    return this.#isDone(up) === true || this.sql.exec("SELECT 1 FROM posted WHERE up = ? AND n = ?", up, n).toArray().length > 0;
   }
 
-  /** Notes a message of an upload. False when the upload was stopped meanwhile. */
+  /** True for a complete upload, false for one that was stopped. */
+  #isDone(up: string): boolean | null {
+    const [f] = this.sql.exec<{ path: string }>("SELECT path FROM finished WHERE up = ?", up).toArray();
+    return f ? !!f.path : null;
+  }
+
+  /** Notes a message of an upload. False when the upload was stopped meanwhile, and the message is not needed. */
   keep(up: string, n: number, p: Part): boolean {
-    if (this.sql.exec("SELECT 1 FROM finished WHERE up = ?", up).toArray().length) return false;
+    // A request that came twice: the file may have this very message, so it must stay.
+    const done = this.#isDone(up);
+    if (done !== null) return done;
     this.sql.exec("INSERT OR REPLACE INTO posted VALUES (?, ?, ?, ?, ?, ?)", up, n, p.c, p.m, p.size, Date.now());
     return true;
   }

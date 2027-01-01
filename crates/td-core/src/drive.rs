@@ -459,7 +459,7 @@ impl DriveRuntime {
     /// No message waits for its deletion.
     #[doc(hidden)]
     pub fn nothing_to_delete(&self) -> TdResult<bool> {
-        Ok(self.db.due_garbage(0, 1)?.is_empty())
+        Ok(self.db.all_garbage()?.is_empty())
     }
 
     /// Deletes messages that no file uses. Anything still referenced is simply forgotten here.

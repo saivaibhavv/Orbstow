@@ -391,9 +391,11 @@ impl DriveEngine {
         let me = self.clone();
         tokio::spawn(async move {
             // After an update, a restart or a crash a drive comes back as the user left it.
-            let before = me.connected.lock().unwrap().clone();
-            let wanted = |d: &&DriveProfile| d.auto_mount || before.contains(&d.id);
-            for d in me.config().drives.iter().filter(wanted) {
+            for d in &me.config().drives {
+                // Asked for each drive anew: the user may have signed out while another one was connecting.
+                if !d.auto_mount && !me.connected.lock().unwrap().contains(&d.id) {
+                    continue;
+                }
                 let _ = me.mount(&d.id).await; // failures are shown on the drive's card
             }
         });

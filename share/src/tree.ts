@@ -14,8 +14,8 @@ export interface Body {
 }
 
 /**
- * What was there when the user made the change, so nobody touches another file with the same name. `mark` is its first
- * message: a PC may store an upload with another time, and may move a file to another channel, but never both.
+ * What was there when the user made the change, so nobody touches another file with the same name. `mark` names all its
+ * messages: a PC may store an upload with another time, and may move a file to another channel, but never both.
  */
 export type Seen = [size: number, mtime: number, mark: string | null];
 export type Op =
@@ -45,7 +45,7 @@ export const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) |
 export const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 export const join = (dir: string, name: string) => (dir === ROOT ? `/${name}` : `${dir}/${name}`);
 export const inTrash = (path: string) => `${keyOf(path)}/`.startsWith(`${keyOf(TRASH)}/`);
-const markOf = (n: Node) => (n.parts?.[0] ? `${n.parts[0].c}:${n.parts[0].m}` : null);
+const markOf = (n: Node) => n.parts?.map((p) => `${p.c}:${p.m}`).join() || null;
 /** Whether this is still what the user saw. Folders have no `is`. */
 const fits = (n: Node, is: Seen | undefined) => (is ? !n.dir && n.size === is[0] && (n.mtime === is[1] || (is[2] !== null && is[2] === markOf(n))) : n.dir);
 const within = (path: string, dir: string) => `${keyOf(path)}/`.startsWith(dir === ROOT ? ROOT : `${keyOf(dir)}/`);
@@ -54,14 +54,17 @@ const LONGEST = 240;
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
 const SYSTEM = /^(\$recycle\.bin|system volume information|recycler|\$extend|found\.000|\.trash)$/i;
 
+/** Half an emoji. No PC can read a change with such a name, and every later change would wait behind it. */
+const BROKEN = /\p{Surrogate}/u;
+
 /** The same rules as in Windows, because the file ends up on a drive there. */
 export function isName(name: string): boolean {
-  return !!name && name.length <= LONGEST && !/[<>:"/\\|?*\u0000-\u001f]/.test(name) && !/[. ]$|^ | {2}/.test(name) && !RESERVED.test(name);
+  return !!name && name.length <= LONGEST && !BROKEN.test(name) && !/[<>:"/\\|?*\u0000-\u001f]/.test(name) && !/[. ]$|^ | {2}/.test(name) && !RESERVED.test(name);
 }
 
 /** `/A/b.txt`, without tricks. */
 export function isPath(path: unknown): path is string {
-  return typeof path === "string" && path.length <= 4_000 && path.startsWith("/") && (path === ROOT || path.slice(1).split("/").every((n) => !!n && n !== "." && n !== ".."));
+  return typeof path === "string" && path.length <= 4_000 && !BROKEN.test(path) && path.startsWith("/") && (path === ROOT || path.slice(1).split("/").every((n) => !!n && n !== "." && n !== ".."));
 }
 
 /** May the page write here? */
@@ -107,7 +110,8 @@ export class Tree {
     const [stem, ext] = dot > 0 && name.length - dot < 40 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
     for (let i = 2; ; i++) {
       const more = ` (${i})${ext}`;
-      const next = join(parentOf(path), stem.slice(0, Math.max(1, LONGEST - more.length)).trimEnd() + more);
+      const short = stem.slice(0, Math.max(1, LONGEST - more.length)).replace(/\p{Surrogate}$/u, "");
+      const next = join(parentOf(path), short.trimEnd() + more);
       if (!this.get(next)) return next;
     }
   }

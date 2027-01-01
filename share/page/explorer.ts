@@ -54,6 +54,17 @@ let clip: { drive: string; paths: string[]; cut: boolean } | null = null;
 let sort = (keep.get("files-sort") ?? "name") as Sort;
 if (!(sort in SORTS)) sort = "name";
 let down = keep.get("files-down") === "yes";
+/** The order that the user chose, for the list and for the way from file to file. */
+export function inOrder(a: Entry, b: Entry, trash: unknown = false): number {
+  if (!a.dir !== !b.dir) return a.dir ? -1 : 1;
+  const type = (e: Entry) => typeName(itemOf(`/${e.name}`, e));
+  const d =
+    sort === "date" ? (trash === true ? (a.deleted ?? 0) - (b.deleted ?? 0) : a.mtime - b.mtime)
+    : sort === "size" ? (a.size ?? 0) - (b.size ?? 0)
+    : sort === "type" && !a.dir ? order.compare(type(a), type(b))
+    : 0;
+  return (d || order.compare(a.name, b.name)) * (down ? -1 : 1);
+}
 /** What was chosen when the user opened a file, to go on from there. */
 let last: { where: string; name: string; y: number } | null = null;
 
@@ -126,17 +137,8 @@ export function explorer(into: HTMLElement, drive: DriveShown, path: string, way
   }
 
   function arrange() {
-    const by = (a: Line, b: Line) => {
-      if (!a.e.dir !== !b.e.dir) return a.e.dir ? -1 : 1;
-      const d =
-        sort === "date" ? (trash ? (a.e.deleted ?? 0) - (b.e.deleted ?? 0) : a.e.mtime - b.e.mtime)
-        : sort === "size" ? a.item.size - b.item.size
-        : sort === "type" && !a.e.dir ? order.compare(typeName(a.item), typeName(b.item))
-        : 0;
-      return (d || order.compare(a.e.name, b.e.name)) * (down ? -1 : 1);
-    };
     const all = found ? found.lines : entries.map((e): Line => ({ e, path: join(path, e.name), item: itemOf(join(path, e.name), e) }));
-    lines = [...all].sort(by);
+    lines = [...all].sort((a, b) => inOrder(a.e, b.e, trash));
     const there = new Set(lines.map((l) => l.path));
     for (const p of chosen) if (!there.has(p)) chosen.delete(p);
     if (!there.has(focus)) focus = "";

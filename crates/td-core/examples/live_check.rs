@@ -662,7 +662,10 @@ async fn bots_in(e: &DriveEngine, rooms: &[ChatRef]) -> Result<usize> {
 async fn rooms_of(rt: &DriveRuntime) -> Vec<ChatRef> {
     let idx = rt.index.read().await;
     let m = idx.meta();
-    let all = m.home.iter().chain(m.folders.values().map(|f| &f.chat));
+    let all = m
+        .home
+        .iter()
+        .chain(m.folders.values().filter(|f| !f.detached).map(|f| &f.chat));
     all.cloned().collect()
 }
 
@@ -1424,14 +1427,18 @@ async fn main() -> Result<()> {
     let account = e.config().accounts[0].id.clone();
     let client = e.accounts().get(&account).context("signed out")?;
     let storage = DriveStorage::new(e.accounts(), Some(account));
-    for d in e.config().drives {
-        e.remove_drive(&d.id, true).await?; // also removes the Telegram folder
+    let cleaned = async {
+        for d in e.config().drives {
+            e.remove_drive(&d.id, true).await?; // also removes the Telegram folder
+        }
+        delete_test_channels(&client, &storage, &tags).await
     }
-    delete_test_channels(&client, &storage, &tags).await?;
+    .await;
     let chat = e.config().accounts[0].user_id;
     e.shutdown().await;
     if let Some(k) = kept {
         k.put_back(chat).await?;
     }
+    cleaned?;
     result
 }

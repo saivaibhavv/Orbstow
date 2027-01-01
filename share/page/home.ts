@@ -2,7 +2,7 @@
 import type { DriveShown, Home } from "../src/types";
 import { dialog } from "./dialog";
 import { bytes, clock, h, icon, keep, toast, tool, waiting, type Icon } from "./dom";
-import { explorer, itemOf, nameOf, parentOf, pickFolder, ROOT, TRASH, type Explorer } from "./explorer";
+import { explorer, inOrder, itemOf, nameOf, parentOf, pickFolder, ROOT, TRASH, type Explorer } from "./explorer";
 import { listen } from "./live";
 import { badge, kindOf, serveFrom, type Item, type Open } from "./model";
 import * as uploads from "./uploads";
@@ -236,7 +236,7 @@ async function open(d: DriveShown, path: string) {
 }
 
 let opened: Item | null = null;
-const filesIn = async (d: DriveShown, dir: string) => (await web.list(d.id, dir)).filter((e) => !e.dir && !e.closed).map((e) => itemOf(dir === ROOT ? `/${e.name}` : `${dir}/${e.name}`, e));
+const filesIn = async (d: DriveShown, dir: string) => (await web.list(d.id, dir)).filter((e) => !e.dir && !e.closed).sort(inOrder).map((e) => itemOf(dir === ROOT ? `/${e.name}` : `${dir}/${e.name}`, e));
 const near = (d: DriveShown, path: string, files: Item[]) => ({
   back: () => go("files", d.id, parentOf(path)),
   among: files,
@@ -286,7 +286,7 @@ const fit = (path: string) =>
     .split("/")
     .map((n) => n.normalize("NFC").replace(/[<>:"\\|?*\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim())
     .map((n) => (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n) ? `_${n}` : n))
-    .map((n) => n.slice(0, 240).replace(/[. ]+$/, "") || "_")
+    .map((n) => n.slice(0, 240).replace(/\p{Surrogate}/gu, "").replace(/[. ]+$/, "") || "_")
     .join("/");
 
 function send(d: DriveShown, dir: string, what: uploads.Dropped) {

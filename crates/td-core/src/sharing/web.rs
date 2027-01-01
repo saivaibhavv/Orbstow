@@ -107,7 +107,7 @@ struct Remote {
     ops: Vec<(u64, Op)>,
 }
 
-/// The file that the user saw: size, time and first message. An upload may be stored with another
+/// The file that the user saw: size, time and its messages. An upload may be stored with another
 /// time, and a file can move to another channel, but never both at once.
 #[derive(Debug, Clone, Deserialize)]
 struct Shown(u64, i64, #[serde(default)] Option<String>);
@@ -266,12 +266,13 @@ fn folders_of(idx: &IndexStore, open: &HashSet<String>) -> BTreeMap<String, Vec<
 fn fits(n: Option<&Node>, seen: &Seen) -> bool {
     match (n, seen) {
         (Some(n), Some(Shown(size, mtime, mark))) => {
-            let first = || {
-                let p = n.parts.first()?;
-                Some(format!("{}:{}", p.chat.as_ref()?.id, p.msg_id))
+            // All of them, because only a later part of a large file may have changed.
+            let messages = || {
+                let one = |p: &FilePart| Some(format!("{}:{}", p.chat.as_ref()?.id, p.msg_id));
+                Some(n.parts.iter().map(one).collect::<Option<Vec<_>>>()?.join(","))
             };
             // Another version of the same size has another time, see `distinct_mtime`.
-            !n.is_dir() && n.size == *size && (n.mtime == *mtime || mark.is_some() && *mark == first())
+            !n.is_dir() && n.size == *size && (n.mtime == *mtime || mark.is_some() && *mark == messages())
         }
         (Some(n), None) => n.is_dir(),
         (None, _) => false,
@@ -966,5 +967,30 @@ impl DriveEngine {
         if failed_until > 0 {
             next.store(failed_until, Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_file_is_known_by_all_its_messages() {
+        let part = |m: i32| -> FilePart {
+            serde_json::from_value(json!({
+                "msg_id": m, "size": 5, "owned": true, "chat": { "type": "channel", "id": "77" }
+            }))
+            .unwrap()
+        };
+        let mut n = Node::dir("/film.mp4");
+        (n.kind, n.size, n.mtime) = (crate::index::NodeKind::File, 10, 7);
+        n.parts = vec![part(1), part(2)];
+        let seen = Some(Shown(10, 1, Some("77:1,77:2".into())));
+        // An upload may get another time when it is stored.
+        assert!(fits(Some(&n), &seen));
+        // Saved again at the same size, and only the second part is new.
+        n.parts[1] = part(3);
+        assert!(!fits(Some(&n), &seen));
+        assert!(!fits(None, &seen));
     }
 }

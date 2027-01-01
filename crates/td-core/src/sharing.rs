@@ -95,6 +95,9 @@ struct Service {
     /// A name that was asked for, until the service knows it as well.
     #[serde(default)]
     wanted_name: Option<String>,
+    /// The name at that time. If the service has another one since then, a PC of the user was faster.
+    #[serde(default)]
+    instead_of: Option<String>,
 }
 
 impl Service {
@@ -571,12 +574,11 @@ impl Sharing {
         self.service.read().unwrap().as_ref().and_then(|s| s.name.clone())
     }
 
-    fn wanted_name(&self) -> Option<String> {
-        self.service
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|s| s.wanted_name.clone())
+    /// The name that was asked for, and the one it takes the place of.
+    fn wanted_name(&self) -> Option<(String, Option<String>)> {
+        let s = self.service.read().unwrap();
+        let s = s.as_ref()?;
+        Some((s.wanted_name.clone()?, s.instead_of.clone()))
     }
 
     /// What people see. The PCs themselves use the address in [`Access`].
@@ -939,6 +941,7 @@ impl DriveEngine {
             by_hand: known.is_some_and(|s| s.by_hand),
             name: state.name.clone(),
             wanted_name: None,
+            instead_of: None,
         }))?;
         *self.sharing.known.lock().unwrap() = Known::default();
         self.take_list(state);
@@ -955,6 +958,7 @@ impl DriveEngine {
             cloudflare,
             name: None,
             wanted_name: None,
+            instead_of: None,
         }))
     }
 
@@ -1585,7 +1589,8 @@ impl DriveEngine {
             self.settle(&token, r.map(|_| Some(rev)));
         }
         self.sharing.settled.notify_one();
-        if now_ms() >= self.sharing.next_sweep_ms.load(std::sync::atomic::Ordering::Relaxed) {
+        let due = self.sharing.next_sweep_ms.load(Relaxed);
+        if now_ms() >= due {
             let mut named = true;
             if self.sharing.name().is_some() || self.sharing.wanted_name().is_some() {
                 if let Err(e) = self.confirm_name().await {
@@ -1602,9 +1607,8 @@ impl DriveEngine {
                 }
             };
             let next = now_ms() + wait;
-            self.sharing
-                .next_sweep_ms
-                .store(next, std::sync::atomic::Ordering::Relaxed);
+            // Somebody who wants an earlier look meanwhile gets it.
+            let _ = self.sharing.next_sweep_ms.compare_exchange(due, next, Relaxed, Relaxed);
         }
         Ok(())
     }

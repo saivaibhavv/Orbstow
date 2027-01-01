@@ -161,7 +161,7 @@ impl DriveEngine {
         self.sharing.call(access, Method::PUT, "name", Some(body)).await?;
         self.change_service(|s| {
             s.name = name.map(Into::into);
-            s.wanted_name = None;
+            (s.wanted_name, s.instead_of) = (None, None);
         })
     }
 
@@ -179,14 +179,15 @@ impl DriveEngine {
             return Err(refusal(NameState::Invalid));
         }
         // An older service cannot tell its visitors apart when they come through a name.
-        if self.read_state(&access).await?.web.is_none() {
+        let state = self.read_state(&access).await?;
+        if state.web.is_none() {
             return Err(TdError::InvalidInput(
                 "Your sharing service needs an update first. This happens on its own.".into(),
             ));
         }
         let _one = self.sharing.naming.lock().await;
         // Two places have to agree. If this is interrupted between them, `confirm_name` ends it.
-        self.change_service(|s| s.wanted_name = Some(name.into()))?;
+        self.change_service(|s| (s.wanted_name, s.instead_of) = (Some(name.into()), state.name))?;
         let r = self.change_at_names(Method::PUT, &access, name).await;
         match r {
             Ok(NameState::Yours) => {}
@@ -241,15 +242,21 @@ impl DriveEngine {
     pub async fn confirm_name(&self) -> TdResult<()> {
         let access = self.sharing.service()?.access;
         let _one = self.sharing.naming.lock().await;
-        if let Some(name) = self.sharing.wanted_name() {
-            match self.change_at_names(Method::PUT, &access, &name).await? {
-                NameState::Yours => return self.tell_name(&access, Some(&name)).await,
-                s @ (NameState::Away | NameState::Busy) => return Err(refusal(s)),
-                _ => self.change_service(|s| s.wanted_name = None)?,
+        let now = self.read_state(&access).await?.name;
+        if let Some((name, instead_of)) = self.sharing.wanted_name() {
+            if now != instead_of {
+                // Another PC has chosen a name since then, or the service knows this one already.
+                self.change_service(|s| s.wanted_name = None)?;
+            } else {
+                match self.change_at_names(Method::PUT, &access, &name).await? {
+                    NameState::Yours => return self.tell_name(&access, Some(&name)).await,
+                    s @ (NameState::Away | NameState::Busy) => return Err(refusal(s)),
+                    _ => self.change_service(|s| s.wanted_name = None)?,
+                }
             }
         }
         // Another PC may have changed it.
-        let Some(name) = self.read_state(&access).await?.name else {
+        let Some(name) = now else {
             return self.keep_name(None);
         };
         match self.change_at_names(Method::PUT, &access, &name).await? {

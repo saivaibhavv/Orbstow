@@ -219,14 +219,18 @@ struct World {
     telegram: MemoryStorage,
 }
 
+fn free_letter() -> String {
+    let used = td_core::mount::used_letters();
+    ('J'..='Z').map(String::from).find(|l| !used.contains(l)).unwrap()
+}
+
 impl World {
     async fn new(passphrase: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let service = Service::default();
         let url = serve(service.clone()).await;
         let e = DriveEngine::open(dir.path().into(), true).await.unwrap();
-        let used = td_core::mount::used_letters();
-        let letter = ('J'..='Z').map(String::from).find(|l| !used.contains(l)).unwrap();
+        let letter = free_letter();
         let p = e.create_drive(NewDrive {
             label: "Shared".into(),
             letter,
@@ -840,6 +844,15 @@ async fn a_name_of_ones_own_is_in_every_address() {
     w.e.confirm_name().await.unwrap();
     assert_eq!(w.e.sharing_status().url, shown("carla"));
     assert_eq!(w.service.3.name.lock().unwrap().as_deref(), Some("carla"));
+
+    // The same, but another PC of the user has chosen a name before this one looks again.
+    w.service.3.forgets_names.store(true, Relaxed);
+    assert!(w.e.take_name("dora").await.is_err());
+    w.service.3.forgets_names.store(false, Relaxed);
+    *w.service.3.name.lock().unwrap() = Some("emma".into());
+    w.e.confirm_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().url, shown("emma"));
+    assert_eq!(w.service.3.name.lock().unwrap().as_deref(), Some("emma"));
 }
 
 /// Another PC of the same user, which is a second engine at the same Telegram.
@@ -860,7 +873,7 @@ async fn a_new_name_reaches_a_link_soon_with_two_pcs() {
     let other = second_pc(&w, dir.path()).await;
     let n = NewDrive {
         label: "Shared".into(),
-        letter: "K".into(),
+        letter: free_letter(),
         ..Default::default()
     };
     let there = other.restore_drive(&rt.profile().marker_tag, n).await.unwrap().id;
@@ -895,7 +908,7 @@ async fn a_pc_that_lags_behind_leaves_links_alone() {
     let tag = rt.profile().marker_tag;
     let n = NewDrive {
         label: "Shared".into(),
-        letter: "K".into(),
+        letter: free_letter(),
         ..Default::default()
     };
     let there = other.restore_drive(&tag, n).await.unwrap().id;

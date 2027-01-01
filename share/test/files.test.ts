@@ -303,11 +303,29 @@ describe("uploads", () => {
     expect(await names("/")).not.toContain("big.bin");
   });
 
+  it("keep their messages when the same request comes twice", async () => {
+    const data = content(1, 10);
+    const t = await (await page("POST", "up", { drive: TAG, path: "/twice.bin", size: 10 })).json<Ticket>();
+    await page("PUT", "up/0/0", data, { "x-ticket": t.ticket });
+    expect((await page("POST", "up/part", { ticket: t.ticket, n: 0 })).status).toBe(200);
+    expect((await page("POST", "up/end", { ticket: t.ticket })).status).toBe(200);
+    expect((await page("POST", "up/part", { ticket: t.ticket, n: 0 })).status).toBe(200);
+    const [, op] = (await poll()).drives[TAG]!.ops.find(([, o]) => o.do === "add" && o.path === "/twice.bin")!;
+    const part = (op as Extract<Op, { do: "add" }>).parts[0]!;
+    expect(sent(part.c, part.m)?.data).toEqual(data);
+  });
+
   it("work with every name that Windows allows", async () => {
     const long = `/${"a".repeat(236)}.txt`;
     const data = content(1, 10);
     for (const path of ["/x.constructor", "/x.__proto__", long]) expect(await upload(path, data), path).toMatchObject({ path });
     expect(await upload(long, data, "keep-both")).toMatchObject({ path: `/${"a".repeat(232)} (2).txt` });
+    // An emoji at the place where the name is shortened goes as a whole, and half of one is no name.
+    const smile = `/${"a".repeat(231)}😀xyz.txt`;
+    expect(await upload(smile, data)).toMatchObject({ path: smile });
+    expect(await upload(smile, data, "keep-both")).toMatchObject({ path: `/${"a".repeat(231)} (2).txt` });
+    expect((await page("POST", "up", { drive: TAG, path: "/a\ud83d.txt", size: 10 })).status).toBe(400);
+    expect((await page("POST", `d/${D}/do`, [{ do: "mkdir", path: "/a\ud83d" }])).ok).toBe(false);
   });
 });
 
