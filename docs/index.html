@@ -11,7 +11,7 @@
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <link rel="preload" href="assets/fonts/geist-600.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="assets/site.css?v=0.3.0">
+<link rel="stylesheet" href="assets/site.css?v=0.4.0">
 <script>
   document.documentElement.classList.add("js");
   { const m = new URLSearchParams(location.search).get("motion"); if (m === "on" || m === "off") document.documentElement.classList.add("motion-" + m); }
@@ -35,7 +35,7 @@
   "applicationCategory": "UtilitiesApplication",
   "operatingSystem": "Windows 10, Windows 11 (x64, ARM64)",
   "description": "Free, open-source Windows app that gives your Telegram account a drive letter. Save, open and move files in Explorer; they are kept in your own private channels.",
-  "softwareVersion": "0.3.0",
+  "softwareVersion": "0.4.0",
   "license": "https://opensource.org/licenses/MIT",
   "downloadUrl": "https://github.com/saivaibhavv/Orbstow/releases/latest",
   "screenshot": "https://saivaibhavv.github.io/Orbstow/assets/app-dark.png",
@@ -126,6 +126,22 @@
     },
     {
       "@type": "Question",
+      "name": "How does sharing work?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Right-click a file in Explorer and choose Share with Orbstow, and send the link. It opens in any browser, with a player for videos and music and a viewer for PDF files. Links run on your own free Cloudflare account, which the app sets up for you. You see how often a link was opened and can switch it off at any time."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What happens when I rename or edit a file?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Renaming and moving happens on Telegram, so nothing is uploaded again. When you edit a file, only that file is uploaded, the version before is kept for 30 days, and links show the new content."
+      }
+    },
+    {
+      "@type": "Question",
       "name": "What gets installed?",
       "acceptedAnswer": {
         "@type": "Answer",
@@ -167,7 +183,7 @@
   <section class="hero">
     <div class="container hero-grid">
       <div class="hero-copy">
-        <a class="pill" href="https://github.com/saivaibhavv/Orbstow/releases/latest"><span class="badge badge-info">New</span>The first public release <svg class="i" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></a>
+        <a class="pill" href="https://github.com/saivaibhavv/Orbstow/releases/latest"><span class="badge badge-info">New</span>Share files with a link <svg class="i" aria-hidden="true"><use href="assets/icons.svg#arrow-right"/></svg></a>
         <h1>Your Telegram,<br><span>as a drive in Windows.</span></h1>
         <p class="lead">Orbstow gives your Telegram account a drive letter. Save, open and move files in any program. They are kept in private channels on your own account.</p>
         <div class="hero-actions">
@@ -209,13 +225,15 @@
       <div class="bento">
         <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#hard-drive"/></svg></div><h3>A real drive letter</h3><p>It shows up in Explorer and in every program. Copy, rename, open and edit, just as on any other drive.</p></article>
         <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#arrow-up-to-line"/></svg></div><h3>Uploads that finish</h3><p>Files land on your disk first and go to Telegram in the background, also after a restart or a lost connection.</p></article>
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#share-2"/></svg></div><h3>Share with a link</h3><p>Right-click a file or folder and send a link. Others watch, read or download it in any browser. Set a password, an end date or a download limit.</p></article>
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#copy-check"/></svg></div><h3>A second copy of everything</h3><p>Telegram keeps a safety copy of each file in another channel, without uploading it twice, and older versions for 30 days.</p></article>
         <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#scissors"/></svg></div><h3>Files of any size</h3><p>Large files are split into parts and shown as one file. Skip through a video without downloading all of it.</p></article>
         <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#layers"/></svg></div><h3>Folders are channels</h3><p>Each folder at the top of a drive has its own private channel, grouped in one Telegram folder.</p></article>
         <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#lock"/></svg></div><h3>Optional encryption</h3><p>AES-256 on your PC, before anything is sent. Only your passphrase opens the drive.</p></article>
         <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#monitor-smartphone"/></svg></div><h3>Several PCs and accounts</h3><p>Use a drive on more than one PC, and spread it over several accounts. Changes are merged.</p></article>
         <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#trash-2"/></svg></div><h3>Trash and restore</h3><p>Deleted files go to a Trash first. A whole drive can be brought back from Telegram alone.</p></article>
         <article class="card feature reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#messages-square"/></svg></div><h3>Chats as folders</h3><p>Files from your chats can appear on a drive, without being copied.</p></article>
-        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#shield-check"/></svg></div><h3>Private by design</h3><p>No Orbstow account, no server of ours, no telemetry. The app talks to Telegram, and to GitHub to look for updates. You can turn that off.</p></article>
+        <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#shield-check"/></svg></div><h3>Private by design</h3><p>No Orbstow account, no server of ours, no telemetry. The app talks to Telegram, and to GitHub to look for updates. Links use your own Cloudflare account, if you turn sharing on.</p></article>
         <article class="card feature wide reveal"><div class="icon-tile"><svg class="i" aria-hidden="true"><use href="assets/icons.svg#refresh-cw"/></svg></div><h3>Quiet and up to date</h3><p>It stays next to the clock, can start with Windows, and tells you about new versions. Updates are signed.</p></article>
       </div>
     </div>
@@ -229,7 +247,7 @@
         <p>You need it to set up a drive, and after that only when you're curious.</p>
       </div>
       <div class="card panel reveal">
-        <div class="tabs" role="tablist" aria-label="Pages of the app"><button type="button" role="tab" id="tab-drives" aria-controls="panel-drives" aria-selected="true" tabindex="0">Drives</button><button type="button" role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Files</button><button type="button" role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button><button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button><span class="indicator" aria-hidden="true"></span></div>
+        <div class="tabs" role="tablist" aria-label="Pages of the app"><button type="button" role="tab" id="tab-drives" aria-controls="panel-drives" aria-selected="true" tabindex="0">Drives</button><button type="button" role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Files</button><button type="button" role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button><button type="button" role="tab" id="tab-shared" aria-controls="panel-shared" aria-selected="false" tabindex="-1">Shared</button><button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button><span class="indicator" aria-hidden="true"></span></div>
         <div role="tabpanel" class="tabpanel" id="panel-drives" aria-labelledby="tab-drives">
           <p class="hint">What each drive is doing right now, and the one switch that matters.</p>
           <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/drives-light.webp"><img src="assets/drives-dark.webp" width="1240" height="800" alt="The Drives page of Orbstow" loading="lazy" decoding="async"></picture></div>
@@ -239,8 +257,12 @@
           <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/files-light.webp"><img src="assets/files-dark.webp" width="1240" height="800" alt="The Files page of Orbstow" loading="lazy" decoding="async"></picture></div>
         </div>
         <div role="tabpanel" class="tabpanel" id="panel-activity" aria-labelledby="tab-activity" hidden>
-          <p class="hint">Every upload, how far it is, and what still waits.</p>
+          <p class="hint">Every upload and download, how far it is, and what still waits.</p>
           <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/activity-light.webp"><img src="assets/activity-dark.webp" width="1240" height="800" alt="The Activity page of Orbstow" loading="lazy" decoding="async"></picture></div>
+        </div>
+        <div role="tabpanel" class="tabpanel" id="panel-shared" aria-labelledby="tab-shared" hidden>
+          <p class="hint">Every link with its visits and downloads. Copy, change or switch it off here.</p>
+          <div class="shot"><picture><source media="(prefers-color-scheme: light)" srcset="assets/shared-light.webp"><img src="assets/shared-dark.webp" width="1240" height="800" alt="The Shared page of Orbstow" loading="lazy" decoding="async"></picture></div>
         </div>
         <div role="tabpanel" class="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden>
           <p class="hint">Start with Windows, look, limits and updates. Changes apply at once.</p>
@@ -259,7 +281,7 @@
         <p>After that, it's just another letter in Explorer.</p>
       </div>
       <div class="steps">
-        <div class="card step reveal"><h3>Sign in</h3><p>Scan the QR code with Telegram on your phone, or use your phone number.</p></div>
+        <div class="card step reveal"><h3>Sign in</h3><p>Get your own free key from Telegram, as the app explains. Then scan a QR code with your phone.</p></div>
         <div class="card step reveal"><h3>Create a drive</h3><p>Give it a name and choose a letter. Nothing is created until you ask for it.</p></div>
         <div class="card step reveal"><h3>Use it</h3><p>Save to it from any program. Your files are uploaded while you go on.</p></div>
       </div>
@@ -351,6 +373,8 @@
         <details class="acc reveal"><summary>Can I use it as my only backup?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>No. Keep a second copy of everything that matters. Telegram makes no promise to keep your files, can change its limits, and can close an account.</div></div></details>
         <details class="acc reveal"><summary>How fast is it?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Copies land on your disk first, so saving feels like saving to a normal folder. The upload then runs in the background, as fast as your connection and Telegram allow. When Telegram asks for a pause, Orbstow waits and continues.</div></div></details>
         <details class="acc reveal"><summary>Can I use the same drive on two PCs?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Yes. Sign in on the second PC and choose <strong>Restore a drive</strong>. Changes from both PCs are merged. If both changed the same file, you choose which version to keep.</div></div></details>
+        <details class="acc reveal"><summary>How does sharing work?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Right-click a file in Explorer and choose Share with Orbstow, and send the link. It opens in any browser, with a player for videos and music and a viewer for PDF files. Links run on your own free Cloudflare account, which the app sets up for you. You see how often a link was opened and can switch it off at any time.</div></div></details>
+        <details class="acc reveal"><summary>What happens when I rename or edit a file?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Renaming and moving happens on Telegram, so nothing is uploaded again. When you edit a file, only that file is uploaded, the version before is kept for 30 days, and links show the new content.</div></div></details>
         <details class="acc reveal"><summary>What gets installed?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>Orbstow itself, plus two free programs it needs: <a href="https://winfsp.dev">WinFsp</a>, which lets Windows show the drive, and <a href="https://rclone.org">rclone</a>, which opens and saves its files. Both come with the download. Windows asks for permission once, for WinFsp.</div></div></details>
         <details class="acc reveal"><summary>What happens to my files if I uninstall it?<svg class="i" aria-hidden="true"><use href="assets/icons.svg#chevron-down"/></svg></summary><div class="acc-body"><div>They stay in Telegram. Install Orbstow again, sign in and choose <strong>Restore a drive</strong>. Before uninstalling, look at the Activity page to make sure that all uploads are done.</div></div></details>
       </div>
@@ -380,6 +404,6 @@
     <p class="legal">&copy; <span data-year>2027</span> PiCode Development &middot; Vaibhav Dewangan. Orbstow is an independent, unofficial app that uses the Telegram API. Telegram is a trademark of its owner, who does not endorse this project.</p>
   </div>
 </footer>
-<script src="assets/site.js?v=0.3.0" defer></script>
+<script src="assets/site.js?v=0.4.0" defer></script>
 </body>
 </html>

@@ -126,9 +126,11 @@ export function DriveHero({ health, onSettings, onInstall }: { health: DriveHeal
             <DriveTile drive={drive} large />
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-[17px] font-semibold tracking-tight">{drive.label}</h2>
-              <p className="flex items-center gap-1.5 truncate text-[12.5px] text-muted-foreground">
-                {drive.encryption_enabled && <Lock className="size-3 flex-none" aria-label="Encrypted" />}
+              <p className="flex items-baseline gap-1.5 text-[12.5px] leading-snug text-muted-foreground">
+                {drive.encryption_enabled && <Lock className="size-3 flex-none translate-y-0.5" aria-label="Encrypted" />}
+                <span className="min-w-0">
                 {health.last_backup_ms ? `Backed up ${ago(health.last_backup_ms)}` : health.files + health.folders > 0 ? "No backup of the file list yet" : "Not used yet"}
+                </span>
               </p>
             </div>
             <Badge tone={status.tone} dot size="lg">

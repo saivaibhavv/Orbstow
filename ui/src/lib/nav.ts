@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 
-export const PAGES = ["drives", "files", "activity", "chats", "settings"] as const;
+export const PAGES = ["drives", "files", "activity", "shared", "chats", "settings"] as const;
 export type Page = (typeof PAGES)[number];
 
 export interface Nav {

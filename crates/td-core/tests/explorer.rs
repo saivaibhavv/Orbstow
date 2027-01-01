@@ -368,3 +368,161 @@ async fn connecting_can_be_cancelled() {
     e.shutdown().await;
     assert!(!td_core::mount::letter_in_use(&letter));
 }
+
+/// Databases, virtual disks and programs that save in unusual ways.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts real drive letters"]
+async fn files_that_break_easily_stay_intact() {
+    let d = tempfile::tempdir().unwrap();
+    let letter = &free_letters()[0];
+    let (e, id, root) = mounted(d.path(), "Fragile", letter).await;
+    let dir = root.clone();
+    let disk = blocking(move || {
+        use std::io::{Seek, SeekFrom, Write};
+        // A database that is open for a while, with both kinds of journal.
+        for (name, mode) in [("plain.db", "DELETE"), ("wal.db", "WAL")] {
+            let mut db = rusqlite::Connection::open(dir.join(name)).unwrap();
+            let _ = db.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |r| r.get::<_, String>(0));
+            db.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, text TEXT)")
+                .unwrap();
+            for round in 0..5 {
+                let tx = db.transaction().unwrap();
+                for n in 0..200 {
+                    tx.execute("INSERT INTO t (text) VALUES (?1)", [format!("row {round}/{n}")])
+                        .unwrap();
+                }
+                tx.commit().unwrap();
+                db.execute("DELETE FROM t WHERE id % 7 = 0", []).unwrap();
+            }
+            db.close().unwrap();
+        }
+        // A disk image: fixed size, written in random places.
+        let mut disk = noise(6 << 20);
+        let mut f = std::fs::File::create(dir.join("disk.vhdx")).unwrap();
+        f.write_all(&disk).unwrap();
+        for n in 0..60usize {
+            let at = (n * 7_919_993) % (disk.len() - 4096);
+            let block = vec![n as u8; 4096];
+            f.seek(SeekFrom::Start(at as u64)).unwrap();
+            f.write_all(&block).unwrap();
+            disk[at..at + 4096].copy_from_slice(&block);
+        }
+        drop(f);
+        // A log that grows, and a file that is cut short and written again.
+        for n in 0..20 {
+            let mut log = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(dir.join("app.log"))
+                .unwrap();
+            writeln!(log, "line {n}").unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), "a long first version").unwrap();
+        std::fs::write(dir.join("notes.txt"), "short").unwrap();
+        // Saved as Office does it: new file under a temporary name, old one aside, swap, delete.
+        std::fs::write(dir.join("letter.docx"), "old letter").unwrap();
+        for version in ["second", "third"] {
+            std::fs::write(dir.join("~WRD0001.tmp"), version).unwrap();
+            std::fs::rename(dir.join("letter.docx"), dir.join("~WRL0002.tmp")).unwrap();
+            std::fs::rename(dir.join("~WRD0001.tmp"), dir.join("letter.docx")).unwrap();
+            std::fs::remove_file(dir.join("~WRL0002.tmp")).unwrap();
+        }
+        disk
+    })
+    .await;
+    e.unmount(&id).await.unwrap();
+    until("uploads", Duration::from_secs(60), async || {
+        e.pending_uploads().await.0 == 0
+    })
+    .await;
+    // The local cache must not hide a mistake.
+    e.cleanup_cache().await;
+    e.mount(&id).await.unwrap();
+    blocking(move || {
+        for name in ["plain.db", "wal.db"] {
+            let db = rusqlite::Connection::open(root.join(name)).unwrap();
+            let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            let rows: i64 = db.query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0)).unwrap();
+            assert_eq!(ok, "ok", "{name}");
+            assert!((850..=870).contains(&rows), "{name} has {rows} rows");
+        }
+        assert!(
+            std::fs::read(root.join("disk.vhdx")).unwrap() == disk,
+            "the disk image changed"
+        );
+        let log = std::fs::read_to_string(root.join("app.log")).unwrap();
+        assert_eq!(log.lines().count(), 20);
+        assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "short");
+        assert_eq!(std::fs::read_to_string(root.join("letter.docx")).unwrap(), "third");
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(!left.iter().any(|n| n.to_string_lossy().contains("~W")), "{left:?}");
+    })
+    .await;
+    e.shutdown().await;
+}
+
+/// A copy must end with an error instead of hanging when Telegram has the data no longer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts real drive letters"]
+async fn unreadable_files_give_an_error_soon() {
+    let (d, src) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let letter = free_letters()[0].clone();
+    let (e, id, root) = mounted(d.path(), "TD Lost", &letter).await;
+    let patch = DrivePatch {
+        safety_copies: Some(false),
+        ..Default::default()
+    };
+    e.update_drive(&id, patch).await.unwrap();
+    let data = noise(5 << 20);
+    let names = ["lost.bin", "later.bin"];
+    for (i, name) in names.iter().enumerate() {
+        fs::write(src.path().join(name), &data[i..]).unwrap();
+    }
+    let paths = names.iter().map(|n| src.path().join(n)).collect();
+    e.add_files(Some(&id), "/", paths, Default::default()).await.unwrap();
+    let rt = e.runtime(Some(&id)).await.unwrap();
+    until("the uploads", Duration::from_secs(20), async || {
+        let idx = rt.index.read().await;
+        names
+            .iter()
+            .all(|n| idx.get(&format!("/{n}")).is_some_and(|n| n.pending.is_none()))
+    })
+    .await;
+    let lost = rt.index.read().await.get("/lost.bin").unwrap().parts[0].clone();
+    let telegram = e.sandbox_storage().unwrap();
+    telegram.delete_message_remotely(&lost);
+
+    let read = |name: &'static str| {
+        let path = root.join(name);
+        async move {
+            let t = Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(60), blocking(move || fs::read(path))).await;
+            println!(
+                "{name}: {:?} after {:?}",
+                r.as_ref().map(|r| r.as_ref().map(Vec::len)),
+                t.elapsed()
+            );
+            r.expect("Windows still waits")
+        }
+    };
+    assert!(read("lost.bin").await.is_err());
+    telegram.set_offline(true);
+    assert!(read("later.bin").await.is_err());
+    telegram.set_offline(false);
+    // rclone still remembers the error while Windows closes the file, so a program that opens it in
+    // the same moment can get the error once more.
+    let back = Instant::now();
+    let got = loop {
+        match read("later.bin").await {
+            Ok(got) => break got,
+            Err(e) => assert!(back.elapsed() < Duration::from_secs(5), "still unreadable: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(got == data[1..], "readable again with a connection");
+    e.shutdown().await;
+}

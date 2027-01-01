@@ -2,19 +2,17 @@ import { Liquid } from "liquid-gooey";
 import { FilePlus2, FolderUp, HardDrive, Plus } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cn, focusRing } from "@/knowns/lib/utils";
-import { api } from "@/lib/api";
 import { useEffects } from "@/lib/effects";
-import { plural } from "@/lib/format";
 import { lastFolder, useNav } from "@/lib/nav";
 import { useActiveId } from "@/lib/store";
-import { useAction } from "./common";
+import { useAddFiles } from "./add-files";
 
 /** The round + button. Its actions split off from it like drops. */
 export function QuickActions() {
   const [open, setOpen] = useState(false);
   const { page, newDrive } = useNav();
   const drive = useActiveId();
-  const { busy, run } = useAction();
+  const { pick } = useAddFiles();
   const effects = useEffects();
   const root = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
@@ -37,7 +35,7 @@ export function QuickActions() {
 
   const add = (folders: boolean) => {
     const folder = (page === "files" && lastFolder.get(drive!)) || "/";
-    void run("add", () => api.pickAndAdd(drive!, folder, folders), (n) => (n ? `${plural(n, "file")} added` : undefined));
+    void pick(drive!, folder, folders);
   };
   const actions: { label: string; icon: ReactNode; run: () => void }[] = [
     ...(drive
@@ -51,7 +49,11 @@ export function QuickActions() {
   const transition = effects === "none" ? { duration: 0 } : "bouncy";
 
   return (
-    <div ref={root} className={cn("fixed right-5 bottom-[88px] z-30 md:right-7 md:bottom-7", page === "drives" && "max-md:hidden")}>
+    <div ref={root} className={cn(
+        "fixed right-5 bottom-[calc(88px+var(--upload-panel,0px))] z-20 transition-[bottom] duration-(--kn-dur) md:right-7 md:bottom-[calc(28px+var(--upload-panel,0px))]",
+        page === "drives" && "max-md:hidden",
+      )}
+    >
       <Liquid
         blur={6}
         contrast={18}
@@ -103,7 +105,6 @@ export function QuickActions() {
             type="button"
             aria-label={open ? "Close" : "Add"}
             aria-expanded={open}
-            aria-busy={busy !== null}
             onClick={() => setOpen(!open)}
             className={cn("grid size-12 place-items-center rounded-full text-primary-foreground", focusRing)}
           >

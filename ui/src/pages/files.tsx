@@ -6,6 +6,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderUp,
+  History,
   Pencil,
   Plus,
   RotateCcw,
@@ -13,6 +14,7 @@ import {
   SquareArrowOutUpRight,
   Trash2,
   Upload,
+  UserPlus,
   X,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
@@ -27,10 +29,14 @@ import { Field, Input } from "@/knowns/ui/input";
 import { Menu } from "@/knowns/ui/menu";
 import { SegmentedControl } from "@/knowns/ui/segmented-control";
 import { SkeletonList } from "@/knowns/ui/skeleton";
+import { useAddFiles } from "@/components/add-files";
 import { PageHeader, useAction, useConfirm } from "@/components/common";
 import { DrivePicker, NoDrive } from "@/components/drive-picker";
 import { Beam } from "@/components/effects";
 import { FileIcon, KINDS } from "@/components/media-tiles";
+import { ShareDialog } from "@/components/share-panel";
+import { inOrder, matching, TrashFilters, type TrashOrder } from "@/components/trash-filters";
+import { VersionsDialog } from "@/components/versions";
 import { api, messageOf } from "@/lib/api";
 import { takeCategory } from "@/lib/files-view";
 import { baseName, bytes, dateTime, joinPath, parentOf, plural } from "@/lib/format";
@@ -59,8 +65,13 @@ function Files({ health }: { health: DriveHealth }) {
   const [naming, setNaming] = useState<{ node?: FileNode } | null>(null);
   const [dropping, setDropping] = useState(false);
   const search = useRef<HTMLInputElement>(null);
+  const [only, setOnly] = useState("all");
+  const [order, setOrder] = useState<TrashOrder>("deleted");
+  const [sharing, setSharing] = useState<FileNode | null>(null);
+  const [history, setHistory] = useState<FileNode | null>(null);
   const { busy, run } = useAction();
   const ask = useConfirm();
+  const files = useAddFiles();
 
   const term = query.trim();
   const view = trash ? "trash" : term ? `search:${term}` : kind ? `kind:${kind}` : `folder:${folder}`;
@@ -99,12 +110,11 @@ function Files({ health }: { health: DriveHealth }) {
   };
 
   const target = found || trash ? "/" : folder;
-  const added = (n: number) => (n ? `${plural(n, "file")} added` : undefined);
-  const pick = (folders: boolean) => void run("add", () => api.pickAndAdd(id, target, folders), added);
+  const pick = (folders: boolean) => void files.pick(id, target, folders);
 
   const dropped = useRef<(paths: string[]) => void>(() => {});
   useEffect(() => {
-    dropped.current = (paths) => void run("add", () => api.addFiles(id, target, paths), added);
+    dropped.current = (paths) => void files.add(id, target, paths);
   });
   useEffect(() => {
     const off = getCurrentWebview().onDragDropEvent(({ payload: e }) => {
@@ -132,9 +142,25 @@ function Files({ health }: { health: DriveHealth }) {
     if (what === "folder") open(parentOf(node.path));
     if (what === "rename") setNaming({ node });
     if (what === "delete") void run(node.path, () => api.remove(id, node.path), `“${baseName(node.path)}” is in the Trash`);
+    if (what === "share") setSharing(node);
+    if (what === "versions") setHistory(node);
+    if (what === "forever") void deleteForever([node]);
     if (what === "restore") void run(node.path, () => api.restore(id, node.path), (to) => `Restored to ${parentOf(to) === "/" ? "the drive" : parentOf(to)}`);
   };
 
+  const deleteForever = async (gone: FileNode[]) => {
+    const name = baseName(gone[0]!.trashed_from ?? gone[0]!.path);
+    const ok = await ask({
+      title: gone.length === 1 ? `Delete “${name}” for good?` : `Delete ${gone.length} items for good?`,
+      description: "They are deleted from Telegram too and cannot be restored.",
+      confirm: "Delete for good",
+      danger: true,
+    });
+    if (!ok) return;
+    await run("empty", async () => {
+      for (const n of gone) await api.remove(id, n.path);
+    });
+  };
   const emptyTrash = async () => {
     const ok = await ask({
       title: "Empty the Trash?",
@@ -145,7 +171,9 @@ function Files({ health }: { health: DriveHealth }) {
     if (ok) await run("empty", () => api.emptyTrash(id), "The Trash is empty");
   };
 
-  const nodes = list?.view === view ? list.nodes : null;
+  const loaded = list?.view === view ? list.nodes : null;
+  const nodes = loaded && trash ? inOrder(matching(loaded, only, term), order) : loaded;
+  const filtered = trash && (only !== "all" || term !== "");
 
   return (
     <>
@@ -169,7 +197,7 @@ function Files({ health }: { health: DriveHealth }) {
               align="end"
               width={200}
               trigger={
-                <Button size="md" icon={<Plus />} loading={busy === "add"} disabled={trash}>
+                <Button size="md" icon={<Plus />} disabled={trash}>
                   Add
                 </Button>
               }
@@ -191,13 +219,10 @@ function Files({ health }: { health: DriveHealth }) {
             size="lg"
             type="search"
             icon={<Search />}
-            aria-label="Search this drive"
-            placeholder="Search this drive"
+            aria-label={trash ? "Search the Trash" : "Search this drive"}
+            placeholder={trash ? "Search the Trash" : "Search this drive"}
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setTrash(false);
-            }}
+            onChange={(e) => setQuery(e.target.value)}
             onFocus={() => setTyping(true)}
             onBlur={() => setTyping(false)}
             onKeyDown={(e) => e.key === "Escape" && setQuery("")}
@@ -206,7 +231,11 @@ function Files({ health }: { health: DriveHealth }) {
         <SegmentedControl
           aria-label="Show"
           value={trash ? "trash" : "files"}
-          onValueChange={(v) => setTrash(v === "trash")}
+          onValueChange={(v) => {
+            setQuery("");
+            setOnly("all");
+            setTrash(v === "trash");
+          }}
           options={[
             { value: "files", label: "Files" },
             { value: "trash", label: "Trash" },
@@ -221,9 +250,15 @@ function Files({ health }: { health: DriveHealth }) {
               <p className="min-w-0 flex-1 text-[12.5px] text-muted-foreground">
                 {health.trash_files ? `${plural(health.trash_files, "file")} · ${bytes(health.trash_bytes)}` : "Deleted files stay here until you empty the Trash."}
               </p>
-              {health.trash_files > 0 && (
-                <Button size="sm" variant="ghost" icon={<Trash2 />} loading={busy === "empty"} onClick={() => void emptyTrash()}>
-                  Empty Trash
+              {(filtered ? !!nodes?.length : !!loaded?.length) && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<Trash2 />}
+                  loading={busy === "empty"}
+                  onClick={() => void (filtered ? deleteForever(nodes!) : emptyTrash())}
+                >
+                  {filtered ? `Delete these ${nodes!.length}` : "Empty Trash"}
                 </Button>
               )}
             </>
@@ -242,6 +277,8 @@ function Files({ health }: { health: DriveHealth }) {
           )}
         </div>
 
+        {trash && !!loaded?.length && <TrashFilters nodes={loaded} only={only} onOnly={setOnly} order={order} onOrder={setOrder} />}
+
         {error ? (
           <div className="p-4">
             <Alert tone="danger">{error}</Alert>
@@ -253,7 +290,7 @@ function Files({ health }: { health: DriveHealth }) {
         ) : nodes.length === 0 ? (
           <Empty
             size="md"
-            title={trash ? "The Trash is empty" : found ? "Nothing found" : "This folder is empty"}
+            title={filtered ? "Nothing found" : trash ? "The Trash is empty" : found ? "Nothing found" : "This folder is empty"}
             description={trash ? undefined : found ? "Try another name." : "Drop files here, or save them on the drive in Explorer."}
             actions={
               trash || found ? undefined : (
@@ -264,7 +301,7 @@ function Files({ health }: { health: DriveHealth }) {
             }
           />
         ) : (
-          <List key={view} nodes={nodes} trash={trash} withFolder={found} mounted={health.mounted} onAct={act} />
+          <List key={`${view} ${only} ${order}`} nodes={nodes} trash={trash} withFolder={found} mounted={health.mounted} onAct={act} />
         )}
 
         {dropping && (
@@ -277,6 +314,8 @@ function Files({ health }: { health: DriveHealth }) {
         )}
       </Card>
 
+      <ShareDialog target={sharing && { drive_id: id, path: sharing.path }} onClose={() => setSharing(null)} />
+      <VersionsDialog driveId={id} file={history} onClose={() => setHistory(null)} />
       <NameDialog driveId={id} folder={folder} naming={naming} onClose={() => setNaming(null)} />
     </>
   );
@@ -285,8 +324,13 @@ function Files({ health }: { health: DriveHealth }) {
 function Breadcrumbs({ root, folder, onOpen }: { root: string; folder: string; onOpen: (path: string) => void }) {
   const names = folder.split("/").filter(Boolean);
   const crumbs = [{ name: root, path: "/" }, ...names.map((name, i) => ({ name, path: `/${names.slice(0, i + 1).join("/")}` }))];
+  const nav = useRef<HTMLElement>(null);
+  // The folder that is open matters most, so it stays in view.
+  useEffect(() => {
+    if (nav.current) nav.current.scrollLeft = nav.current.scrollWidth;
+  }, [folder]);
   return (
-    <nav aria-label="Folder" className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]">
+    <nav ref={nav} aria-label="Folder" className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]">
       <ol className="flex items-center gap-0.5 text-[13px] whitespace-nowrap">
         {crumbs.map((c, i) => (
           <Fragment key={c.path}>
@@ -294,12 +338,13 @@ function Breadcrumbs({ root, folder, onOpen }: { root: string; folder: string; o
             <li>
               <button
                 type="button"
+                title={c.name}
                 aria-current={i === crumbs.length - 1 ? "location" : undefined}
                 onClick={() => onOpen(c.path)}
                 className={cn(
-                  "rounded-md px-1.5 py-1 transition-colors hover:bg-muted",
+                  "block truncate rounded-md px-1.5 py-1 transition-colors hover:bg-muted",
                   focusRing,
-                  i === crumbs.length - 1 ? "font-medium" : "text-muted-foreground",
+                  i === crumbs.length - 1 ? "max-w-[min(48vw,420px)] font-medium" : "max-w-[min(28vw,200px)] text-muted-foreground",
                 )}
               >
                 {c.name}
@@ -371,8 +416,12 @@ function List({
                 </span>
               </span>
               {n.pending && <Badge tone="info">Uploading</Badge>}
-              <span className="w-[150px] text-right text-[12.5px] text-muted-foreground tabular-nums max-sm:hidden">
-                {n.mtime > 0 && dateTime(n.mtime)}
+              {n.replaced && <Badge tone="neutral">Older version</Badge>}
+              <span
+                className="w-[150px] text-right text-[12.5px] text-muted-foreground tabular-nums max-sm:hidden"
+                title={trash ? "Deleted" : "Changed"}
+              >
+                {(trash ? n.trashed_at : n.mtime) ? dateTime((trash ? n.trashed_at : n.mtime)!) : null}
               </span>
             </button>
             <Menu
@@ -382,10 +431,15 @@ function List({
               trigger={<Button variant="ghost" size="sm" icon={<Ellipsis />} aria-label={`Actions for ${name}`} />}
               items={
                 trash
-                  ? [{ id: "restore", label: "Restore", icon: <RotateCcw /> }]
+                  ? [
+                      { id: "restore", label: n.replaced ? "Use this version" : "Restore", icon: <RotateCcw /> },
+                      { id: "forever", label: "Delete for good", icon: <Trash2 />, danger: true },
+                    ]
                   : [
+                      { id: "share", label: "Share", icon: <UserPlus /> },
                       { id: "show", label: "Show in Explorer", icon: <SquareArrowOutUpRight />, disabled: !mounted },
                       ...(withFolder ? [{ id: "folder", label: "Open its folder", icon: <FolderOpen /> }] : []),
+                      ...(dir ? [] : [{ id: "versions", label: "Older versions", icon: <History /> }]),
                       { id: "rename", label: "Rename", icon: <Pencil />, shortcut: "F2" },
                       { id: "delete", label: "Move to Trash", icon: <Trash2 />, danger: true, shortcut: "Del" },
                     ]

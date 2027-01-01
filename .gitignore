@@ -21,3 +21,4 @@ data/
 
 # Downloaded installers
 vendor/
+share/.wrangler/

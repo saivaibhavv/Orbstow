@@ -44,8 +44,11 @@ function Probes({ probes }: { probes: (number | null)[] }) {
 
 function headline(drives: DriveHealth[]) {
   const bad = drives.filter((d) => d.problem !== null);
+  const offline = drives.filter((d) => d.status === "offline");
   if (bad.length === 1) return `“${bad[0]!.drive.label}” needs attention`;
   if (bad.length > 1) return `${bad.length} drives need attention`;
+  if (offline.length === drives.length) return "No connection to Telegram";
+  if (offline.length) return offline.length === 1 ? `“${offline[0]!.drive.label}” is offline` : `${offline.length} drives are offline`;
   return drives.length > 1 ? "All drives are fine" : "The drive is fine";
 }
 

@@ -17,15 +17,21 @@ export const KINDS: Record<string, { label: string; icon: LucideIcon; tile: stri
   Other: { label: "Other", icon: File, tile: "bg-muted text-muted-foreground", ext: /$^/ },
 };
 
-const kindOf = (name: string) => Object.values(KINDS).find((k) => k.ext.test(name)) ?? KINDS.Other!;
+export const kindOf = (name: string) => Object.values(KINDS).find((k) => k.ext.test(name)) ?? KINDS.Other!;
 
 /** The symbol of a file or folder in lists. */
-export function FileIcon({ name, dir }: { name: string; dir?: boolean }) {
+export function FileIcon({ name, dir, small }: { name: string; dir?: boolean; small?: boolean }) {
   const kind = kindOf(name);
   const Icon = dir ? Folder : kind.icon;
   return (
-    <span className={cn("grid size-8 flex-none place-items-center rounded-[9px]", dir ? "bg-muted text-foreground" : kind.tile)}>
-      <Icon className="size-4" aria-hidden="true" />
+    <span
+      className={cn(
+        "grid flex-none place-items-center",
+        small ? "size-6 rounded-[7px]" : "size-8 rounded-[9px]",
+        dir ? "bg-muted text-foreground" : kind.tile,
+      )}
+    >
+      <Icon className={small ? "size-3.5" : "size-4"} aria-hidden="true" />
     </span>
   );
 }

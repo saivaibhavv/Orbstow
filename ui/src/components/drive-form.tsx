@@ -173,8 +173,9 @@ function DriveForm({ restore, onBack, onDone }: { restore?: DiscoveredDrive; onB
   const accounts = useSnap((s) => s.config.accounts.filter((a) => a.connected));
   const free = useFreeLetter();
   const [label, setLabel] = useState(restore?.suggested_label ?? "");
-  const [letter, setLetter] = useState(free);
-  const [color, setColor] = useState<string>(DRIVE_COLORS[0]);
+  const open = useSnap((s) => !s.used_letters.includes(restore?.suggested_letter ?? "") && !s.config.drives.some((d) => d.letter === restore?.suggested_letter));
+  const [letter, setLetter] = useState(restore?.suggested_letter && open ? restore.suggested_letter : free);
+  const [color, setColor] = useState<string>(restore?.suggested_color ?? DRIVE_COLORS[0]);
   const [account, setAccount] = useState(accounts.length > 1 ? "" : (accounts[0]?.id ?? ""));
   const [encrypted, setEncrypted] = useState(false);
   const [passphrase, setPassphrase] = useState("");

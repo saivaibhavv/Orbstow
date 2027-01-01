@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for Orbstow main window","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"What the window, the panel at the tray icon and the share window may use","local":true,"windows":["main","panel","share"],"permissions":["core:default"]}}

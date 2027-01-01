@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## 0.4.0
+
+**Sharing**
+
+- Right-click a file or folder on your drive and choose **Share with Orbstow** (on Windows 11 under "Show more options"). You get a link that opens in any browser.
+- Visitors get a player for videos and music, a viewer for PDF files, photos and text, and a normal download. Folders can be downloaded as one ZIP file.
+- Each link can have a password, an end date, a download limit, or be view only. The new **Shared** page lists all links with their visits and switches them off.
+- MKV, MOV and TS films play in the browser without waiting. For AVI, WMV, MPG and WMA, Windows makes an MP4 copy.
+- Renamed, moved and edited files keep their link. Files of encrypted drives are shared as a readable copy, but only after you agree.
+- Links run on your own free Cloudflare account, and sharing stays off until you connect it. The app installs and updates the service there.
+
+**Keeping files safe**
+
+- If one PC was off while another one changed the same drive, its newer files could disappear from the list. This is fixed.
+- Telegram keeps a second copy of every file in another private channel, made there without uploading again. A lost message is replaced from it.
+- Older versions of a changed file are kept for 30 days and can be brought back.
+- Uploads are compared with a checksum. A damaged or half-written file is never sent, and wrong clocks no longer decide which file is newer.
+- Renaming and moving never uploads a file again.
+
+**New PC**
+
+- **Show a code** under Settings, Accounts signs in another PC with a name and a code, including your settings and the list of drives.
+- Or save a setup file and open it there. It is locked with a password.
+- Every installation uses your own Telegram app from my.telegram.org. After updating from 0.3, Orbstow asks for it once.
+
+**Also new**
+
+- Add several files or folders at once, with progress, and a question when names are already taken.
+- Speed settings are chosen automatically. They can be changed under Advanced.
+- Updates can be installed automatically, from the new Updates page in Settings.
+- A click on the icon next to the clock opens a small panel with transfers and drives.
+- Activity shows downloads as well as uploads. The Trash can be filtered by type, and long lists have "Show more".
+- The window fits down to 380 pixels, never opens larger than the screen, and long names no longer run out of it. The installer has the look of the app.
+- The sign-in no longer stops with an empty QR code after switching quickly between QR code and phone number.
+
 ## 0.3.0
 
 The first public release, with a new name: TelegramDrive is now **Orbstow**. Data of the earlier version is taken over.

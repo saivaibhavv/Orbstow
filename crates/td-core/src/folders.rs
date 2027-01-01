@@ -4,7 +4,8 @@
 //! * All channels of a drive are grouped in one Telegram folder per account.
 //! * Nothing here blocks Explorer: folder changes are recorded locally and applied in background.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
 use tokio::sync::Notify;
@@ -12,7 +13,7 @@ use tokio::sync::Notify;
 use crate::db::DriveDb;
 use crate::drive::DriveRuntime;
 use crate::error::{TdError, TdResult};
-use crate::index::{ChannelEntry, ChatRef, IndexStore};
+use crate::index::{ChannelEntry, ChatRef, FilePart, IndexStore};
 use crate::storage::ChannelProbe;
 use crate::util::{base_of, key_of, norm_path, now_ms, parent_of, top_channel_folder};
 
@@ -22,6 +23,8 @@ const MAX_CHANNELS: usize = 150;
 pub(crate) struct FolderState {
     /// Prevents two callers from creating the same channel twice.
     create: tokio::sync::Mutex<()>,
+    /// Telegram refused another channel. Asking every few seconds would make that worse.
+    limited_until_ms: AtomicI64,
     pub changed: Notify,
     /// Folders that may hold files stored in another folder's channel.
     misplaced: Mutex<BTreeSet<String>>,
@@ -41,6 +44,7 @@ impl FolderState {
             .unwrap_or_else(|| legacy_id.map(|id| (String::new(), id)).into_iter().collect());
         Self {
             create: Default::default(),
+            limited_until_ms: AtomicI64::new(0),
             changed: Notify::new(),
             misplaced: Default::default(),
             tg_folders: Mutex::new(tg_folders),
@@ -57,9 +61,22 @@ fn home_title(label: &str) -> String {
     format!("{label}{HOME_SUFFIX}")
 }
 
+fn chat_key(p: &FilePart) -> Option<String> {
+    p.chat.as_ref().map(ChatRef::key)
+}
+
 /// The drive's name, read from the title of its home channel.
 pub fn label_from_home(title: &str) -> Option<&str> {
     title.strip_suffix(HOME_SUFFIX).filter(|l| !l.trim().is_empty())
+}
+
+fn lost_message(lost: usize, saved: usize) -> String {
+    match (lost, saved) {
+        (0, _) => "It held no files.".into(),
+        (l, s) if s == l => "Nothing is lost: you can restore it from the Trash.".into(),
+        (l, 0) => format!("{l} file(s) were removed from the drive."),
+        (l, s) => format!("{s} file(s) are in the Trash, {} had no safety copy.", l - s),
+    }
 }
 
 fn is_top_level(path: &str) -> bool {
@@ -128,7 +145,11 @@ impl DriveRuntime {
     /// The channel that stores a file at `path`, created on first use.
     pub async fn channel_for(&self, path: &str) -> TdResult<ChatRef> {
         match top_channel_folder(path) {
-            Some(top) if !is_top_level(path) => self.ensure_channel(&top).await,
+            Some(top) if !is_top_level(path) => match self.ensure_channel(&top).await {
+                // Files go to the home channel meanwhile and move once Telegram allows it.
+                Err(TdError::ChannelLimit | TdError::FloodWait { seconds: 61.. }) => self.ensure_home().await,
+                r => r,
+            },
             _ => self.ensure_home().await,
         }
     }
@@ -188,6 +209,9 @@ impl DriveRuntime {
                 return self.ensure_home().await;
             }
         }
+        if now_ms() < self.folder_state.limited_until_ms.load(Ordering::Relaxed) {
+            return Err(TdError::ChannelLimit);
+        }
         let title = self
             .index
             .read()
@@ -196,14 +220,25 @@ impl DriveRuntime {
             .map(|n| n.name())
             .unwrap_or_else(|| base_of(&top));
         let p = self.profile();
-        let chat = self
+        let made = self
             .storage
             .create_channel(
                 &title,
                 &format!("Files of a folder in an Orbstow drive. {}", p.marker_tag),
                 self.account_for_new_channel().as_deref(),
             )
-            .await?;
+            .await;
+        let pause = match &made {
+            Err(TdError::ChannelLimit) => 3_600_000,
+            Err(TdError::FloodWait { seconds: s @ 61.. }) => *s as i64 * 1000,
+            _ => 0,
+        };
+        if pause > 0 {
+            self.folder_state
+                .limited_until_ms
+                .store(now_ms() + pause, Ordering::Relaxed);
+        }
+        let chat = made?;
         let mut idx = self.index.write().await;
         // The folder may have been renamed while the channel was being created.
         let path = idx.get(&top).map(|n| n.path.clone()).unwrap_or(top);
@@ -231,8 +266,10 @@ impl DriveRuntime {
         let mut idx = self.index.write().await;
         idx.update_meta(|m| {
             m.folders.retain(|_, e| e.chat.key() != chat.key());
-            if m.home.as_ref().is_some_and(|h| h.key() == chat.key()) {
-                m.home = None;
+            for own in [&mut m.home, &mut m.safety] {
+                if own.as_ref().is_some_and(|h| h.key() == chat.key()) {
+                    *own = None;
+                }
             }
         });
         idx.flush()?;
@@ -345,7 +382,7 @@ impl DriveRuntime {
             let idx = self.index.read().await;
             let m = idx.meta();
             let active = m.folders.values().filter(|e| !e.detached).map(|e| e.chat.clone());
-            active.chain(m.home.clone()).collect()
+            active.chain(m.home.clone()).chain(m.safety.clone()).collect()
         };
         chats.sort_by_key(|c| c.key());
         chats.dedup_by_key(|c| c.key());
@@ -417,30 +454,42 @@ impl DriveRuntime {
             } else {
                 self.ensure_channel(&top).await?
             };
+            let mut stuck = HashSet::new();
             loop {
                 // Different accounts cannot forward to each other. Those files stay where they are,
                 // which works because every part records its own chat.
-                let next = {
+                let (paths, parts) = {
                     let idx = self.index.read().await;
                     let nodes = if top == "/" { idx.list("/") } else { idx.subtree(&top) };
-                    nodes.into_iter().filter(|n| !n.is_dir()).find_map(|n| {
-                        n.parts
-                            .iter()
-                            .find(|p| {
-                                p.owned
-                                    && p.chat.as_ref().is_some_and(|c| {
-                                        c.is_channel() && c.key() != target.key() && c.account == target.account
-                                    })
-                            })
-                            .map(|p| (n.path.clone(), p.clone()))
-                    })
+                    let (mut paths, mut parts) = (Vec::new(), Vec::<FilePart>::new());
+                    for n in nodes.iter().filter(|n| !n.is_dir()) {
+                        for p in &n.parts {
+                            let elsewhere = p.chat.as_ref().is_some_and(|c| {
+                                c.is_channel() && c.key() != target.key() && c.account == target.account
+                            });
+                            let same_source = parts.first().is_none_or(|f| chat_key(f) == chat_key(p));
+                            if p.owned && elsewhere && same_source && !stuck.contains(&p.tag()) {
+                                paths.push(n.path.clone());
+                                if !parts.iter().any(|x| x.msg_id == p.msg_id) {
+                                    parts.push(p.clone());
+                                }
+                            }
+                        }
+                        if parts.len() >= 50 {
+                            break;
+                        }
+                    }
+                    (paths, parts)
                 };
-                let Some((path, part)) = next else { break };
+                if parts.is_empty() {
+                    break;
+                }
                 if self.shutdown.is_cancelled() {
                     return Ok(());
                 }
-                let from = part.chat.clone().expect("filtered above");
-                let ids = match self.storage.forward_messages(&from, &[part.msg_id], &target).await {
+                let from = parts[0].chat.clone().expect("filtered above");
+                let ids: Vec<i32> = parts.iter().map(|p| p.msg_id).collect();
+                let ids = match self.storage.forward_messages(&from, &ids, &target).await {
                     Ok(ids) => ids,
                     Err(e @ (TdError::Offline(_) | TdError::FloodWait { .. } | TdError::AuthRequired(_))) => {
                         return Err(e)
@@ -451,21 +500,50 @@ impl DriveRuntime {
                         break;
                     }
                 };
-                let Some(&msg_id) = ids.first() else { break };
-                let mut moved = part.clone();
-                moved.msg_id = msg_id;
-                moved.chat = Some(target.clone());
-                let mut idx = self.index.write().await;
-                let mut used = false;
-                idx.update(&path, |n| {
-                    for p in n.parts.iter_mut().filter(|p| p.tag() == part.tag()) {
-                        *p = moved.clone();
-                        used = true;
+                let mut moved: HashMap<String, FilePart> = HashMap::new();
+                for (p, id) in parts.iter().zip(ids) {
+                    match id {
+                        Some(msg_id) => {
+                            let chat = Some(target.clone());
+                            moved.insert(
+                                p.tag(),
+                                FilePart {
+                                    msg_id,
+                                    chat,
+                                    ..p.clone()
+                                },
+                            );
+                        }
+                        None => drop(stuck.insert(p.tag())),
                     }
-                });
+                }
+                let mut used = HashSet::new();
+                let mut idx = self.index.write().await;
+                for path in &paths {
+                    idx.update(path, |n| {
+                        for p in n.parts.iter_mut() {
+                            let tag = p.tag();
+                            if let Some(new) = moved.get(&tag) {
+                                *p = new.clone();
+                                used.insert(tag);
+                            }
+                        }
+                    });
+                }
                 idx.flush()?;
                 drop(idx);
-                self.db.add_garbage(&[if used { part } else { moved }], 0)?;
+                let unused = moved.iter().map(|(tag, new)| match used.contains(tag) {
+                    true => parts.iter().find(|p| p.tag() == *tag).expect("copied from it"),
+                    false => new,
+                });
+                // The safety copy now belongs to the new message.
+                let unused: Vec<FilePart> = unused
+                    .map(|p| FilePart {
+                        copy: None,
+                        ..p.clone()
+                    })
+                    .collect();
+                self.db.add_garbage(&unused, 0)?;
                 self.touch();
             }
             self.folder_state.misplaced.lock().unwrap().remove(&marked);
@@ -483,6 +561,7 @@ impl DriveRuntime {
                 .flat_map(|n| n.parts.iter().filter_map(|p| p.chat.clone()))
                 .chain(idx.meta().folders.values().map(|e| e.chat.clone()))
                 .chain(idx.meta().home.clone())
+                .chain(idx.meta().safety.clone())
                 .filter(|c| c.is_channel() && seen.insert(c.key()))
                 .collect()
         };
@@ -539,32 +618,22 @@ impl DriveRuntime {
                 .cloned();
             found
         };
+        let folder_path = folder.as_ref().map(|e| e.path.as_str());
+        let is_lost = |p: &FilePart| chat_key(p) == Some(chat.key());
+        let saved = self.remove_lost(&lost, folder_path, is_lost).await?;
         self.forget_channel(chat).await?;
-        self.remove_lost(&lost).await?;
-        if let Some(e) = folder {
+        if let Some(e) = &folder {
             let mut idx = self.index.write().await;
             let empty = idx.subtree(&e.path).iter().all(|n| n.is_dir());
             if empty && idx.get(&e.path).is_some() {
                 idx.remove(&e.path)?;
                 idx.flush()?;
             }
-            drop(idx);
-            self.emit(
-                "warning",
-                format!(
-                    "“{}” was deleted on Telegram. {} file(s) were removed from the drive.",
-                    e.title,
-                    lost.len()
-                ),
-            );
-        } else if !lost.is_empty() {
-            self.emit(
-                "warning",
-                format!(
-                    "A Telegram channel was deleted. {} file(s) were removed from the drive.",
-                    lost.len()
-                ),
-            );
+        }
+        let what = folder.map_or("A Telegram channel".into(), |e| format!("“{}”", e.title));
+        if !lost.is_empty() || what.starts_with('“') {
+            let result = lost_message(lost.len(), saved);
+            self.emit("warning", format!("{what} was deleted on Telegram. {result}"));
         }
         Ok(())
     }
@@ -589,7 +658,7 @@ impl DriveRuntime {
         ids.dedup();
         let mut alive = HashSet::new();
         for batch in ids.chunks(100) {
-            alive.extend(self.storage.existing_messages(chat, batch).await?);
+            alive.extend(self.storage.message_captions(chat, batch).await?.into_keys());
         }
         let mut lost = Vec::new();
         {
@@ -609,30 +678,67 @@ impl DriveRuntime {
             }
         }
         if !lost.is_empty() {
-            self.remove_lost(&lost).await?;
+            let is_lost = |p: &FilePart| chat_key(p) == Some(chat.key()) && !alive.contains(&p.msg_id);
+            let saved = self.remove_lost(&lost, None, is_lost).await?;
             let what = match &lost[..] {
                 [one] => format!("“{}” was", base_of(one)),
                 many => format!("{} files were", many.len()),
             };
-            self.emit(
-                "warning",
-                format!("{what} deleted on Telegram and removed from the drive."),
-            );
+            let result = lost_message(lost.len(), saved);
+            self.emit("warning", format!("{what} deleted on Telegram. {result}"));
         }
         Ok(())
     }
 
-    /// Removes files whose data no longer exists, and records their names.
-    async fn remove_lost(&self, paths: &[String]) -> TdResult<()> {
+    /// Files deleted on Telegram go to the Trash when there is a safety copy, which then takes the
+    /// place of the lost message. Without one they are removed and their names recorded.
+    /// Returns how many files were saved.
+    async fn remove_lost(
+        &self,
+        paths: &[String],
+        folder: Option<&str>,
+        is_lost: impl Fn(&FilePart) -> bool,
+    ) -> TdResult<usize> {
         if paths.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let removed: Vec<_> = {
+        let (mut removed, mut gone, mut saved) = (Vec::new(), Vec::new(), Vec::new());
+        {
             let mut idx = self.index.write().await;
-            let r = paths.iter().filter_map(|p| idx.remove(p).ok()).collect();
+            for path in paths {
+                let Some(node) = idx.get(path).cloned() else { continue };
+                let parts: Option<Vec<FilePart>> = node
+                    .parts
+                    .iter()
+                    .map(|p| match is_lost(p) {
+                        true => idx.meta().copy_of(p).filter(|c| !is_lost(c)),
+                        false => Some(p.clone()),
+                    })
+                    .collect();
+                match parts {
+                    Some(parts) => {
+                        idx.update(path, |n| n.parts = parts);
+                        saved.push(node.path);
+                    }
+                    None => {
+                        removed.push(idx.remove(path)?);
+                        gone.push(node.path);
+                    }
+                }
+            }
+            // A whole folder stays together in the Trash.
+            let folder = folder.filter(|f| saved.iter().any(|p| key_of(p).starts_with(&format!("{}/", key_of(f)))));
+            if let Some(f) = folder {
+                idx.trash(f)?;
+            }
+            for p in saved.iter().filter(|p| !crate::util::is_in_trash(p)) {
+                if idx.get(p).is_some() {
+                    idx.trash(p)?;
+                }
+            }
             idx.flush()?;
-            r
-        };
+        }
+        let paths = gone;
         for r in removed {
             self.dispose(r, 0).await?;
         }
@@ -641,11 +747,11 @@ impl DriveRuntime {
             .create(true)
             .append(true)
             .open(self.dir.join("deleted-on-telegram.txt"))?;
-        for p in paths {
+        for p in &paths {
             writeln!(log, "{}\t{p}", crate::util::http_date(now_ms()))?;
         }
         self.touch();
-        Ok(())
+        Ok(saved.len())
     }
 
     /// Address of the drive on Telegram Web: its first folder channel, else its home channel.

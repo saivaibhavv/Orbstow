@@ -57,6 +57,13 @@ pub enum TdError {
     #[error("Telegram discarded the partial upload")]
     UploadExpired,
 
+    #[error("Telegram does not allow this account to create more channels right now")]
+    ChannelLimit,
+
+    /// The disk of this PC returned other data than was written.
+    #[error("The copy of this file on this PC is damaged. Save the file again.")]
+    LocalCopyDamaged,
+
     #[error("Not enough free disk space to accept this file")]
     DiskFull,
 }

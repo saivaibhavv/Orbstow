@@ -1,0 +1,1824 @@
+//! Public links to files and folders.
+//!
+//! The user's own service on Cloudflare shows a link (`share/`). It reads a copy of the file in a
+//! private channel with the user's own bot, so neither the drive nor the sign-in leaves this PC.
+//! Telegram makes the copy on its side; only encrypted files have to be sent, as readable copies.
+//!
+//! The service keeps the list of links, so every PC of the user sees the same one. This module
+//! compares it with the drives: a changed file is copied again, a renamed one keeps its link, and
+//! a deleted one is no longer shown.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::drive::DriveRuntime;
+use crate::engine::DriveEngine;
+use crate::error::{TdError, TdResult};
+use crate::index::{ChatRef, FilePart, IndexStore, Node};
+use crate::secrets::{read_secret, write_secret};
+use crate::storage::{PartSource, StorageBackend, UploadRequest};
+use crate::transcode::{needs_copy, to_mp4};
+use crate::util::{base_of, format_bytes, free_disk_space, is_in_trash, is_temp_name, join_path, now_ms};
+
+const FILE: &str = "sharing.dat";
+/// Folder for files on their way.
+const TEMP: &str = "sharing";
+/// In the description of the channel that holds the copies.
+pub const SHARED_TAG: &str = "#td-shared";
+const CHANNEL_TITLE: &str = "Orbstow shared files";
+const CHANNEL_ABOUT: &str = "Copies of files you share with a link. The sharing service reads them here.";
+/// Caption of the message that tells the user's other PCs where the service is.
+const NOTE: &str = "#td-service";
+/// Version of the service's interface, see `share/src/worker.ts`.
+const SERVICE_VERSION: u32 = 1;
+const MAX_FILES: usize = 2_000;
+const PLAIN_PART: u64 = 1900 * 1024 * 1024;
+const FORWARD_BATCH: usize = 50;
+const LIST_FRESH_MS: i64 = 60_000;
+const DAY_MS: i64 = 86_400_000;
+const MARKS: usize = 8;
+const AWAY_MS: i64 = 60_000;
+
+/// Where the service is. Whoever has the key can change the links.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Access {
+    pub url: String,
+    pub key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Service {
+    access: Access,
+    /// The channels with the copies, one for each Telegram account.
+    #[serde(default)]
+    channels: Vec<ChatRef>,
+    /// The user's API token and the installed version, for updates of the service. Only on the PC
+    /// that set it up.
+    #[serde(default)]
+    cloudflare: Option<(String, String)>,
+    /// The user entered the address and key of a service installed by hand.
+    #[serde(default)]
+    by_hand: bool,
+}
+
+impl Service {
+    /// Nothing is shared before the user has connected Cloudflare or a service of their own.
+    fn is_connected(&self) -> bool {
+        self.cloudflare.is_some() || self.by_hand
+    }
+}
+
+// ── What the service understands, see `share/src/types.ts` ───────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Copied {
+    c: String,
+    m: i32,
+    size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Playable {
+    size: u64,
+    parts: Vec<Copied>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Item {
+    path: String,
+    size: u64,
+    mtime: i64,
+    parts: Vec<Copied>,
+    /// Content of the file that was copied, see [`content_of`].
+    from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    playable: Option<Playable>,
+}
+
+impl Item {
+    fn is_ready(&self) -> bool {
+        self.size == 0 || !self.parts.is_empty()
+    }
+
+    fn copies(&self) -> impl Iterator<Item = &Copied> {
+        self.parts.iter().chain(self.playable.iter().flat_map(|p| &p.parts))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkKind {
+    File,
+    Folder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkState {
+    token: String,
+    kind: LinkKind,
+    name: String,
+    open: bool,
+    expires: Option<i64>,
+    max_downloads: Option<u32>,
+    view_only: bool,
+    source: String,
+    size: u64,
+    files: u32,
+    waiting: u32,
+    has_password: bool,
+    created: i64,
+    opens: u64,
+    downloads: u64,
+    last_opened: Option<i64>,
+    days: BTreeMap<String, u64>,
+}
+
+#[derive(Deserialize)]
+struct ServiceState {
+    version: u32,
+    bot: Option<String>,
+    links: Vec<LinkState>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkInput<'a> {
+    kind: LinkKind,
+    name: &'a str,
+    open: bool,
+    items: &'a [Item],
+    expires: Option<i64>,
+    max_downloads: Option<u32>,
+    view_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<Option<String>>,
+    source: &'a str,
+}
+
+/// What the link stands for. Kept by the service for the user's PCs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Source {
+    /// Tag of the drive.
+    drive: String,
+    path: String,
+    /// Paths and contents by which a moved file or folder is found again.
+    marks: Vec<(String, String)>,
+    /// The user agreed to readable copies of encrypted files.
+    plain: bool,
+    /// Films that browsers do not play get an MP4 copy.
+    playable: bool,
+    /// The file was deleted. A new file with the same name must not appear in an old link.
+    gone: bool,
+}
+
+// ── What the window shows ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SharingStatus {
+    pub ready: bool,
+    pub url: Option<String>,
+    /// This PC can install new versions of the service.
+    pub managed: bool,
+    /// What the set-up does right now.
+    pub setup: Option<String>,
+    pub jobs: Vec<SharingJob>,
+}
+
+/// Work on a link that takes longer than a moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SharingJob {
+    pub token: String,
+    pub name: String,
+    pub step: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedLink {
+    pub token: String,
+    pub url: String,
+    pub kind: LinkKind,
+    pub name: String,
+    pub open: bool,
+    pub expires: Option<i64>,
+    pub max_downloads: Option<u32>,
+    pub view_only: bool,
+    pub has_password: bool,
+    pub size: u64,
+    pub files: u32,
+    /// Files that are not ready yet.
+    pub waiting: u32,
+    pub created: i64,
+    pub opens: u64,
+    pub downloads: u64,
+    pub last_opened: Option<i64>,
+    pub days: BTreeMap<String, u64>,
+    /// Not set when the drive is not on this PC.
+    pub drive_id: Option<String>,
+    pub path: String,
+    pub deleted: bool,
+    /// Films that browsers do not play get an MP4 copy.
+    pub playable: bool,
+    pub problem: Option<String>,
+}
+
+/// What the share window needs to know about a file or folder.
+#[derive(Debug, Clone, Serialize)]
+pub struct Shareable {
+    pub drive_id: String,
+    pub path: String,
+    pub name: String,
+    pub kind: LinkKind,
+    pub size: u64,
+    pub files: u32,
+    /// Bytes that must be sent once more, because they are encrypted on Telegram.
+    pub encrypted_bytes: u64,
+    /// Films and music in formats that no browser plays.
+    pub convert_bytes: u64,
+    /// Still being uploaded. The link works afterwards.
+    pub uploading: bool,
+    pub link: Option<SharedLink>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct LinkSettings {
+    pub open: bool,
+    pub expires: Option<i64>,
+    pub max_downloads: Option<u32>,
+    pub view_only: bool,
+    /// Left out: stays as it is. Empty: none.
+    pub password: Option<String>,
+    /// Agrees to readable copies of encrypted files.
+    pub plain: bool,
+    /// Adds MP4 copies of films that browsers do not play. Left out: stays as it is.
+    pub playable: Option<bool>,
+}
+
+// ── State of this PC ─────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct Link {
+    state: LinkState,
+    /// Loaded when needed.
+    items: Option<Vec<Item>>,
+}
+
+impl Link {
+    fn source(&self) -> Source {
+        serde_json::from_str(&self.state.source).unwrap_or_default()
+    }
+
+    fn has_ended(&self) -> bool {
+        let s = &self.state;
+        !s.open || s.expires.is_some_and(|e| e <= now_ms()) || s.max_downloads.is_some_and(|m| s.downloads >= m as u64)
+    }
+}
+
+#[derive(Default)]
+struct Trouble {
+    text: String,
+    tries: u32,
+    next_ms: i64,
+}
+
+#[derive(Default)]
+struct Known {
+    links: BTreeMap<String, Link>,
+    bot: Option<String>,
+    listed_ms: i64,
+    /// Drive revision for which a link was last compared.
+    checked: HashMap<String, u64>,
+    trouble: HashMap<String, Trouble>,
+    jobs: BTreeMap<String, SharingJob>,
+    /// Contents that Windows cannot convert.
+    unplayable: HashSet<String>,
+    /// Films whose drive or file is not here now, and when to look again.
+    away: HashMap<String, i64>,
+}
+
+pub(crate) struct Sharing {
+    pub(crate) http: reqwest::Client,
+    service: RwLock<Option<Service>>,
+    known: Mutex<Known>,
+    /// Links are written one at a time, so changes never overtake each other.
+    writing: tokio::sync::Mutex<()>,
+    /// Links are prepared one at a time.
+    preparing: tokio::sync::Mutex<()>,
+    channel: tokio::sync::Mutex<()>,
+    pub(crate) wake: tokio::sync::Notify,
+    /// Links are ready, so there is time to convert films.
+    settled: tokio::sync::Notify,
+    pub(crate) setup: tokio::sync::Mutex<()>,
+    setup_step: Mutex<Option<String>>,
+    next_sweep_ms: std::sync::atomic::AtomicI64,
+}
+
+#[allow(deprecated)] // The successor needs a C compiler and more to build on Windows.
+#[doc(hidden)]
+pub fn http_client() -> TdResult<reqwest::Client> {
+    // Fails when it was installed before, which is fine.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .user_agent("Orbstow")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| TdError::Storage(e.to_string()))
+}
+
+impl Sharing {
+    pub fn load(dir: &std::path::Path) -> TdResult<Self> {
+        let service = match read_secret(&dir.join(FILE)) {
+            Ok(Some(raw)) => serde_json::from_slice(&raw).ok().filter(Service::is_connected),
+            Ok(None) => None,
+            Err(e) => {
+                // Sharing must not keep the drives from starting.
+                tracing::warn!("The sharing settings could not be opened: {e}");
+                None
+            }
+        };
+        // Decrypted files, in case the app was killed while it sent one.
+        let _ = std::fs::remove_dir_all(dir.join(TEMP));
+        Ok(Self {
+            http: http_client()?,
+            service: RwLock::new(service),
+            known: Default::default(),
+            writing: Default::default(),
+            preparing: Default::default(),
+            channel: Default::default(),
+            wake: Default::default(),
+            settled: Default::default(),
+            setup: Default::default(),
+            setup_step: Default::default(),
+            next_sweep_ms: std::sync::atomic::AtomicI64::new(now_ms() + 10 * 60_000),
+        })
+    }
+
+    fn service(&self) -> TdResult<Service> {
+        let s = self.service.read().unwrap().clone();
+        s.ok_or_else(|| TdError::InvalidInput("Turn on sharing first".into()))
+    }
+
+    pub fn access(&self) -> Option<Access> {
+        self.service.read().unwrap().as_ref().map(|s| s.access.clone())
+    }
+
+    pub(crate) async fn call(
+        &self,
+        access: &Access,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> TdResult<bytes::Bytes> {
+        let mut req = self
+            .http
+            .request(method, format!("{}/api/{path}", access.url))
+            .bearer_auth(&access.key);
+        if let Some(b) = body {
+            req = req.header("content-type", "application/json").body(b);
+        }
+        let away =
+            |_| TdError::Storage("The sharing service cannot be reached. Check your internet connection.".into());
+        let res = req.send().await.map_err(away)?;
+        match res.status().as_u16() {
+            200..=299 => res.bytes().await.map_err(away),
+            404 => Err(TdError::PermissionDenied(
+                "The sharing service does not know this key. Turn sharing off and on again.".into(),
+            )),
+            429 => Err(TdError::Storage(
+                "Today's free requests at Cloudflare are used up. Links work again after midnight UTC.".into(),
+            )),
+            n => Err(TdError::Storage(format!(
+                "The sharing service answered with error {n}. Try again later."
+            ))),
+        }
+    }
+}
+
+/// Describes what a file contains. The same after a rename or a move to another channel.
+fn content_of(n: &Node) -> String {
+    let parts = n.parts.iter().map(|p| p.sum.clone().unwrap_or_else(|| p.tag()));
+    parts.collect::<Vec<_>>().join(",")
+}
+
+/// One file that belongs in a link.
+struct Wanted {
+    path: String,
+    node: Node,
+}
+
+/// Finds what the link stands for. `None` when it was deleted. Follows renames and moves.
+fn find(idx: &IndexStore, kind: LinkKind, src: &mut Source) -> Option<Vec<Wanted>> {
+    let usable = |n: &&Node| !is_in_trash(&n.path) && n.is_dir() == (kind == LinkKind::Folder);
+    let same = |n: &Node| {
+        src.marks.iter().any(|(rel, content)| match kind {
+            LinkKind::File => content_of(n) == *content,
+            LinkKind::Folder => idx
+                .get(&join_path(&n.path, rel))
+                .is_some_and(|f| content_of(f) == *content),
+        })
+    };
+    let here = idx.get(&src.path).filter(usable).filter(|n| !src.gone || same(n));
+    let root = here.cloned().or_else(|| {
+        // Some of the files may be gone, so each of them may lead to the folder.
+        src.marks.iter().filter(|m| !m.1.is_empty()).find_map(|(rel, content)| {
+            let hit = |n: &&Node| !n.is_dir() && !is_in_trash(&n.path) && content_of(n) == *content;
+            let mut found = idx.iter().filter(hit);
+            match kind {
+                LinkKind::File => found.next().cloned(),
+                LinkKind::Folder => found.find_map(|n| {
+                    let base = n.path.strip_suffix(rel.as_str())?.strip_suffix('/')?;
+                    idx.get(base).filter(|d| d.is_dir() && d.path != "/").cloned()
+                }),
+            }
+        })
+    })?;
+    src.path = root.path.clone();
+    src.gone = false;
+    let wanted: Vec<Wanted> = match kind {
+        LinkKind::File => vec![Wanted {
+            path: root.name(),
+            node: root,
+        }],
+        LinkKind::Folder => {
+            let prefix = root.path.len() + 1;
+            idx.subtree(&root.path)
+                .into_iter()
+                .filter(|n| !n.is_dir() && !is_temp_name(&n.name()))
+                .take(MAX_FILES)
+                .map(|node| Wanted {
+                    path: node.path[prefix..].to_string(),
+                    node,
+                })
+                .collect()
+        }
+    };
+    let marks = wanted.iter().filter(|w| !w.node.parts.is_empty()).take(MARKS);
+    let marks: Vec<_> = marks.map(|w| (w.path.clone(), content_of(&w.node))).collect();
+    if !marks.is_empty() {
+        src.marks = marks;
+    }
+    Some(wanted)
+}
+
+fn is_encrypted(n: &Node) -> bool {
+    n.parts.iter().any(|p| p.encrypted)
+}
+
+/// What a link shows now, without the work that is still to do.
+struct Plan {
+    items: Vec<Item>,
+    /// Positions in `items` and the files to copy for them.
+    todo: Vec<(usize, Node)>,
+}
+
+fn plan(wanted: Vec<Wanted>, have: &[Item]) -> Plan {
+    let mut out = Plan {
+        items: Vec::new(),
+        todo: Vec::new(),
+    };
+    for w in wanted {
+        let content = content_of(&w.node);
+        let fresh = Item {
+            path: w.path,
+            size: w.node.size,
+            mtime: w.node.mtime,
+            parts: Vec::new(),
+            from: content.clone(),
+            playable: None,
+        };
+        let before = have.iter().find(|i| i.path == fresh.path);
+        let same = before
+            .into_iter()
+            .chain(have)
+            .find(|i| !content.is_empty() && i.from == content && i.size == fresh.size && i.is_ready());
+        let item = match (same, before) {
+            (Some(i), _) => Item {
+                parts: i.parts.clone(),
+                playable: i.playable.clone(),
+                ..fresh
+            },
+            _ if fresh.size == 0 => fresh,
+            (None, old) => {
+                if w.node.pending.is_none() && !w.node.parts.is_empty() {
+                    out.todo.push((out.items.len(), w.node));
+                }
+                // Visitors keep the last version until the new one is there.
+                match old {
+                    Some(i) if i.is_ready() => i.clone(),
+                    _ => fresh,
+                }
+            }
+        };
+        out.items.push(item);
+    }
+    out
+}
+
+fn part_of(chat: &ChatRef, m: i32) -> FilePart {
+    FilePart {
+        msg_id: m,
+        size: 0,
+        chat: Some(chat.clone()),
+        owned: true,
+        encrypted: false,
+        copy: None,
+        sum: None,
+    }
+}
+
+pub(crate) fn random_text(bytes: usize) -> String {
+    let data: Vec<u8> = (0..bytes).map(|_| rand::random()).collect();
+    URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Accepts an address as the user may paste it.
+pub(crate) fn clean_url(raw: &str) -> TdResult<String> {
+    let bad = || TdError::InvalidInput("Enter the address of your sharing service".into());
+    let url = raw.trim().trim_end_matches('/');
+    let full = match url.contains("://") {
+        true => url.to_string(),
+        false => format!("https://{url}"),
+    };
+    let u = reqwest::Url::parse(&full).map_err(|_| bad())?;
+    let host = u.host_str().ok_or_else(bad)?;
+    let local = ["127.0.0.1", "localhost"].contains(&host);
+    if u.scheme() != "https" && !(local && u.scheme() == "http") {
+        return Err(bad());
+    }
+    Ok(u.origin().ascii_serialization())
+}
+
+impl DriveEngine {
+    // ── Turning it on and off ────────────────────────────────────────────────
+
+    pub fn sharing_status(&self) -> SharingStatus {
+        let service = self.sharing.service.read().unwrap();
+        SharingStatus {
+            ready: service.as_ref().is_some_and(Service::is_connected),
+            url: service.as_ref().map(|s| s.access.url.clone()),
+            managed: service.as_ref().is_some_and(|s| s.cloudflare.is_some()),
+            setup: self.sharing.setup_step.lock().unwrap().clone(),
+            jobs: self.sharing.known.lock().unwrap().jobs.values().cloned().collect(),
+        }
+    }
+
+    fn save_service(&self, s: Option<Service>) -> TdResult<()> {
+        let path = self.data_dir().join(FILE);
+        match &s {
+            Some(s) => write_secret(&path, &serde_json::to_vec(s)?)?,
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            },
+        }
+        *self.sharing.service.write().unwrap() = s;
+        Ok(())
+    }
+
+    fn change_service(&self, f: impl FnOnce(&mut Service)) -> TdResult<()> {
+        let mut s = self.sharing.service()?;
+        f(&mut s);
+        self.save_service(Some(s))
+    }
+
+    /// Uses a service that is already running.
+    pub async fn connect_sharing(&self, url: &str, key: &str) -> TdResult<()> {
+        let access = Access {
+            url: clean_url(url)?,
+            key: key.trim().into(),
+        };
+        self.use_service(access).await?;
+        self.change_service(|s| s.by_hand = true)
+    }
+
+    pub(crate) async fn use_service(&self, access: Access) -> TdResult<()> {
+        let state = self.read_state(&access).await?;
+        let known = self.sharing.service.read().unwrap().clone();
+        let known = known.filter(|s| s.access.url == access.url);
+        self.save_service(Some(Service {
+            access,
+            channels: known.as_ref().map(|s| s.channels.clone()).unwrap_or_default(),
+            cloudflare: known.as_ref().and_then(|s| s.cloudflare.clone()),
+            by_hand: known.is_some_and(|s| s.by_hand),
+        }))?;
+        *self.sharing.known.lock().unwrap() = Known::default();
+        self.take_list(state);
+        self.sharing.wake.notify_one();
+        Ok(())
+    }
+
+    /// For a setup file: checked with the first use.
+    pub(crate) fn take_service(&self, access: Access, cloudflare: Option<(String, String)>) -> TdResult<()> {
+        self.save_service(Some(Service {
+            access,
+            channels: Vec::new(),
+            by_hand: cloudflare.is_none(),
+            cloudflare,
+        }))
+    }
+
+    pub(crate) fn sharing_access(&self) -> Option<Access> {
+        self.sharing.access()
+    }
+
+    pub(crate) fn cloudflare(&self) -> Option<(String, String)> {
+        let s = self.sharing.service.read().unwrap();
+        s.as_ref().and_then(|s| s.cloudflare.clone())
+    }
+
+    pub(crate) fn keep_cloudflare(&self, token: &str, version: &str) -> TdResult<()> {
+        self.change_service(|s| s.cloudflare = Some((token.trim().into(), version.into())))
+    }
+
+    pub(crate) fn set_setup_step(&self, step: Option<&str>) {
+        *self.sharing.setup_step.lock().unwrap() = step.map(Into::into);
+    }
+
+    /// This PC forgets the service. Links keep working.
+    pub fn disconnect_sharing(&self) -> TdResult<()> {
+        self.save_service(None)?;
+        *self.sharing.known.lock().unwrap() = Known::default();
+        Ok(())
+    }
+
+    /// The service that another PC of the user has set up, as written in the channel. It is only
+    /// used after the user has connected Cloudflare here too.
+    pub async fn noted_service(&self) -> TdResult<Option<(String, String)>> {
+        let st = self.storage_for(None);
+        for chat in self.shared_channels().await? {
+            if let Some((access, _)) = self.read_note(&*st, &chat).await? {
+                if self.read_state(&access).await.is_ok() {
+                    return Ok(Some((access.url, access.key)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn shared_channels(&self) -> TdResult<Vec<ChatRef>> {
+        let all = self.storage_for(None).discover_tagged_channels().await?;
+        let ours = |about: &str| about.split_whitespace().any(|w| w == SHARED_TAG);
+        Ok(all.into_iter().filter(|(_, a)| ours(a)).map(|(c, _)| c).collect())
+    }
+
+    async fn read_note(&self, st: &dyn StorageBackend, chat: &ChatRef) -> TdResult<Option<(Access, i32)>> {
+        let notes = st.scan_media(chat, 0).await?;
+        for n in notes.iter().rev().filter(|m| m.caption == NOTE && m.size < 4096) {
+            let raw = st.read_part_range(&part_of(chat, n.msg_id), 0, n.size).await?;
+            if let Ok(a) = serde_json::from_slice(&raw) {
+                return Ok(Some((a, n.msg_id)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn write_note(&self, st: &dyn StorageBackend, chat: &ChatRef, access: &Access) -> TdResult<()> {
+        let old = self.read_note(st, chat).await?;
+        if old.as_ref().is_some_and(|o| o.0 == *access) {
+            return Ok(());
+        }
+        st.upload_bytes(chat, "orbstow-sharing.json", serde_json::to_vec(access)?.into(), NOTE)
+            .await?;
+        if let Some((_, id)) = old {
+            st.delete_parts(&[part_of(chat, id)]).await?;
+        }
+        Ok(())
+    }
+
+    /// The channel for copies in an account, made when it is needed for the first time.
+    pub(crate) async fn shared_channel(&self, account: Option<&str>) -> TdResult<ChatRef> {
+        let _one = self.sharing.channel.lock().await;
+        let service = self.sharing.service()?;
+        if let Some(c) = service.channels.iter().find(|c| c.account.as_deref() == account) {
+            return Ok(c.clone());
+        }
+        let st = self.storage_for(None);
+        let known = self.shared_channels().await?;
+        let chat = match known.into_iter().find(|c| c.account.as_deref() == account) {
+            Some(c) => c,
+            None => {
+                let about = format!("{CHANNEL_ABOUT} {SHARED_TAG}");
+                st.create_channel(CHANNEL_TITLE, &about, account).await?
+            }
+        };
+        if !self.is_sandbox() {
+            let known = self.sharing.known.lock().unwrap().bot.clone();
+            let bot = match known {
+                Some(b) => Some(b),
+                None => self.read_state(&service.access).await?.bot,
+            };
+            let bot = bot.ok_or_else(|| TdError::Storage("The sharing service has no bot. Set it up again.".into()))?;
+            let acc = self.accounts().get(chat.account.as_deref().unwrap_or_default());
+            let acc = acc.ok_or_else(|| TdError::AuthRequired("Sign in to this Telegram account again".into()))?;
+            acc.admit_bot(&chat, &bot).await?;
+        }
+        self.write_note(&*st, &chat, &service.access).await?;
+        self.change_service(|s| s.channels.push(chat.clone()))?;
+        Ok(chat)
+    }
+
+    // ── The list of links ────────────────────────────────────────────────────
+
+    async fn read_state(&self, access: &Access) -> TdResult<ServiceState> {
+        let raw = self.sharing.call(access, reqwest::Method::GET, "state", None).await?;
+        let s: ServiceState = serde_json::from_slice(&raw)
+            .map_err(|_| TdError::InvalidInput("This address is not an Orbstow sharing service".into()))?;
+        if s.version > SERVICE_VERSION {
+            return Err(TdError::InvalidInput(
+                "The sharing service is newer than this app. Update Orbstow.".into(),
+            ));
+        }
+        Ok(s)
+    }
+
+    fn take_list(&self, s: ServiceState) {
+        let mut k = self.sharing.known.lock().unwrap();
+        let mut old = std::mem::take(&mut k.links);
+        for state in s.links {
+            // Another PC may have changed the files of a link.
+            let items = old.remove(&state.token).and_then(|o| {
+                let same = (&o.state.source, o.state.files, o.state.size, o.state.waiting)
+                    == (&state.source, state.files, state.size, state.waiting);
+                o.items.filter(|_| same)
+            });
+            k.links.insert(state.token.clone(), Link { state, items });
+        }
+        k.bot = s.bot;
+        k.listed_ms = now_ms();
+    }
+
+    async fn refresh_list(&self, max_age_ms: i64) -> TdResult<()> {
+        if now_ms() - self.sharing.known.lock().unwrap().listed_ms < max_age_ms {
+            return Ok(());
+        }
+        let access = self.sharing.service()?.access;
+        // A change that is being written must not be replaced by the state before it.
+        let _w = self.sharing.writing.lock().await;
+        let state = self.read_state(&access).await?;
+        self.take_list(state);
+        Ok(())
+    }
+
+    fn describe(&self, l: &Link) -> SharedLink {
+        let s = &l.state;
+        let src = l.source();
+        let cfg = self.config();
+        let k = self.sharing.known.lock().unwrap();
+        SharedLink {
+            token: s.token.clone(),
+            url: format!(
+                "{}/s/{}",
+                self.sharing.access().map(|a| a.url).unwrap_or_default(),
+                s.token
+            ),
+            kind: s.kind,
+            name: s.name.clone(),
+            open: s.open,
+            expires: s.expires,
+            max_downloads: s.max_downloads,
+            view_only: s.view_only,
+            has_password: s.has_password,
+            size: s.size,
+            files: s.files,
+            waiting: s.waiting,
+            created: s.created,
+            opens: s.opens,
+            downloads: s.downloads,
+            last_opened: s.last_opened,
+            days: s.days.clone(),
+            drive_id: cfg
+                .drives
+                .iter()
+                .find(|d| d.marker_tag == src.drive)
+                .map(|d| d.id.clone()),
+            path: src.path,
+            deleted: src.gone,
+            playable: src.playable,
+            problem: k.trouble.get(&s.token).map(|t| t.text.clone()),
+        }
+    }
+
+    /// All links of the user, newest first.
+    pub async fn shared_links(&self) -> TdResult<Vec<SharedLink>> {
+        if self.sharing.access().is_none() {
+            return Ok(Vec::new());
+        }
+        self.refresh_list(3_000).await?;
+        let links: Vec<Link> = self.sharing.known.lock().unwrap().links.values().cloned().collect();
+        let mut out: Vec<SharedLink> = links.iter().map(|l| self.describe(l)).collect();
+        out.sort_by_key(|l| std::cmp::Reverse(l.created));
+        Ok(out)
+    }
+
+    fn known_link(&self, token: &str) -> TdResult<Link> {
+        let k = self.sharing.known.lock().unwrap();
+        k.links
+            .get(token)
+            .cloned()
+            .ok_or_else(|| TdError::NotFound("This link no longer exists".into()))
+    }
+
+    fn link_to(&self, drive_tag: &str, path: &str) -> Option<Link> {
+        let k = self.sharing.known.lock().unwrap();
+        let hit = |l: &&Link| {
+            let s = l.source();
+            s.drive == drive_tag && !s.gone && crate::util::key_of(&s.path) == crate::util::key_of(path)
+        };
+        k.links.values().find(hit).cloned()
+    }
+
+    // ── Sharing a file or folder ─────────────────────────────────────────────
+
+    /// What the share window shows for a file or folder.
+    pub async fn shareable(&self, drive: Option<&str>, path: &str) -> TdResult<Shareable> {
+        let rt = self.runtime(drive).await?;
+        if self.sharing.access().is_some() {
+            self.refresh_list(3_000).await?;
+        }
+        let (root, files) = {
+            let idx = rt.index.read().await;
+            let root = idx.get(path).filter(|n| !is_in_trash(&n.path) && n.path != "/");
+            let root = root.cloned().ok_or_else(|| TdError::NotFound(path.into()))?;
+            let all = match root.is_dir() {
+                true => idx.subtree(&root.path),
+                false => vec![root.clone()],
+            };
+            let usable = |n: &Node| !n.is_dir() && !is_temp_name(&n.name());
+            (root, all.into_iter().filter(usable).collect::<Vec<_>>())
+        };
+        if files.len() > MAX_FILES {
+            return Err(TdError::InvalidInput(format!(
+                "A link can hold up to {MAX_FILES} files. This folder has {}.",
+                files.len()
+            )));
+        }
+        let link = self.link_to(&rt.profile().marker_tag, &root.path);
+        Ok(Shareable {
+            drive_id: rt.id.clone(),
+            name: root.name(),
+            kind: if root.is_dir() {
+                LinkKind::Folder
+            } else {
+                LinkKind::File
+            },
+            size: files.iter().map(|n| n.size).sum(),
+            files: files.len() as u32,
+            encrypted_bytes: files.iter().filter(|n| is_encrypted(n)).map(|n| n.size).sum(),
+            convert_bytes: files.iter().filter(|n| needs_copy(&n.path)).map(|n| n.size).sum(),
+            uploading: files.iter().any(|n| n.pending.is_some()),
+            link: link.map(|l| self.describe(&l)),
+            path: root.path,
+        })
+    }
+
+    /// Makes a link or changes its settings. Copies are made afterwards, in the background.
+    pub async fn share(&self, drive: Option<&str>, path: &str, set: LinkSettings) -> TdResult<SharedLink> {
+        let what = self.shareable(drive, path).await?;
+        if !self.sharing_status().ready {
+            return Err(TdError::InvalidInput("Turn on sharing first".into()));
+        }
+        if set.expires.is_some_and(|e| set.open && e <= now_ms()) {
+            return Err(TdError::InvalidInput("Choose a time in the future".into()));
+        }
+        let rt = self.runtime(Some(&what.drive_id)).await?;
+        let tag = rt.profile().marker_tag;
+        let old = self.link_to(&tag, &what.path);
+        let plain = set.plain || old.as_ref().is_some_and(|l| l.source().plain);
+        if what.encrypted_bytes > 0 && set.open && !plain {
+            return Err(TdError::InvalidInput(
+                "This is encrypted. Allow a readable copy to share it.".into(),
+            ));
+        }
+        let playable = set
+            .playable
+            .unwrap_or_else(|| old.as_ref().is_some_and(|l| l.source().playable));
+        let token = old.map_or_else(|| random_text(16), |l| l.state.token);
+        let mut source = Source {
+            drive: tag,
+            path: what.path.clone(),
+            plain,
+            playable,
+            ..Default::default()
+        };
+        let wanted = find(&*rt.index.read().await, what.kind, &mut source).unwrap_or_default();
+        self.apply(&token, set, |l| {
+            let l = l.get_or_insert_with(|| Link {
+                items: Some(Vec::new()),
+                state: LinkState {
+                    token: token.clone(),
+                    kind: what.kind,
+                    name: what.name.clone(),
+                    open: true,
+                    expires: None,
+                    max_downloads: None,
+                    view_only: false,
+                    source: String::new(),
+                    size: 0,
+                    files: 0,
+                    waiting: 0,
+                    has_password: false,
+                    created: now_ms(),
+                    opens: 0,
+                    downloads: 0,
+                    last_opened: None,
+                    days: BTreeMap::new(),
+                },
+            });
+            l.state.name = what.name.clone();
+            l.state.source = serde_json::to_string(&source).unwrap_or_default();
+            l.items = Some(plan(wanted, l.items.as_deref().unwrap_or_default()).items);
+        })
+        .await
+    }
+
+    /// Changes the settings of a link, also when its file is gone or on another PC.
+    pub async fn change_link(&self, token: &str, set: LinkSettings) -> TdResult<SharedLink> {
+        self.known_link(token)?;
+        let playable = set.playable;
+        self.apply(token, set, |l| {
+            if let (Some(l), Some(on)) = (l, playable) {
+                let source = Source {
+                    playable: on,
+                    ..l.source()
+                };
+                l.state.source = serde_json::to_string(&source).unwrap_or_default();
+            }
+        })
+        .await
+    }
+
+    async fn apply(
+        &self,
+        token: &str,
+        set: LinkSettings,
+        make: impl FnOnce(&mut Option<Link>),
+    ) -> TdResult<SharedLink> {
+        if set.max_downloads == Some(0) {
+            return Err(TdError::InvalidInput("Allow at least one download".into()));
+        }
+        let before = match self.known_link(token) {
+            Ok(_) => self.items_of(token).await?,
+            Err(_) => Vec::new(),
+        };
+        let password = set.password.clone().map(|p| Some(p).filter(|p| !p.is_empty()));
+        let link = self
+            .write_link(token, password, |l| {
+                make(l);
+                let Some(l) = l else { return };
+                if l.state.max_downloads != set.max_downloads {
+                    l.state.downloads = 0;
+                }
+                l.state.open = set.open;
+                l.state.expires = set.expires;
+                l.state.max_downloads = set.max_downloads;
+                l.state.view_only = set.view_only;
+            })
+            .await?;
+        if !set.open {
+            // What stays behind is found by the daily check.
+            if let Err(e) = self.delete_copies(before.iter().flat_map(Item::copies)).await {
+                tracing::info!("Copies of a closed link were not deleted yet: {e}");
+            }
+        }
+        {
+            let mut k = self.sharing.known.lock().unwrap();
+            k.checked.remove(token);
+            k.trouble.remove(token);
+        }
+        self.sharing.wake.notify_one();
+        Ok(self.describe(&link))
+    }
+
+    /// Deletes a link and its copies. The file itself is not touched.
+    pub async fn remove_link(&self, token: &str) -> TdResult<()> {
+        let access = self.sharing.service()?.access;
+        let copies = self.items_of(token).await.unwrap_or_default();
+        {
+            let _w = self.sharing.writing.lock().await;
+            self.sharing
+                .call(&access, reqwest::Method::DELETE, &format!("links/{token}"), None)
+                .await?;
+            let mut k = self.sharing.known.lock().unwrap();
+            k.links.remove(token);
+            k.trouble.remove(token);
+        }
+        // What stays behind is found by the daily check.
+        if let Err(e) = self.delete_copies(copies.iter().flat_map(Item::copies)).await {
+            tracing::info!("Copies of a link were not deleted yet: {e}");
+        }
+        Ok(())
+    }
+
+    async fn items_of(&self, token: &str) -> TdResult<Vec<Item>> {
+        if let Some(items) = self.known_link(token)?.items {
+            return Ok(items);
+        }
+        let access = self.sharing.service()?.access;
+        let raw = self
+            .sharing
+            .call(&access, reqwest::Method::GET, &format!("links/{token}"), None)
+            .await?;
+        let items: Vec<Item> = serde_json::from_slice(&raw)?;
+        if let Some(l) = self.sharing.known.lock().unwrap().links.get_mut(token) {
+            l.items = Some(items.clone());
+        }
+        Ok(items)
+    }
+
+    /// Changes a link on the service. What is known here follows only after that.
+    async fn write_link(
+        &self,
+        token: &str,
+        password: Option<Option<String>>,
+        change: impl FnOnce(&mut Option<Link>),
+    ) -> TdResult<Link> {
+        let access = self.sharing.service()?.access;
+        if self.known_link(token).is_ok() {
+            self.items_of(token).await?;
+        }
+        let _w = self.sharing.writing.lock().await;
+        let mut link = self.known_link(token).ok();
+        change(&mut link);
+        let mut link = link.ok_or_else(|| TdError::NotFound("This link no longer exists".into()))?;
+        let items = link.items.get_or_insert_with(Vec::new);
+        if !link.state.open {
+            items.clear();
+        }
+        let s = &mut link.state;
+        s.files = items.len() as u32;
+        s.size = items.iter().map(|i| i.size).sum();
+        s.waiting = items.iter().filter(|i| !i.is_ready()).count() as u32;
+        if let Some(p) = &password {
+            s.has_password = p.is_some();
+        }
+        let input = LinkInput {
+            kind: s.kind,
+            name: &s.name,
+            open: s.open,
+            items,
+            expires: s.expires,
+            max_downloads: s.max_downloads,
+            view_only: s.view_only,
+            password,
+            source: &s.source,
+        };
+        let body = serde_json::to_vec(&input)?;
+        let path = format!("links/{token}");
+        self.sharing
+            .call(&access, reqwest::Method::PUT, &path, Some(body))
+            .await?;
+        let mut k = self.sharing.known.lock().unwrap();
+        k.links.insert(token.into(), link.clone());
+        Ok(link)
+    }
+
+    // ── Keeping links and files together ─────────────────────────────────────
+
+    async fn drive_with_tag(&self, tag: &str) -> Option<Arc<DriveRuntime>> {
+        let id = self.config().drives.iter().find(|d| d.marker_tag == tag)?.id.clone();
+        self.runtime(Some(&id)).await.ok()
+    }
+
+    pub(crate) async fn run_sharing(self: Arc<Self>) {
+        let mut updated = false;
+        loop {
+            tokio::select! {
+                _ = self.stopped() => return,
+                _ = self.sharing.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+            if self.sharing.access().is_none() {
+                continue;
+            }
+            if !updated {
+                match self.update_service().await {
+                    Ok(()) => updated = true,
+                    Err(e) => tracing::info!("The sharing service was not updated: {e}"),
+                }
+            }
+            tokio::select! {
+                _ = self.stopped() => return,
+                r = self.follow_files() => if let Err(e) = r {
+                    tracing::info!("Links were not checked: {e}");
+                },
+            }
+        }
+    }
+
+    /// Brings all links up to date with the drives on this PC.
+    pub async fn follow_files(&self) -> TdResult<()> {
+        // Opens and counters change all the time, but nobody waits for them here.
+        self.refresh_list(10 * LIST_FRESH_MS).await?;
+        let links: Vec<(String, String)> = {
+            let k = self.sharing.known.lock().unwrap();
+            k.links.iter().map(|(t, l)| (t.clone(), l.source().drive)).collect()
+        };
+        for (token, drive) in links {
+            let Some(rt) = self.drive_with_tag(&drive).await else {
+                continue;
+            };
+            // Another PC may know better than this one until both have exchanged their changes.
+            if rt.other_pc_active() && rt.needs_backup().await && self.is_prepared(&token) {
+                continue;
+            }
+            let rev = rt.index.read().await.rev();
+            {
+                let k = self.sharing.known.lock().unwrap();
+                let waiting = k.trouble.get(&token).is_some_and(|t| now_ms() < t.next_ms);
+                let Some(l) = k.links.get(&token) else { continue };
+                // Ends on its own at some time, without a change in the drive.
+                let over = l.has_ended() && l.state.files > 0;
+                let same = k.checked.get(&token) == Some(&rev) && !k.trouble.contains_key(&token);
+                if waiting || (same && !over) {
+                    continue;
+                }
+            }
+            let r = self.prepare_link(&token, &rt).await;
+            let mut k = self.sharing.known.lock().unwrap();
+            k.jobs.remove(&token);
+            match r {
+                Ok(()) => {
+                    k.checked.insert(token.clone(), rev);
+                    k.trouble.remove(&token);
+                }
+                Err(e) => {
+                    let t = k.trouble.entry(token.clone()).or_default();
+                    t.text = e.user_message();
+                    t.next_ms = now_ms() + (30_000 << t.tries.min(5));
+                    t.tries += 1;
+                    tracing::info!("A link is not ready: {e}");
+                }
+            }
+        }
+        self.sharing.settled.notify_one();
+        if now_ms() >= self.sharing.next_sweep_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            let wait = match self.clean_copies().await {
+                Ok(()) => DAY_MS,
+                Err(e) => {
+                    tracing::info!("Copies of old links were not checked: {e}");
+                    DAY_MS / 24
+                }
+            };
+            let next = now_ms() + wait;
+            self.sharing
+                .next_sweep_ms
+                .store(next, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn is_prepared(&self, token: &str) -> bool {
+        let k = self.sharing.known.lock().unwrap();
+        k.links.get(token).is_none_or(|l| l.state.waiting == 0)
+    }
+
+    async fn prepare_link(&self, token: &str, rt: &Arc<DriveRuntime>) -> TdResult<()> {
+        let _one = self.sharing.preparing.lock().await;
+        let link = self.known_link(token)?;
+        let have = self.items_of(token).await?;
+        if link.has_ended() {
+            if !have.is_empty() {
+                self.write_link(token, None, |l| {
+                    if let Some(l) = l {
+                        l.items = Some(Vec::new());
+                    }
+                })
+                .await?;
+                self.delete_copies(have.iter().flat_map(Item::copies)).await?;
+            }
+            return Ok(());
+        }
+        let mut source = link.source();
+        let found = find(&*rt.index.read().await, link.state.kind, &mut source);
+        source.gone = found.is_none();
+        let name = match source.gone {
+            true => link.state.name.clone(),
+            false => base_of(&source.path),
+        };
+        let mut plan = plan(found.unwrap_or_default(), &have);
+        let all = plan.todo.len();
+        if !source.plain {
+            plan.todo.retain(|(_, n)| !is_encrypted(n));
+        }
+        let refused = plan.todo.len() < all;
+        let want_playable = source.playable;
+        let source = serde_json::to_string(&source)?;
+        let mut items = plan.items;
+        if !want_playable {
+            items.iter_mut().for_each(|i| i.playable = None);
+        }
+        if items != have || source != link.state.source || name != link.state.name {
+            self.put_items(token, &items, Some((&source, &name))).await?;
+        }
+        // Telegram copies most files on its side, many at once.
+        let (send, copy): (Vec<_>, Vec<_>) = plan.todo.into_iter().partition(|(_, n)| is_encrypted(n));
+        if !copy.is_empty() {
+            self.set_job(token, &name, "Copying on Telegram", 0, 0);
+            let copied = self.forward_files(rt, &copy).await?;
+            for ((i, node), parts) in copy.iter().zip(copied) {
+                items[*i] = ready_item(&items[*i], node, parts);
+            }
+            self.put_items(token, &items, None).await?;
+        }
+        let total: u64 = send.iter().map(|(_, n)| n.size).sum();
+        let mut done = 0;
+        for (i, node) in &send {
+            let parts = match self.reuse(rt, node).await? {
+                Some(p) => p,
+                None => self.send_readable(rt, token, node, done, total).await?,
+            };
+            done += node.size;
+            items[*i] = ready_item(&items[*i], node, parts);
+            self.put_items(token, &items, None).await?;
+        }
+        // Copies that the link no longer shows.
+        let used: HashSet<(&str, i32)> = items.iter().flat_map(Item::copies).map(|c| (&*c.c, c.m)).collect();
+        let old = have
+            .iter()
+            .flat_map(Item::copies)
+            .filter(|c| !used.contains(&(&*c.c, c.m)));
+        self.delete_copies(old).await?;
+        match refused {
+            true => Err(TdError::InvalidInput(
+                "A file is encrypted now. Share it again to allow a readable copy.".into(),
+            )),
+            false => Ok(()),
+        }
+    }
+
+    fn set_job(&self, token: &str, name: &str, step: &str, done: u64, total: u64) {
+        let job = SharingJob {
+            token: token.into(),
+            name: name.into(),
+            step: step.into(),
+            done_bytes: done,
+            total_bytes: total,
+        };
+        self.sharing.known.lock().unwrap().jobs.insert(token.into(), job);
+    }
+
+    async fn put_items(&self, token: &str, items: &[Item], renamed: Option<(&str, &str)>) -> TdResult<()> {
+        self.write_link(token, None, |l| {
+            if let Some(l) = l {
+                l.items = Some(items.to_vec());
+                if let Some((source, name)) = renamed {
+                    l.state.source = source.into();
+                    l.state.name = name.into();
+                }
+            }
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Lets Telegram copy the messages of these files into the channel the service reads.
+    async fn forward_files(&self, rt: &DriveRuntime, files: &[(usize, Node)]) -> TdResult<Vec<Vec<Copied>>> {
+        let chat_of = |p: &FilePart| p.chat.clone().unwrap_or_else(|| ChatRef::saved_messages(None));
+        let parts: Vec<FilePart> = files.iter().flat_map(|(_, n)| n.parts.clone()).collect();
+        let mut made = self.forward_parts(&parts, &chat_of).await?;
+        // A message may be lost although its safety copy exists.
+        let missing: Vec<FilePart> = parts.iter().filter(|p| !made.contains_key(&p.tag())).cloned().collect();
+        if !missing.is_empty() {
+            let spare: Vec<(String, FilePart)> = {
+                let idx = rt.index.read().await;
+                let with = missing.iter().filter_map(|p| Some((p.tag(), idx.meta().copy_of(p)?)));
+                with.collect()
+            };
+            let copies: Vec<FilePart> = spare.iter().map(|s| s.1.clone()).collect();
+            let got = self.forward_parts(&copies, &chat_of).await?;
+            for (tag, copy) in spare {
+                if let Some(c) = got.get(&copy.tag()) {
+                    made.insert(tag, c.clone());
+                }
+            }
+        }
+        files
+            .iter()
+            .map(|(_, n)| {
+                let of = |p: &FilePart| {
+                    made.get(&p.tag()).map(|c| Copied {
+                        size: p.size,
+                        ..c.clone()
+                    })
+                };
+                let all: Option<Vec<Copied>> = n.parts.iter().map(of).collect();
+                all.ok_or_else(|| TdError::Storage(format!("“{}” is missing on Telegram", n.name())))
+            })
+            .collect()
+    }
+
+    async fn forward_parts(
+        &self,
+        parts: &[FilePart],
+        chat_of: &(dyn Fn(&FilePart) -> ChatRef + Sync),
+    ) -> TdResult<HashMap<String, Copied>> {
+        let st = self.storage_for(None);
+        let mut by_chat: BTreeMap<String, (ChatRef, Vec<&FilePart>)> = BTreeMap::new();
+        for p in parts {
+            let chat = chat_of(p);
+            by_chat
+                .entry(chat.key())
+                .or_insert_with(|| (chat, Vec::new()))
+                .1
+                .push(p);
+        }
+        let mut made = HashMap::new();
+        for (from, list) in by_chat.into_values() {
+            for batch in list.chunks(FORWARD_BATCH) {
+                let ids: Vec<i32> = batch.iter().map(|p| p.msg_id).collect();
+                let mut to = self.shared_channel(from.account.as_deref()).await?;
+                let got = match st.forward_messages(&from, &ids, &to).await {
+                    Err(TdError::ChannelMissing(_)) => {
+                        // Either side may be gone. Without the channel for copies, make a new one.
+                        self.forget_channel(&to)?;
+                        to = self.shared_channel(from.account.as_deref()).await?;
+                        st.forward_messages(&from, &ids, &to).await?
+                    }
+                    r => r?,
+                };
+                for (p, m) in batch.iter().zip(got) {
+                    if let Some(m) = m {
+                        let c = to.id.clone();
+                        made.insert(p.tag(), Copied { c, m, size: p.size });
+                    }
+                }
+            }
+        }
+        Ok(made)
+    }
+
+    fn forget_channel(&self, chat: &ChatRef) -> TdResult<()> {
+        self.change_service(|s| s.channels.retain(|c| c.key() != chat.key()))
+    }
+
+    /// Another link may already have a readable copy of the same file.
+    async fn reuse(&self, rt: &DriveRuntime, node: &Node) -> TdResult<Option<Vec<Copied>>> {
+        let account = rt.profile().account_id;
+        let channel = self.shared_channel(account.as_deref()).await?;
+        let content = content_of(node);
+        let found = {
+            let k = self.sharing.known.lock().unwrap();
+            let items = k.links.values().flat_map(|l| l.items.iter().flatten());
+            let mut same = items.filter(|i| i.from == content && i.size == node.size && i.is_ready());
+            same.find(|i| i.parts.iter().all(|p| p.c == channel.id)).cloned()
+        };
+        let Some(item) = found else { return Ok(None) };
+        let ids: Vec<i32> = item.parts.iter().map(|p| p.m).collect();
+        let got = self
+            .storage_for(None)
+            .forward_messages(&channel, &ids, &channel)
+            .await?;
+        let copies = item.parts.iter().zip(got);
+        Ok(copies.map(|(p, m)| m.map(|m| Copied { m, ..p.clone() })).collect())
+    }
+
+    /// Sends an encrypted file as a readable copy, piece by piece through a temporary file.
+    async fn send_readable(
+        &self,
+        rt: &Arc<DriveRuntime>,
+        token: &str,
+        node: &Node,
+        before: u64,
+        total: u64,
+    ) -> TdResult<Vec<Copied>> {
+        let channel = self.shared_channel(rt.profile().account_id.as_deref()).await?;
+        let dir = self.data_dir().join(TEMP);
+        tokio::fs::create_dir_all(&dir).await?;
+        let mut out = Vec::new();
+        let mut at = 0;
+        // Reading and sending each count half.
+        let count = total * 2;
+        while at < node.size {
+            let end = (at + PLAIN_PART).min(node.size);
+            if free_disk_space(&dir).is_some_and(|f| f < end - at + (512 << 20)) {
+                return Err(TdError::Storage(format!(
+                    "Sharing this file needs {} of free disk space for a moment.",
+                    format_bytes(end - at)
+                )));
+            }
+            let file = TempFile(dir.join(format!("{}.part", random_text(9))));
+            let mut f = tokio::fs::File::create(&file.0).await?;
+            let mut data = rt.read(node, at, end).await?;
+            let mut got = 0;
+            while let Some(b) = data.next().await {
+                let b = b?;
+                f.write_all(&b).await?;
+                got += b.len() as u64;
+                self.set_job(token, &node.name(), "Decrypting", (before + at) * 2 + got, count);
+            }
+            f.flush().await?;
+            drop(f);
+            let base = (before + at) * 2 + (end - at);
+            let progress = |bytes: u64, _| self.set_job(token, &node.name(), "Sending", base + bytes, count);
+            let cancel = Default::default();
+            out.push(
+                self.send_copy(&channel, &file.0, (0, end - at), &node.name(), &progress, &cancel)
+                    .await?,
+            );
+            at = end;
+        }
+        Ok(out)
+    }
+
+    async fn send_copy(
+        &self,
+        channel: &ChatRef,
+        file: &std::path::Path,
+        (at, size): (u64, u64),
+        name: &str,
+        progress: &(dyn Fn(u64, u32) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> TdResult<Copied> {
+        let m = self
+            .storage_for(None)
+            .upload_part(UploadRequest {
+                chat: channel,
+                file_name: name,
+                caption: "",
+                source: &PartSource::open(file, at, size, None)?,
+                upload_id: &random_text(12),
+                file_id: rand::random::<i64>(),
+                start_block: 0,
+                progress,
+                cancel,
+            })
+            .await?;
+        Ok(Copied {
+            c: channel.id.clone(),
+            m,
+            size,
+        })
+    }
+
+    // ── Films that browsers do not play ──────────────────────────────────────
+
+    /// Converts one film after the other. Apart from the rest, because it can take long.
+    pub(crate) async fn run_converting(self: Arc<Self>) {
+        let work = async {
+            loop {
+                self.sharing.settled.notified().await;
+                while self.convert_next().await {}
+            }
+        };
+        tokio::select! {
+            _ = work => {}
+            _ = self.stopped() => {}
+        }
+    }
+
+    /// Converts the next film of any link. False when there is none.
+    pub async fn convert_next(&self) -> bool {
+        let Some((token, item)) = self.next_to_convert().await else {
+            return false;
+        };
+        let job = format!("{token} film");
+        let cancel = CancellationToken::new();
+        // Also stops Windows when this is dropped halfway.
+        let _stop = cancel.clone().drop_guard();
+        let r = self.convert(&token, &item, &job, &cancel).await;
+        self.sharing.known.lock().unwrap().jobs.remove(&job);
+        match r {
+            Ok(()) => true,
+            Err(TdError::Cancelled) => {
+                // Others have their turn first. Without a pause this one would be tried all the time.
+                let mut k = self.sharing.known.lock().unwrap();
+                k.away.insert(format!("{token} {}", item.from), now_ms() + AWAY_MS);
+                true
+            }
+            Err(e @ TdError::InvalidInput(_)) => {
+                tracing::info!("No playable copy: {e}");
+                self.sharing.known.lock().unwrap().unplayable.insert(item.from);
+                let text = format!(
+                    "“{}” cannot be played in the browser. The link offers it as a download.",
+                    base_of(&item.path)
+                );
+                self.events.emit("warning", None, text);
+                true
+            }
+            Err(e) => {
+                // Tried again with the next round.
+                tracing::info!("A playable copy has to wait: {e}");
+                false
+            }
+        }
+    }
+
+    async fn next_to_convert(&self) -> Option<(String, Item)> {
+        let tokens: Vec<String> = {
+            let k = self.sharing.known.lock().unwrap();
+            let open = k.links.iter().filter(|(_, l)| l.source().playable && !l.has_ended());
+            open.map(|(t, _)| t.clone()).collect()
+        };
+        for t in tokens {
+            let Ok(items) = self.items_of(&t).await else { continue };
+            let k = self.sharing.known.lock().unwrap();
+            let todo = items.into_iter().find(|i| {
+                i.size > 0
+                    && i.is_ready()
+                    && i.playable.is_none()
+                    && needs_copy(&i.path)
+                    && !k.unplayable.contains(&i.from)
+                    && k.away.get(&format!("{t} {}", i.from)).is_none_or(|at| *at <= now_ms())
+            });
+            if let Some(i) = todo {
+                return Some((t, i));
+            }
+        }
+        None
+    }
+
+    /// False as soon as the link was closed or the film replaced.
+    fn still_wanted(&self, token: &str, from: &str) -> bool {
+        let k = self.sharing.known.lock().unwrap();
+        k.links.get(token).is_some_and(|l| {
+            let has = |items: &Vec<Item>| items.iter().any(|i| i.from == from);
+            l.source().playable && !l.has_ended() && l.items.as_ref().is_none_or(has)
+        })
+    }
+
+    async fn convert(&self, token: &str, item: &Item, job: &str, cancel: &CancellationToken) -> TdResult<()> {
+        let link = self.known_link(token)?;
+        let mut source = link.source();
+        let rt = self.drive_with_tag(&source.drive).await.ok_or(TdError::Cancelled)?;
+        let node = find(&*rt.index.read().await, link.state.kind, &mut source)
+            .and_then(|all| all.into_iter().find(|w| content_of(&w.node) == item.from))
+            .ok_or(TdError::Cancelled)?
+            .node;
+        let name = node.name();
+        let dir = self.data_dir().join(TEMP);
+        tokio::fs::create_dir_all(&dir).await?;
+        if free_disk_space(&dir).is_some_and(|f| f < node.size * 2 + (512 << 20)) {
+            return Err(TdError::Storage("Not enough free disk space to convert a film".into()));
+        }
+        let show = |step: &str, done: u64, total: u64| {
+            let job_now = SharingJob {
+                token: token.into(),
+                name: name.clone(),
+                step: step.into(),
+                done_bytes: done,
+                total_bytes: total,
+            };
+            self.sharing.known.lock().unwrap().jobs.insert(job.into(), job_now);
+        };
+        let check = || match self.still_wanted(token, &item.from) {
+            true => Ok(()),
+            false => Err(TdError::Cancelled),
+        };
+
+        // Windows goes by the ending, too.
+        let end = name.rsplit_once('.').map_or("", |(_, e)| e);
+        let original = TempFile(dir.join(format!("{}.{end}", random_text(9))));
+        let film = TempFile(dir.join(format!("{}.mp4", random_text(9))));
+        let mut f = tokio::fs::File::create(&original.0).await?;
+        let mut data = rt.read(&node, 0, node.size).await?;
+        let mut got = 0;
+        while let Some(b) = data.next().await {
+            let b = b?;
+            f.write_all(&b).await?;
+            got += b.len() as u64;
+            show("Reading the film", got, node.size);
+            check()?;
+        }
+        f.flush().await?;
+        drop(f);
+
+        let percent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut work = tokio::task::spawn_blocking({
+            let (from, to) = (original.0.clone(), film.0.clone());
+            let (percent, cancel) = (percent.clone(), cancel.clone());
+            move || to_mp4(&from, &to, |p| percent.store(p as u64, Relaxed), &cancel)
+        });
+        let done = loop {
+            tokio::select! {
+                r = &mut work => break r,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    show("Converting for browsers", percent.load(Relaxed), 100);
+                    if check().is_err() {
+                        cancel.cancel();
+                    }
+                }
+            }
+        };
+        done.map_err(|e| TdError::Storage(e.to_string()))??;
+        drop(original);
+
+        let size = tokio::fs::metadata(&film.0).await?.len();
+        let channel = self.shared_channel(rt.profile().account_id.as_deref()).await?;
+        let mut parts = Vec::new();
+        let mut at = 0;
+        while at < size {
+            let len = PLAIN_PART.min(size - at);
+            let progress = |bytes: u64, _| {
+                show("Sending the film", at + bytes, size);
+                if check().is_err() {
+                    cancel.cancel();
+                }
+            };
+            let sent = self
+                .send_copy(&channel, &film.0, (at, len), "film.mp4", &progress, cancel)
+                .await;
+            match sent {
+                Ok(p) => parts.push(p),
+                Err(e) => {
+                    self.delete_copies(parts.iter()).await?;
+                    return Err(e);
+                }
+            }
+            at += len;
+        }
+
+        // The link may have changed meanwhile.
+        let _one = self.sharing.preparing.lock().await;
+        let mut items = self.items_of(token).await.unwrap_or_default();
+        let target = items.iter_mut().find(|i| i.from == item.from && i.is_ready());
+        match (check(), target) {
+            (Ok(()), Some(i)) => {
+                i.playable = Some(Playable { size, parts });
+                self.put_items(token, &items, None).await
+            }
+            _ => self.delete_copies(parts.iter()).await,
+        }
+    }
+
+    // ── Cleaning up ──────────────────────────────────────────────────────────
+
+    /// Only ever touches the channels made for copies.
+    async fn delete_copies(&self, copies: impl Iterator<Item = &Copied>) -> TdResult<()> {
+        let channels = self.sharing.service()?.channels;
+        let parts: Vec<FilePart> = copies
+            .filter_map(|c| Some(part_of(channels.iter().find(|x| x.id == c.c)?, c.m)))
+            .collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        self.storage_for(None).delete_parts(&parts).await
+    }
+
+    /// Once a day: deletes copies no link uses, and notices copies that were deleted on Telegram.
+    pub async fn clean_copies(&self) -> TdResult<()> {
+        let service = self.sharing.service()?;
+        let st = self.storage_for(None);
+        for chat in &service.channels {
+            let found = match st.scan_media(chat, 0).await {
+                Err(TdError::ChannelMissing(_)) => {
+                    self.forget_channel(chat)?;
+                    Vec::new()
+                }
+                r => r?,
+            };
+            // Copies of another service are not ours to judge.
+            if !found.is_empty() {
+                match self.read_note(&*st, chat).await? {
+                    Some((a, _)) if a.url == service.access.url => {}
+                    Some(_) => continue,
+                    None => self.write_note(&*st, chat, &service.access).await?,
+                }
+            }
+            let raw = self
+                .sharing
+                .call(&service.access, reqwest::Method::GET, "used", None)
+                .await?;
+            let used: HashSet<String> = serde_json::from_slice(&raw)?;
+            let name = |m: i32| format!("{}:{m}", chat.id);
+            // A fresh copy may belong to a link that is being prepared.
+            let old = now_ms() - DAY_MS;
+            let unused: Vec<FilePart> = found
+                .iter()
+                .filter(|m| m.caption != NOTE && m.date_ms < old && !used.contains(&name(m.msg_id)))
+                .map(|m| part_of(chat, m.msg_id))
+                .collect();
+            if !unused.is_empty() {
+                st.delete_parts(&unused).await?;
+            }
+            let there: HashSet<String> = found.iter().map(|m| name(m.msg_id)).collect();
+            let prefix = format!("{}:", chat.id);
+            let lost: HashSet<&String> = used
+                .iter()
+                .filter(|u| u.starts_with(&prefix) && !there.contains(*u))
+                .collect();
+            if !lost.is_empty() {
+                self.copy_again(&lost).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next round makes new copies for these.
+    async fn copy_again(&self, lost: &HashSet<&String>) -> TdResult<()> {
+        let tokens: Vec<String> = self.sharing.known.lock().unwrap().links.keys().cloned().collect();
+        for t in tokens {
+            let mut items = self.items_of(&t).await?;
+            let mut hit = false;
+            for i in &mut items {
+                if i.parts.iter().any(|p| lost.contains(&format!("{}:{}", p.c, p.m))) {
+                    i.parts.clear();
+                    hit = true;
+                }
+                let gone = |p: &Copied| lost.contains(&format!("{}:{}", p.c, p.m));
+                if i.playable.as_ref().is_some_and(|p| p.parts.iter().any(gone)) {
+                    i.playable = None;
+                    hit = true;
+                }
+            }
+            if hit {
+                self.put_items(&t, &items, None).await?;
+                self.sharing.known.lock().unwrap().checked.remove(&t);
+                self.sharing.wake.notify_one();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ready_item(shown: &Item, node: &Node, parts: Vec<Copied>) -> Item {
+    Item {
+        path: shown.path.clone(),
+        size: node.size,
+        mtime: node.mtime,
+        parts,
+        from: content_of(node),
+        playable: None,
+    }
+}
+
+/// Deleted again in any case, because it holds a decrypted file.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_cleaned() {
+        for raw in [
+            "share.example.dev",
+            " https://share.example.dev/ ",
+            "https://share.example.dev/s/abc",
+        ] {
+            assert_eq!(clean_url(raw).unwrap(), "https://share.example.dev");
+        }
+        assert_eq!(clean_url("http://127.0.0.1:8787").unwrap(), "http://127.0.0.1:8787");
+        for bad in ["http://share.example.dev", "", "ftp://x.dev"] {
+            assert!(clean_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn file(path: &str, sum: &str) -> Node {
+        let mut p = part_of(&ChatRef::channel("1", None, None), 7);
+        (p.size, p.sum) = (4, Some(sum.into()));
+        Node::file(path, 4, vec![p], 1)
+    }
+
+    fn source(path: &str, marks: &[(&str, &str)]) -> Source {
+        Source {
+            path: path.into(),
+            marks: marks.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn links_follow_renamed_files_and_folders() {
+        let mut idx = IndexStore::in_memory();
+        idx.mkdirp("/New/Sub").unwrap();
+        idx.put_file(file("/New/Sub/a.txt", "aa")).unwrap();
+        let mut s = source("/Old/Sub/b.txt", &[("b.txt", "aa")]);
+        let w = find(&idx, LinkKind::File, &mut s).unwrap();
+        assert_eq!((w[0].path.as_str(), s.path.as_str()), ("a.txt", "/New/Sub/a.txt"));
+        let mut s = source("/Old", &[("Sub/a.txt", "aa")]);
+        let w = find(&idx, LinkKind::Folder, &mut s).unwrap();
+        assert_eq!((w[0].path.as_str(), s.path.as_str()), ("Sub/a.txt", "/New"));
+    }
+
+    #[test]
+    fn a_new_file_never_appears_in_the_link_of_a_deleted_one() {
+        let mut idx = IndexStore::in_memory();
+        let mut s = source("/plan.txt", &[("plan.txt", "aa")]);
+        assert!(find(&idx, LinkKind::File, &mut s).is_none());
+        s.gone = true;
+        idx.put_file(file("/plan.txt", "bb")).unwrap();
+        assert!(find(&idx, LinkKind::File, &mut s).is_none(), "other content");
+        idx.put_file(file("/plan.txt", "aa")).unwrap();
+        assert!(find(&idx, LinkKind::File, &mut s).is_some(), "the same file is back");
+    }
+}

@@ -3,13 +3,16 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
+use td_core::adding::{Added, SameName};
 use td_core::config::AppConfig;
 use td_core::drives::{DiscoveredDrive, DriveProfile};
 use td_core::engine::{DrivePatch, EngineSnapshot, LoginState, NewDrive, SettingsPatch};
 use td_core::index::{ChatRef, Node};
 use td_core::mount::{CleanupReport, MountTools};
+use td_core::pairing::Pairing;
+use td_core::sharing::{LinkSettings, Shareable, SharedLink};
 use td_core::storage::DialogSummary;
 use td_core::TdError;
 
@@ -94,6 +97,121 @@ async fn check_update(app: AppHandle) -> Answer<Option<UpdateInfo>> {
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Answer<()> {
     Ok(crate::updates::install(&app).await?)
+}
+
+// ── The panel at the tray icon ───────────────────────────────────────────────
+
+/// The panel's page tells how much room it needs.
+#[tauri::command]
+fn panel_size(app: AppHandle, height: f64) {
+    crate::panel::set_height(&app, height);
+}
+
+#[tauri::command]
+fn hide_panel(app: AppHandle) {
+    crate::panel::hide(&app);
+}
+
+/// Opens the window, at a certain page if given.
+#[tauri::command]
+fn open_window(app: AppHandle, page: Option<String>) {
+    crate::show_window(&app);
+    if let Some(p) = page {
+        let _ = app.emit_to("main", "open-page", p);
+    }
+}
+
+// ── Telegram app credentials and the setup file ──────────────────────────────
+
+const SETUP_FILE: &str = "orbstow-setup";
+
+#[tauri::command]
+async fn set_credentials(state: App<'_>, api_id: i32, api_hash: String) -> Answer<()> {
+    Ok(state.engine.set_credentials(api_id, &api_hash).await?)
+}
+
+/// Asks where to save the file. None when the user changed their mind.
+#[tauri::command]
+async fn export_setup(app: AppHandle, state: App<'_>, passphrase: String) -> Answer<Option<PathBuf>> {
+    let file = state.engine.export_setup(&passphrase).await?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .add_filter("Orbstow setup", &[SETUP_FILE])
+        .set_file_name(format!("Orbstow.{SETUP_FILE}"));
+    if let Some(w) = crate::main_window(&app) {
+        dialog = dialog.set_parent(&w);
+    }
+    dialog.save_file(move |p| drop(tx.send(p)));
+    let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    tokio::fs::write(&path, file)
+        .await
+        .map_err(|e| format!("The file could not be saved: {e}"))?;
+    Ok(Some(path))
+}
+
+#[derive(Serialize)]
+struct SetupFile {
+    name: String,
+    content: String,
+}
+
+/// Lets the user choose a setup file. Its passphrase is asked for afterwards.
+#[tauri::command]
+async fn pick_setup(app: AppHandle) -> Answer<Option<SetupFile>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().add_filter("Orbstow setup", &[SETUP_FILE]);
+    if let Some(w) = crate::main_window(&app) {
+        dialog = dialog.set_parent(&w);
+    }
+    dialog.pick_file(move |p| drop(tx.send(p)));
+    let Some(path) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    let problem = |e: std::io::Error| format!("The file could not be read: {e}");
+    if tokio::fs::metadata(&path).await.map_err(problem)?.len() > 1 << 20 {
+        return Err(TdError::InvalidInput("This is not an Orbstow setup file".into()).into());
+    }
+    Ok(Some(SetupFile {
+        name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        content: String::from_utf8_lossy(&tokio::fs::read(&path).await.map_err(problem)?).into_owned(),
+    }))
+}
+
+/// A name and a code that let another PC in.
+#[tauri::command]
+async fn offer_pairing(state: App<'_>) -> Answer<Pairing> {
+    Ok(state.engine.offer_pairing().await?)
+}
+
+#[tauri::command]
+async fn cancel_pairing(state: App<'_>) -> Answer<()> {
+    state.engine.cancel_pairing();
+    Ok(())
+}
+
+#[tauri::command]
+async fn join_pairing(app: AppHandle, state: App<'_>, name: String, code: String) -> Answer<()> {
+    state.engine.join_pairing(&name, &code).await?;
+    let config = state.engine.config();
+    crate::apply_theme(&app, config.theme);
+    Ok(crate::apply_autostart(&app, config.start_on_login)?)
+}
+
+#[tauri::command]
+fn stop_joining(state: App<'_>) {
+    state.engine.stop_joining();
+}
+
+#[tauri::command]
+async fn import_setup(app: AppHandle, state: App<'_>, content: String, passphrase: String) -> Answer<()> {
+    state.engine.import_setup(content.as_bytes(), &passphrase).await?;
+    let config = state.engine.config();
+    crate::apply_theme(&app, config.theme);
+    Ok(crate::apply_autostart(&app, config.start_on_login)?)
 }
 
 // ── Accounts ─────────────────────────────────────────────────────────────────
@@ -241,20 +359,39 @@ async fn restore_channel(state: App<'_>, drive_id: Option<String>, folder: Strin
     Ok(state.engine.restore_channel(drive_id.as_deref(), &folder).await?)
 }
 
-/// For files dropped onto the window.
+/// Names that are already taken in the folder, so the window can ask first.
 #[tauri::command]
-async fn add_files(state: App<'_>, drive_id: Option<String>, folder: String, paths: Vec<PathBuf>) -> Answer<u64> {
-    Ok(state.engine.add_files(drive_id.as_deref(), &folder, paths).await?)
-}
-
-#[tauri::command]
-async fn pick_and_add(
-    app: AppHandle,
+async fn taken_names(
     state: App<'_>,
     drive_id: Option<String>,
     folder: String,
-    folders: bool,
-) -> Answer<u64> {
+    paths: Vec<PathBuf>,
+) -> Answer<Vec<String>> {
+    Ok(state.engine.taken_names(drive_id.as_deref(), &folder, &paths).await?)
+}
+
+#[tauri::command]
+async fn add_files(
+    state: App<'_>,
+    drive_id: Option<String>,
+    folder: String,
+    paths: Vec<PathBuf>,
+    same_name: SameName,
+) -> Answer<Added> {
+    Ok(state
+        .engine
+        .add_files(drive_id.as_deref(), &folder, paths, same_name)
+        .await?)
+}
+
+#[tauri::command]
+fn cancel_adding(state: App<'_>) {
+    state.engine.cancel_adding();
+}
+
+/// Lets the user choose files or folders of this PC.
+#[tauri::command]
+async fn pick_paths(app: AppHandle, folders: bool) -> Answer<Vec<PathBuf>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app.dialog().file();
     if let Some(w) = crate::main_window(&app) {
@@ -267,11 +404,12 @@ async fn pick_and_add(
         dialog.pick_files(done);
     }
     let picked = rx.await.ok().flatten().unwrap_or_default();
-    let paths: Vec<PathBuf> = picked.into_iter().filter_map(|p| p.into_path().ok()).collect();
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    Ok(state.engine.add_files(drive_id.as_deref(), &folder, paths).await?)
+    Ok(picked.into_iter().filter_map(|p| p.into_path().ok()).collect())
+}
+
+#[tauri::command]
+async fn list_versions(state: App<'_>, drive_id: Option<String>, path: String) -> Answer<Vec<Node>> {
+    Ok(state.engine.list_versions(drive_id.as_deref(), &path).await?)
 }
 
 /// Opens a folder of the mounted drive, or shows a file selected in its folder.
@@ -315,6 +453,12 @@ async fn cancel_upload(state: App<'_>, drive_id: String, id: String) -> Answer<b
 }
 
 #[tauri::command]
+async fn pause_uploads(state: App<'_>, paused: bool) -> Answer<()> {
+    state.engine.pause_uploads(paused).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn retry_uploads(state: App<'_>, drive_id: Option<String>, id: Option<String>) -> Answer<bool> {
     Ok(state.engine.retry_uploads(drive_id.as_deref(), id.as_deref()).await)
 }
@@ -324,22 +468,86 @@ async fn resolve_conflict(state: App<'_>, drive_id: String, id: String, choice: 
     Ok(state.engine.resolve_conflict(&drive_id, &id, &choice).await?)
 }
 
-fn is_allowed_url(url: &str) -> bool {
+// ── Sharing ──────────────────────────────────────────────────────────────────
+
+/// The file or folder that was chosen in Explorer.
+#[tauri::command]
+fn share_target(state: App<'_>, share: State<'_, crate::share::Share>) -> Answer<Option<ShareTarget>> {
+    let Some(path) = share.target() else { return Ok(None) };
+    let (drive_id, path) = state.engine.locate(&path)?;
+    Ok(Some(ShareTarget { drive_id, path }))
+}
+
+#[derive(Serialize)]
+struct ShareTarget {
+    drive_id: String,
+    path: String,
+}
+
+#[tauri::command]
+async fn shareable(state: App<'_>, drive_id: String, path: String) -> Answer<Shareable> {
+    Ok(state.engine.shareable(Some(&drive_id), &path).await?)
+}
+
+#[tauri::command]
+async fn share(state: App<'_>, drive_id: String, path: String, settings: LinkSettings) -> Answer<SharedLink> {
+    Ok(state.engine.share(Some(&drive_id), &path, settings).await?)
+}
+
+#[tauri::command]
+async fn shared_links(state: App<'_>) -> Answer<Vec<SharedLink>> {
+    Ok(state.engine.shared_links().await?)
+}
+
+#[tauri::command]
+async fn change_link(state: App<'_>, token: String, settings: LinkSettings) -> Answer<SharedLink> {
+    Ok(state.engine.change_link(&token, settings).await?)
+}
+
+#[tauri::command]
+async fn remove_link(state: App<'_>, token: String) -> Answer<()> {
+    Ok(state.engine.remove_link(&token).await?)
+}
+
+#[tauri::command]
+async fn setup_sharing(state: App<'_>, token: String) -> Answer<()> {
+    Ok(state.engine.setup_sharing(&token).await?)
+}
+
+#[tauri::command]
+async fn connect_sharing(state: App<'_>, url: String, key: String) -> Answer<()> {
+    Ok(state.engine.connect_sharing(&url, &key).await?)
+}
+
+/// Looks for a service that another PC of the user set up.
+#[tauri::command]
+fn disconnect_sharing(state: App<'_>) -> Answer<()> {
+    Ok(state.engine.disconnect_sharing()?)
+}
+
+fn is_allowed_url(url: &str, service: Option<&str>) -> bool {
+    let own = |s: &str| url.strip_prefix(s).is_some_and(|rest| rest.starts_with('/'));
+    if service.is_some_and(own) {
+        return true;
+    }
     [
         "https://web.telegram.org/",
         "https://t.me/",
         "https://my.telegram.org/",
         "https://github.com/saivaibhavv/",
         "https://saivaibhavv.github.io/",
+        "https://dash.cloudflare.com/",
     ]
     .iter()
     .any(|p| url.starts_with(p))
 }
 
 #[tauri::command]
-async fn open_url(url: String) -> Answer<()> {
-    if !is_allowed_url(&url) {
-        return Err(TdError::InvalidInput("Only links to Telegram and Orbstow can be opened".into()).into());
+async fn open_url(state: App<'_>, url: String) -> Answer<()> {
+    if !is_allowed_url(&url, state.engine.sharing_status().url.as_deref()) {
+        return Err(
+            TdError::InvalidInput("Only links to Telegram, Cloudflare and Orbstow can be opened".into()).into(),
+        );
     }
     Ok(tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())?)
 }
@@ -354,6 +562,17 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         update_state,
         check_update,
         install_update,
+        panel_size,
+        hide_panel,
+        open_window,
+        set_credentials,
+        export_setup,
+        pick_setup,
+        import_setup,
+        offer_pairing,
+        cancel_pairing,
+        join_pairing,
+        stop_joining,
         start_qr_login,
         send_login_code,
         verify_login_code,
@@ -381,15 +600,28 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         restore_path,
         empty_trash,
         restore_channel,
+        taken_names,
         add_files,
-        pick_and_add,
+        cancel_adding,
+        pick_paths,
+        list_versions,
         open_in_explorer,
         list_dialogs,
         import_chat,
         set_chat_sync,
         cancel_upload,
+        pause_uploads,
         retry_uploads,
         resolve_conflict,
+        share_target,
+        shareable,
+        share,
+        shared_links,
+        change_link,
+        remove_link,
+        setup_sharing,
+        connect_sharing,
+        disconnect_sharing,
         open_url,
     ]
 }
@@ -400,9 +632,13 @@ mod tests {
 
     #[test]
     fn only_known_links_open() {
-        assert!(is_allowed_url("https://web.telegram.org/k/#-123"));
-        assert!(!is_allowed_url("https://web.telegram.org.evil.example/"));
-        assert!(!is_allowed_url("file:///C:/Windows"));
-        assert!(is_allowed_url(crate::updates::RELEASES));
+        let allowed = |u| is_allowed_url(u, Some("https://share.example.workers.dev"));
+        assert!(allowed("https://web.telegram.org/k/#-123"));
+        assert!(!allowed("https://web.telegram.org.evil.example/"));
+        assert!(!allowed("file:///C:/Windows"));
+        assert!(allowed(crate::updates::RELEASES));
+        assert!(allowed("https://share.example.workers.dev/s/abc"));
+        assert!(!allowed("https://share.example.workers.dev.evil.example/s/abc"));
+        assert!(!is_allowed_url("https://share.example.workers.dev/s/abc", None));
     }
 }

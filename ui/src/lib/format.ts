@@ -24,7 +24,7 @@ export function duration(ms: number): string {
 
 /** Remaining time in words, e.g. "3 min left". */
 export function remaining(bytesLeft: number, bps: number): string | null {
-  if (bps < 1000) return null;
+  if (bps < 1000 || bytesLeft <= 0) return null;
   const s = bytesLeft / bps;
   if (s < 60) return `${Math.max(1, Math.round(s))} s left`;
   if (s < 3600) return `${Math.round(s / 60)} min left`;

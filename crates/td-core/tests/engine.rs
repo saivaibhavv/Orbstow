@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream;
+use td_core::adding::SameName;
 use td_core::engine::{DriveEngine, DrivePatch, LoginStep, NewDrive, SettingsPatch};
 use td_core::TdError;
 
@@ -60,6 +61,7 @@ async fn a_new_installation_has_no_drives_and_needs_a_sign_in() {
     let d = tempfile::tempdir().unwrap();
     let e = DriveEngine::open(d.path().into(), false).await.unwrap();
     let s = e.snapshot().await;
+    assert!(s.needs_credentials);
     assert!(!s.signed_in && s.drives.is_empty() && s.queue.is_empty() && s.active_drive_id.is_none());
     assert_eq!(s.stats.files, 0);
     assert!(
@@ -317,6 +319,102 @@ async fn deleting_a_folder_on_telegram_or_here_is_handled_apart() {
     assert!(e.snapshot().await.channels.iter().all(|c| !c.detached));
 }
 
+async fn add(e: &DriveEngine, files: Vec<std::path::PathBuf>, same: SameName) -> (u64, u64, usize) {
+    let r = e.add_files(None, "/", files, same).await.unwrap();
+    assert!(e.adding().is_none());
+    (r.added, r.skipped, r.failed.len())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_names_are_replaced_skipped_or_kept() {
+    let (d, src) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let e = open(d.path()).await;
+    e.create_drive(drive("Main", &letters()[0])).await.unwrap();
+    let album = src.path().join("Album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::write(album.join("a.txt"), "one").unwrap();
+    std::fs::write(album.join("desktop.ini"), "x").unwrap();
+    add(&e, vec![album.clone()], SameName::KeepBoth).await;
+    uploaded(&e).await;
+    assert_eq!(
+        e.taken_names(None, "/", std::slice::from_ref(&album)).await.unwrap(),
+        ["Album"]
+    );
+
+    std::fs::write(album.join("a.txt"), "second").unwrap();
+    std::fs::write(album.join("b.txt"), "new").unwrap();
+    assert_eq!(add(&e, vec![album.clone()], SameName::Skip).await, (1, 1, 0));
+    uploaded(&e).await;
+    let sizes = |l: Vec<td_core::index::Node>| l.into_iter().map(|n| (n.path, n.size)).collect::<Vec<_>>();
+    let now = sizes(e.list_folder(None, "/Album").await.unwrap());
+    assert_eq!(now, [("/Album/a.txt".into(), 3), ("/Album/b.txt".into(), 3)]);
+
+    assert_eq!(add(&e, vec![album], SameName::Replace).await, (2, 0, 0));
+    uploaded(&e).await;
+    assert_eq!(e.list_folder(None, "/").await.unwrap().len(), 1, "folders are merged");
+    assert_eq!(e.list_folder(None, "/Album").await.unwrap()[0].size, 6);
+    let old = e.list_versions(None, "/Album/a.txt").await.unwrap();
+    assert_eq!(old.iter().map(|n| n.size).collect::<Vec<_>>(), [3]);
+    e.restore_path(None, &old[0].path).await.unwrap();
+    assert_eq!(e.list_folder(None, "/Album").await.unwrap()[0].size, 3);
+    assert_eq!(e.list_versions(None, "/Album/a.txt").await.unwrap()[0].size, 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_uploads_wait_and_then_continue() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open(d.path()).await;
+    let a = e.create_drive(drive("Main", &letters()[0])).await.unwrap();
+    e.pause_uploads(true).await;
+    put(&e, &a.id, "/a.txt", b"later").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let s = e.snapshot().await;
+    assert!(s.paused && s.queue.len() == 1, "{:?}", s.queue);
+    e.pause_uploads(false).await;
+    uploaded(&e).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_file_carries_credentials_settings_and_drive_names() {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hash = "0123456789abcdef0123456789abcdef";
+    let e = open(d1.path()).await;
+    assert!(e.export_setup("a long phrase").await.is_err(), "nothing to export");
+    for (id, h) in [(0, hash), (5, "short"), (5, "zz23456789abcdef0123456789abcdef")] {
+        assert!(e.set_credentials(id, h).await.is_err());
+    }
+    e.set_credentials(12345, hash).await.unwrap();
+    let a = e.create_drive(drive("Photos", &letters()[0])).await.unwrap();
+    e.update_settings(SettingsPatch {
+        automatic: Some(false),
+        max_concurrent_uploads: Some(5),
+        ..Default::default()
+    })
+    .unwrap();
+    let file = e.export_setup("a long phrase").await.unwrap();
+    let text = String::from_utf8(file.clone()).unwrap();
+    assert!(!text.contains(hash) && !text.contains("Photos"));
+
+    let e2 = open(d2.path()).await;
+    assert!(e2.import_setup(b"{}", "a long phrase").await.is_err());
+    assert!(e2.import_setup(&file, "a wrong phrase").await.is_err());
+    assert_eq!(e2.snapshot().await.api_id, 0);
+    e2.import_setup(&file, "a long phrase").await.unwrap();
+    let c = e2.config();
+    assert_eq!((c.automatic, c.max_concurrent_uploads, c.drives.len()), (false, 5, 0));
+    assert_eq!(
+        (&c.known_drives[0].tag, &c.known_drives[0].letter),
+        (&a.marker_tag, &a.letter)
+    );
+    assert_eq!(e2.snapshot().await.api_id, 12345);
+    close(e2).await;
+    assert_eq!(
+        open(d2.path()).await.snapshot().await.api_id,
+        12345,
+        "kept after a restart"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn files_and_folders_from_this_pc_can_be_added() {
     let (d, src) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -327,12 +425,10 @@ async fn files_and_folders_from_this_pc_can_be_added() {
     std::fs::write(src.path().join("note.txt"), "note").unwrap();
     let from = |n: &str| src.path().join(n);
     assert_eq!(
-        e.add_files(None, "/", vec![from("Album"), from("note.txt")])
-            .await
-            .unwrap(),
-        2
+        add(&e, vec![from("Album"), from("note.txt")], SameName::KeepBoth).await,
+        (2, 0, 0)
     );
-    assert_eq!(e.add_files(None, "/", vec![from("note.txt")]).await.unwrap(), 1);
+    assert_eq!(add(&e, vec![from("note.txt")], SameName::KeepBoth).await, (1, 0, 0));
     uploaded(&e).await;
     let names: Vec<_> = e
         .list_folder(None, "/")
@@ -343,7 +439,12 @@ async fn files_and_folders_from_this_pc_can_be_added() {
         .collect();
     assert_eq!(names, ["/Album", "/note (2).txt", "/note.txt"]);
     assert_eq!(e.list_folder(None, "/Album/Day 1").await.unwrap()[0].size, 1);
-    assert!(e.add_files(None, "/", vec![from("missing.txt")]).await.is_err());
+    let both = vec![from("missing.txt"), from("note.txt")];
+    assert_eq!(
+        add(&e, both, SameName::Skip).await,
+        (0, 1, 1),
+        "one bad file does not stop the others"
+    );
     let photos = e.list_category(None, "Photos").await.unwrap();
     assert_eq!(
         photos.iter().map(|n| n.path.as_str()).collect::<Vec<_>>(),

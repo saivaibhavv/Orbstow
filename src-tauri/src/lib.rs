@@ -1,6 +1,8 @@
 //! The desktop shell: window, tray, start with Windows and the commands the window calls.
 
 mod commands;
+mod panel;
+mod share;
 mod tools;
 mod tray;
 mod updates;
@@ -10,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewWindow, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_notification::NotificationExt;
 use td_core::config::{resolve_data_dir, ThemeMode};
@@ -30,6 +32,8 @@ struct Args {
     data_dir: Option<PathBuf>,
     sandbox: bool,
     minimized: bool,
+    /// Chosen in Explorer with "Share with Orbstow".
+    share: Option<String>,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Args {
@@ -39,6 +43,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Args {
         match a.as_str() {
             "--sandbox" => out.sandbox = true,
             "--minimized" => out.minimized = true,
+            "--share" => out.share = args.next(),
             "--data-dir" => out.data_dir = args.next().map(PathBuf::from),
             other => {
                 if let Some(v) = other.strip_prefix("--data-dir=") {
@@ -55,11 +60,52 @@ fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 pub fn show_window(app: &AppHandle) {
+    panel::hide(app);
     if let Some(w) = main_window(app) {
+        let hidden = !w.is_visible().unwrap_or(true);
         let _ = w.unminimize();
+        if hidden {
+            keep_on_screen(&w);
+        }
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+/// On small screens, or after a screen was unplugged, a window can be larger than the space that the
+/// taskbar leaves free. Its edges would be cut off.
+pub fn keep_on_screen(w: &WebviewWindow) {
+    if w.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let monitor = w.current_monitor().ok().flatten();
+    let Some(m) = monitor.or_else(|| w.primary_monitor().ok().flatten()) else {
+        return;
+    };
+    let (Ok(at), Ok(outer), Ok(inner)) = (w.outer_position(), w.outer_size(), w.inner_size()) else {
+        return;
+    };
+    let area = m.work_area();
+    // Windows draws no border at the left, right and bottom, but counts a few pixels for it.
+    let border = (outer.width as i32 - inner.width as i32) / 2;
+    let title = outer.height as i32 - inner.height as i32 - border;
+    let free = (area.size.width as i32, area.size.height as i32);
+    let (x, width) = fit(at.x + border, inner.width as i32, area.position.x, free.0);
+    let (y, height) = fit(at.y, inner.height as i32 + title, area.position.y, free.1);
+    let size = PhysicalSize::new(width as u32, (height - title).max(1) as u32);
+    if size != inner {
+        let _ = w.set_size(size);
+    }
+    let to = PhysicalPosition::new(x - border, y);
+    if to != at {
+        let _ = w.set_position(to);
+    }
+}
+
+/// Start and length of a window along one side of the free area.
+fn fit(at: i32, length: i32, start: i32, free: i32) -> (i32, i32) {
+    let length = length.min(free);
+    (at.clamp(start, start + free - length), length)
 }
 
 /// Finishes saves, disconnects the drives and ends the app. Uploads continue at the next start.
@@ -68,6 +114,7 @@ pub fn quit(app: &AppHandle) {
     if state.quitting.swap(true, Ordering::SeqCst) {
         return;
     }
+    panel::hide(app);
     if let Some(w) = main_window(app) {
         let _ = w.hide();
     }
@@ -84,7 +131,7 @@ pub fn apply_theme(app: &AppHandle, theme: ThemeMode) {
         ThemeMode::Light => Some(tauri::Theme::Light),
         ThemeMode::System => None,
     };
-    if let Some(w) = main_window(app) {
+    for w in app.webview_windows().values() {
         let _ = w.set_theme(theme);
     }
 }
@@ -156,9 +203,9 @@ async fn push_snapshots(app: AppHandle, engine: Arc<DriveEngine>) {
     loop {
         every.tick().await;
         tray::refresh(&app, &engine).await;
-        let Some(w) = main_window(&app) else { continue };
-        if w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false) {
-            let _ = w.emit("engine-snapshot", engine.snapshot().await);
+        let seen = |w: &WebviewWindow| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false);
+        if app.webview_windows().values().any(seen) {
+            let _ = app.emit("engine-snapshot", engine.snapshot().await);
         }
     }
 }
@@ -194,7 +241,12 @@ pub fn run() {
     let mut builder = tauri::Builder::default();
     if primary {
         // Must be the first plugin, so a second start ends before it touches anything.
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)));
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            match parse_args(args.into_iter().skip(1)).share {
+                Some(path) => share::open(app, path),
+                None => show_window(app),
+            }
+        }));
     }
     let app = builder
         .plugin(tauri_plugin_autostart::init(
@@ -212,6 +264,7 @@ pub fn run() {
                         | tauri_plugin_window_state::StateFlags::POSITION
                         | tauri_plugin_window_state::StateFlags::MAXIMIZED,
                 )
+                .with_denylist(&[panel::LABEL, share::LABEL])
                 .build(),
         )
         .setup(move |app| {
@@ -220,7 +273,7 @@ pub fn run() {
             let engine = opened.unwrap_or_else(|e| fatal(&format!("Orbstow cannot start. {}", e.user_message())));
             app.manage(AppState {
                 engine: engine.clone(),
-                minimized: args.minimized,
+                minimized: args.minimized || args.share.is_some(),
                 primary,
                 quitting: AtomicBool::new(false),
             });
@@ -229,13 +282,23 @@ pub fn run() {
             if let Err(e) = apply_autostart(&handle, config.start_on_login) {
                 tracing::warn!("{e}");
             }
+            app.manage(panel::Panel::default());
+            app.manage(share::Share::default());
             tray::create(&handle)?;
             app.manage(updates::Updates::default());
-            tauri::async_runtime::spawn(updates::watch(handle.clone()));
             tauri::async_runtime::spawn(push_events(handle.clone(), engine.clone()));
             tauri::async_runtime::spawn(push_snapshots(handle.clone(), engine.clone()));
-            tauri::async_runtime::spawn(async move { engine.start() });
-            if !args.minimized {
+            let starting = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                // Before the drives are connected nothing can have a file open.
+                updates::install_at_start(&starting).await;
+                engine.start();
+                updates::watch(starting).await;
+            });
+            tauri::async_runtime::spawn(share::keep_explorer_entry(handle.clone()));
+            if let Some(path) = args.share {
+                share::open(&handle, path);
+            } else if !args.minimized {
                 // Normally the window shows itself once it is drawn, see `window_ready`.
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -247,10 +310,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                // The drives stay connected; "Quit" in the tray ends the app.
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                WindowEvent::CloseRequested { api, .. } if window.label() != share::LABEL => {
+                    // The drives stay connected; "Quit" in the tray ends the app.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                WindowEvent::Focused(false) if window.label() == panel::LABEL => panel::hide(window.app_handle()),
+                _ => {}
             }
         })
         .invoke_handler(commands::handler())
@@ -273,11 +340,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_stay_on_the_screen() {
+        assert_eq!(fit(8, 771, 0, 720), (0, 720), "too tall for a small laptop");
+        assert_eq!(fit(489, 871, 0, 1366), (489, 871), "left alone when it fits");
+        assert_eq!(fit(900, 871, 0, 1366), (495, 871));
+        assert_eq!(fit(2500, 871, -1920, 1920), (-871, 871), "a screen that is gone");
+    }
+
+    #[test]
     fn reads_the_command_line() {
         let parse = |s: &str| parse_args(s.split_whitespace().map(String::from));
         assert_eq!(parse(""), Args::default());
         let all = parse("--minimized --sandbox --data-dir C:/x");
         assert!(all.minimized && all.sandbox && all.data_dir == Some("C:/x".into()));
+        let share = parse_args(["--share", r"P:\My trip\Film 1.mkv"].map(String::from).into_iter());
+        assert_eq!(share.share.as_deref(), Some(r"P:\My trip\Film 1.mkv"));
         assert_eq!(parse("--data-dir=D:/y").data_dir, Some("D:/y".into()));
     }
 }

@@ -27,6 +27,7 @@ export interface DriveProfile {
   part_size_mib: number;
   encryption_enabled: boolean;
   auto_mount: boolean;
+  safety_copies: boolean;
   created_at_ms: number;
 }
 
@@ -34,8 +35,13 @@ export interface AppConfig {
   theme: ThemeMode;
   start_on_login: boolean;
   check_updates: boolean;
+  install_updates: boolean;
+  /** The app chooses the next two values itself. */
+  automatic: boolean;
   auto_sync_interval_min: number;
   max_concurrent_uploads: number;
+  /** From an imported setup file, until the drives are restored. */
+  known_drives?: { tag: string; label: string }[];
   drives: DriveProfile[];
   accounts: Account[];
 }
@@ -72,6 +78,9 @@ export interface DriveHealth {
   telegram_url: string | null;
   channel_links: ChannelLink[];
   last_backup_ms: number | null;
+  /** Files with a second copy on Telegram, out of `stored_files`. */
+  safe_files: number;
+  stored_files: number;
   locked: boolean;
   problem: string | null;
 }
@@ -187,8 +196,34 @@ export interface LoginState {
   error: string | null;
 }
 
+/** Files being read from this PC before they are uploaded. */
+export interface Adding {
+  drive_id: string;
+  name: string;
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+}
+
+export interface Added {
+  added: number;
+  skipped: number;
+  /** Files that could not be read, with the reason. */
+  failed: string[];
+}
+
+export type SameName = "keep-both" | "replace" | "skip";
+
+export interface SetupFile {
+  name: string;
+  content: string;
+}
+
 export interface Snapshot {
   config: AppConfig;
+  needs_credentials: boolean;
+  api_id: number;
   signed_in: boolean;
   login: LoginState;
   tools: MountTools;
@@ -201,12 +236,106 @@ export interface Snapshot {
   channels: ChannelStat[];
   sync_chats: SyncChat[];
   queue: QueueItem[];
+  paused: boolean;
+  adding: Adding | null;
   telemetry: Telemetry;
   flood_wait_seconds: number;
   reduced_motion: boolean;
   data_dir: string;
   sandbox: boolean;
   app_version: string;
+  sharing: SharingStatus;
+  /** The code that lets another PC in, while it is valid. */
+  pairing: Pairing | null;
+  /** This PC waits for another one to let it in. */
+  joining: boolean;
+}
+
+export interface Pairing {
+  name: string;
+  code: string;
+  until_ms: number;
+  /** The other PC was let in. */
+  done: boolean;
+}
+
+export interface SharingStatus {
+  ready: boolean;
+  url: string | null;
+  /** This PC can install new versions of the service. */
+  managed: boolean;
+  /** What the set-up does right now. */
+  setup: string | null;
+  jobs: SharingJob[];
+}
+
+export interface SharingJob {
+  token: string;
+  name: string;
+  step: string;
+  done_bytes: number;
+  total_bytes: number;
+}
+
+export interface SharedLink {
+  token: string;
+  url: string;
+  kind: "file" | "folder";
+  name: string;
+  open: boolean;
+  expires: number | null;
+  max_downloads: number | null;
+  view_only: boolean;
+  has_password: boolean;
+  size: number;
+  files: number;
+  /** Files that are not ready yet. */
+  waiting: number;
+  created: number;
+  opens: number;
+  downloads: number;
+  last_opened: number | null;
+  days: Record<string, number>;
+  /** Null when the drive is not on this PC. */
+  drive_id: string | null;
+  path: string;
+  deleted: boolean;
+  /** Films that browsers do not play get an MP4 copy. */
+  playable: boolean;
+  problem: string | null;
+}
+
+export interface Shareable {
+  drive_id: string;
+  path: string;
+  name: string;
+  kind: "file" | "folder";
+  size: number;
+  files: number;
+  /** Must be sent once more, because it is encrypted on Telegram. */
+  encrypted_bytes: number;
+  /** In formats that no browser plays. */
+  convert_bytes: number;
+  uploading: boolean;
+  link: SharedLink | null;
+}
+
+export interface LinkSettings {
+  open: boolean;
+  expires: number | null;
+  max_downloads: number | null;
+  view_only: boolean;
+  /** Left out: stays as it is. Empty: none. */
+  password?: string;
+  /** Agrees to readable copies of encrypted files. */
+  plain?: boolean;
+  /** Adds MP4 copies of films that browsers do not play. */
+  playable?: boolean;
+}
+
+export interface ShareTarget {
+  drive_id: string;
+  path: string;
 }
 
 export interface FileNode {
@@ -217,6 +346,9 @@ export interface FileNode {
   parts?: unknown[];
   pending?: string;
   trashed_from?: string;
+  trashed_at?: number;
+  /** An older version of `trashed_from`. */
+  replaced?: boolean;
 }
 
 export interface Dialog {
@@ -228,6 +360,9 @@ export interface Dialog {
 export interface DiscoveredDrive {
   tag: string;
   suggested_label: string;
+  /** From an imported setup file. */
+  suggested_letter: string | null;
+  suggested_color: string | null;
   channels: ChatRef[];
   account_id: string | null;
 }
@@ -264,12 +399,16 @@ export type DrivePatch = Partial<
     | "part_size_mib"
     | "mount_engine"
     | "auto_mount"
+    | "safety_copies"
     | "encryption_enabled"
   >
 > & { passphrase?: string };
 
 export type SettingsPatch = Partial<
-  Pick<AppConfig, "theme" | "start_on_login" | "check_updates" | "auto_sync_interval_min" | "max_concurrent_uploads">
+  Pick<
+    AppConfig,
+    "theme" | "start_on_login" | "check_updates" | "install_updates" | "automatic" | "auto_sync_interval_min" | "max_concurrent_uploads"
+  >
 >;
 
 export interface UpdateInfo {

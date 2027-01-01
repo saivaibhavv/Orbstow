@@ -47,7 +47,14 @@ pub struct DriveProfile {
     pub part_size_mib: u64,
     pub encryption_enabled: bool,
     pub auto_mount: bool,
+    /// Keeps a second copy of every file in a channel of its own.
+    #[serde(default = "on")]
+    pub safety_copies: bool,
     pub created_at_ms: i64,
+}
+
+fn on() -> bool {
+    true
 }
 
 fn slug(label: &str) -> String {
@@ -84,6 +91,7 @@ impl DriveProfile {
             part_size_mib: 1000,
             encryption_enabled: false,
             auto_mount: false,
+            safety_copies: true,
             created_at_ms: now_ms(),
         }
     }
@@ -95,15 +103,31 @@ impl DriveProfile {
     pub fn home_tag(&self) -> String {
         format!("{}-index", self.marker_tag)
     }
+
+    pub fn safety_tag(&self) -> String {
+        format!("{}-copy", self.marker_tag)
+    }
 }
 
-/// Finds our tag in a channel description and tells whether it marks the drive's home channel.
-pub fn parse_tag(about: &str) -> Option<(String, bool)> {
+/// What a channel of a drive is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelRole {
+    Folder,
+    /// Files in the drive root, and index backups.
+    Home,
+    /// Second copies of all files.
+    Safety,
+}
+
+/// Finds our tag in a channel description: the drive's tag and the channel's role.
+pub fn parse_tag(about: &str) -> Option<(String, ChannelRole)> {
     let tag = about.split_whitespace().rev().find(|w| w.starts_with("#td-"))?;
-    Some(match tag.strip_suffix("-index") {
-        Some(base) if base.len() > 4 => (base.to_string(), true),
-        _ => (tag.to_string(), false),
-    })
+    for (suffix, role) in [("-index", ChannelRole::Home), ("-copy", ChannelRole::Safety)] {
+        if let Some(base) = tag.strip_suffix(suffix).filter(|b| b.len() > 4) {
+            return Some((base.to_string(), role));
+        }
+    }
+    Some((tag.to_string(), ChannelRole::Folder))
 }
 
 /// `#td-my-files-1a2b3c4d` -> `my files`
@@ -166,8 +190,12 @@ pub struct DriveChannelLink {
 pub struct DiscoveredDrive {
     pub tag: String,
     pub suggested_label: String,
+    /// From an imported setup file.
+    pub suggested_letter: Option<String>,
+    pub suggested_color: Option<String>,
     pub channels: Vec<ChatRef>,
     pub home: Option<ChatRef>,
+    pub safety: Option<ChatRef>,
     pub account_id: Option<String>,
 }
 
@@ -213,6 +241,9 @@ pub struct DriveHealthSnapshot {
     pub telegram_url: Option<String>,
     pub channel_links: Vec<DriveChannelLink>,
     pub last_backup_ms: Option<i64>,
+    /// Files with a second copy on Telegram, out of `stored_files`.
+    pub safe_files: u64,
+    pub stored_files: u64,
     /// The drive is encrypted and this PC does not have its passphrase yet.
     pub locked: bool,
     pub problem: Option<String>,
@@ -236,12 +267,14 @@ mod tests {
     fn reads_tags_from_channel_descriptions() {
         assert_eq!(
             parse_tag("Orbstow private storage #td-testt"),
-            Some(("#td-testt".into(), false))
+            Some(("#td-testt".into(), ChannelRole::Folder))
         );
         assert_eq!(
             parse_tag("Orbstow master index backup #td-testt-index"),
-            Some(("#td-testt".into(), true))
+            Some(("#td-testt".into(), ChannelRole::Home))
         );
+        let p = DriveProfile::new("T", "A", "sky", None);
+        assert_eq!(parse_tag(&p.safety_tag()), Some((p.marker_tag, ChannelRole::Safety)));
         assert_eq!(parse_tag("My holiday channel"), None);
         assert_eq!(label_from_tag("#td-testt"), "testt");
     }

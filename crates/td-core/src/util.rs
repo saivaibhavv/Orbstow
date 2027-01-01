@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use crate::error::TdResult;
 use std::path::Path;
 
@@ -133,9 +135,21 @@ pub fn is_temp_name(name: &str) -> bool {
         || n.starts_with("~wrl")
         || n.starts_with("~wrd")
         || n.starts_with(".~lock.")
-        || [".tmp", ".temp", ".crdownload", ".partial", ".opdownload", ".swp"]
-            .iter()
-            .any(|e| n.ends_with(e))
+        || [
+            ".tmp",
+            ".temp",
+            ".crdownload",
+            ".partial",
+            ".opdownload",
+            ".swp",
+            // Lock files of Access, AutoCAD and InDesign.
+            ".laccdb",
+            ".dwl",
+            ".dwl2",
+            ".idlk",
+        ]
+        .iter()
+        .any(|e| n.ends_with(e))
 }
 
 /// RFC 9110 HTTP date, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
@@ -295,6 +309,23 @@ pub fn categorize_file(name: &str, mime: Option<&str>) -> &'static str {
 
 /// Current epoch timestamp in milliseconds.
 pub fn now_ms() -> i64 {
+    local_ms() + CLOCK_ERROR_MS.load(Ordering::Relaxed)
+}
+
+/// How wrong the clock of this PC is. Old versions and deleted files are kept for a number of days,
+/// and a clock that jumps ahead by years must not end that time.
+static CLOCK_ERROR_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Takes Telegram's time if this PC is wrong by more than ten minutes. Returns the difference.
+pub fn follow_clock(server_ms: i64) -> i64 {
+    let error = server_ms - local_ms();
+    let error = if error.abs() > 10 * 60_000 { error } else { 0 };
+    CLOCK_ERROR_MS.store(error, Ordering::Relaxed);
+    error
+}
+
+/// The time as this PC has it. Everything else uses `now_ms`.
+pub fn local_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 

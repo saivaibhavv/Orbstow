@@ -63,7 +63,32 @@ pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
     Ok(info)
 }
 
-/// Looks shortly after the start and then four times a day. Only tells; the user decides when.
+/// The version that was last installed without asking. A broken installer must not run at every start.
+const TRIED: &str = "update-tried";
+
+/// Installs a new version before the drives are connected, so no open file can get lost.
+pub async fn install_at_start(app: &AppHandle) {
+    let engine = app.state::<AppState>().engine.clone();
+    let config = engine.config();
+    if !is_enabled(app) || !is_installed() || !config.check_updates || !config.install_updates {
+        return;
+    }
+    // Without a connection the drives must not wait for this.
+    let found = tokio::time::timeout(Duration::from_secs(6), check(app)).await;
+    let Ok(Ok(Some(new))) = found else { return };
+    let note = engine.data_dir().join(TRIED);
+    if std::fs::read_to_string(&note).is_ok_and(|v| v == new.version) {
+        return; // the window offers it instead
+    }
+    if std::fs::write(&note, &new.version).is_ok() {
+        tracing::info!("Installing version {}", new.version);
+        if let Err(e) = install(app).await {
+            tracing::warn!("{e}");
+        }
+    }
+}
+
+/// Looks shortly after the start and then four times a day. Only tells: drives are in use now.
 pub async fn watch(app: AppHandle) {
     let mut wait = Duration::from_secs(20);
     loop {

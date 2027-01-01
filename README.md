@@ -40,7 +40,8 @@ Checksums are in `SHA256SUMS.txt` on each release.
 
 ## How to use
 
-1. Install and open **Orbstow**, and sign in with the QR code or your phone number.
+1. Install and open **Orbstow**. Get your own free key at [my.telegram.org](https://my.telegram.org/apps) as the app
+   explains, and sign in with the QR code or your phone number.
 2. Click **Install** once, so that Windows can show the drive. The two programs it needs come with Orbstow.
 3. **Create a drive**, choose its letter, and use it like any other drive.
 
@@ -50,17 +51,34 @@ Closing the window keeps the app next to the clock and your drives connected. Ri
 
 - **Real drive letters.** Works in Explorer and in every program. Copies land on your disk first and are uploaded in
   the background, also after a restart or a lost connection.
+- **Share with a link.** Right-click a file or folder and send the link. Others watch, read or download it in any
+  browser. Set a password, an end date or a download limit, and see how often it was opened.
 - **Files of any size.** Large files are split into parts and shown as one file. You can skip through videos without
   downloading them first.
 - **Folders are channels.** Each folder at the top of a drive has its own private channel, and all channels of a drive
   are grouped in one Telegram folder.
 - **Several drives, accounts and PCs.** A drive can use one account or spread its folders over all of them. Changes
   from two PCs are merged. If both changed the same file, you choose which version to keep.
-- **Trash and restore.** Deleted files go to a Trash. A drive can be brought back on a new PC from Telegram alone.
+- **Safe against loss.** Telegram keeps a second copy of each file in another channel, without a second upload. Older
+  versions stay for 30 days, deleted files go to a Trash, and a drive can be brought back from Telegram alone.
+- **A new PC in a minute.** Type a name and a code from your signed-in PC, or open a setup file.
 - **Optional encryption.** AES-256-GCM on your PC, before anything is sent.
 - **Chats as folders.** Files from your chats can appear on a drive without being copied.
-- **Updates.** The app tells you about new versions and installs them when you say so.
-- **Private.** No telemetry. The app only talks to Telegram, and to GitHub to look for updates (you can turn that off).
+- **Updates.** The app tells you about new versions, and can install them on its own.
+- **Private.** No telemetry. The app only talks to Telegram, to GitHub to look for updates (you can turn that off), and to
+  your own Cloudflare account if you turn on sharing.
+
+### Sharing
+
+Links need a place on the web. Orbstow uses a free [Cloudflare](https://www.cloudflare.com) account that belongs to you:
+open **Settings → Sharing**, create a token on the page that opens, and paste it. The app installs its service there and
+creates a Telegram bot that may only read the channel with your shared files. Nobody else's server is involved, and
+visitors never see your Telegram account.
+
+- Anyone with the link can open it, so use a password for anything private. *View only* hides the download button, but
+  cannot stop someone who really wants a copy.
+- Cloudflare's free plan is made for sharing with people you know, not for running a public video site.
+- Browsers cannot play every format. AVI, WMV, MPG and WMA get an MP4 copy; FLV and some DVD films can only be downloaded.
 
 ## Please read this first
 
@@ -68,6 +86,7 @@ Closing the window keeps the app next to the clock and your drives connected. Ri
   change its limits or restrict an account at any time.
 - **Speed and pauses.** Telegram decides how fast you can upload and may ask for pauses. Orbstow waits and continues.
 - **Encrypted drives need their passphrase** on every new PC. Nobody can reset it.
+- **The second copy is on Telegram as well.** It helps when a message or a channel is lost, not when the account is.
 - **Don't delete the drive's channels in Telegram.** They hold your files.
 
 ## FAQ
@@ -83,6 +102,12 @@ technically read them. Turn on encryption for a drive if you don't want that.
 The app signs in like any other Telegram app, directly with Telegram. The sign-in is encrypted with Windows data
 protection and never leaves your PC. You can end it at any time in Telegram under Settings → Devices. Use the drive for
 your own files and follow Telegram's rules; accounts that send masses of data or forbidden content can be restricted.
+</details>
+
+<details><summary><b>What happens when I rename, move or edit a file?</b></summary>
+
+Renaming and moving is done on Telegram, without uploading the file again. When you edit a file, that file is uploaded
+once more and the version before is kept for 30 days. If a name is taken, Orbstow asks or keeps both files.
 </details>
 
 <details><summary><b>How large can files be?</b></summary>
@@ -105,7 +130,7 @@ Both are free, widely used and included in the installer.
 ## Build from source
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). `crates/td-core` is the engine (Rust), `src-tauri` the window and the tray icon
-([Tauri](https://tauri.app)), and `ui` the interface (React).
+([Tauri](https://tauri.app)),`ui` the interface (React), and `share` the service for links (Cloudflare Workers).
 
 ## More from PiCode Development
 

@@ -18,6 +18,7 @@ pub struct PartCaption {
     pub encrypted: bool,
     /// Groups the parts of one upload and finds a message again after a lost reply.
     pub upload_id: String,
+    pub sum: Option<String>,
 }
 
 fn units(s: &str) -> usize {
@@ -28,8 +29,13 @@ impl PartCaption {
     /// `|` cannot occur in Windows file names, which makes it a safe separator.
     fn body(&self, path: &str) -> String {
         format!(
-            "part={}/{}|size={}|total={}|mtime={}|path={path}",
-            self.part, self.parts, self.size, self.total, self.mtime
+            "part={}/{}|size={}|total={}|mtime={}|{}path={path}",
+            self.part,
+            self.parts,
+            self.size,
+            self.total,
+            self.mtime,
+            self.sum.as_ref().map(|s| format!("sum={s}|")).unwrap_or_default()
         )
     }
 
@@ -79,6 +85,7 @@ impl PartCaption {
                 "total" => self.total = v.parse().unwrap_or(0),
                 "mtime" => self.mtime = v.parse().unwrap_or(0),
                 "enc" => self.encrypted = v == "1",
+                "sum" => self.sum = Some(v.to_string()),
                 "id" => self.upload_id = v.to_string(),
                 _ => {}
             }
@@ -105,6 +112,7 @@ mod tests {
             mtime: 99,
             encrypted: false,
             upload_id: "abc-2".into(),
+            sum: Some("0123".into()),
         }
     }
 

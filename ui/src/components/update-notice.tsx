@@ -9,6 +9,7 @@ import { useAction } from "./common";
 export function UpdateNotice() {
   const update = useUpdate();
   const uploading = useSnap((s) => s.queue.some((q) => q.status !== "done"));
+  const automatic = useSnap((s) => s.config.install_updates);
   const { busy, run } = useAction();
   if (!update) return null;
   return (
@@ -18,7 +19,7 @@ export function UpdateNotice() {
         <div className="text-[13.5px] font-medium">Orbstow {update.version} is available</div>
         <div className="text-[12.5px] text-muted-foreground">
           {update.can_install
-            ? `Your drives disconnect for a moment.${uploading ? " Uploads continue afterwards." : ""}`
+            ? `Your drives disconnect for a moment.${uploading ? " Uploads continue afterwards." : ""}${automatic ? " Otherwise it is installed the next time Orbstow starts." : ""}`
             : "Download it and replace this copy."}
         </div>
       </div>

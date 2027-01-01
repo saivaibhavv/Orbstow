@@ -10,22 +10,26 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 
+use crate::adding::Adding;
 use crate::config::{should_reduce_motion, AppConfig, MountEngineMode, ThemeMode};
 use crate::drive::{DriveRuntime, EngineEvent, EventBus};
 use crate::drives::{
-    label_from_tag, parse_tag, DiscoveredDrive, DriveChannelLink, DriveHealthSnapshot, DriveProfile, DriveStatus,
-    QueueItem, QueueItemStatus, TelegramAccount, COLORS, MAX_PART_MIB, MIN_PART_MIB,
+    label_from_tag, parse_tag, ChannelRole, DiscoveredDrive, DriveChannelLink, DriveHealthSnapshot, DriveProfile,
+    DriveStatus, QueueItem, QueueItemStatus, TelegramAccount, COLORS, MAX_PART_MIB, MIN_PART_MIB,
 };
 use crate::error::{TdError, TdResult};
 use crate::folders::label_from_home;
 use crate::index::{ChannelStorageStat, ChatRef, IndexStats, Node, SyncChatEntry};
 use crate::mount::{cleanup_old_vfs_cache, letter_in_use, normalize_letter, unsaved_files, used_letters};
 use crate::mount::{CleanupReport, Mount, MountRequest, MountTools, REMOTE};
+use crate::pairing::{Pairing, Pairings};
+use crate::setup::Credentials;
+use crate::sharing::{Sharing, SharingStatus, SHARED_TAG};
 use crate::storage::{DialogSummary, FloodWaitState, MemoryStorage, StorageBackend};
 use crate::telegram::{AccountClient, AccountPool, CodeOutcome, DriveStorage, FileSession, QrOutcome, UserInfo};
 use crate::telemetry::TelemetrySnapshot;
 use crate::uploads::UploadLimiter;
-use crate::util::{categorize_file, is_in_trash, join_path, mtime_ms, now_ms, safe_windows_name, TRASH_ROOT};
+use crate::util::{categorize_file, is_in_trash, now_ms, safe_windows_name, TRASH_ROOT};
 use crate::webdav::WebDavServer;
 
 /// Changes are backed up once the drive was quiet this long…
@@ -67,6 +71,9 @@ pub struct MediaCategoryStat {
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineSnapshot {
     pub config: AppConfig,
+    /// The user must enter their Telegram app credentials before anything else works.
+    pub needs_credentials: bool,
+    pub api_id: i32,
     pub signed_in: bool,
     pub login: LoginState,
     pub tools: MountTools,
@@ -80,6 +87,14 @@ pub struct EngineSnapshot {
     pub channels: Vec<ChannelStorageStat>,
     pub sync_chats: Vec<SyncChatEntry>,
     pub queue: Vec<QueueItem>,
+    /// All uploads are paused by the user.
+    pub paused: bool,
+    pub adding: Option<Adding>,
+    pub sharing: SharingStatus,
+    /// The code that lets another PC in, while it is valid.
+    pub pairing: Option<Pairing>,
+    /// This PC waits for another one to let it in.
+    pub joining: bool,
     pub telemetry: TelemetrySnapshot,
     pub flood_wait_seconds: u64,
     pub reduced_motion: bool,
@@ -112,6 +127,7 @@ pub struct DrivePatch {
     pub part_size_mib: Option<u64>,
     pub mount_engine: Option<MountEngineMode>,
     pub auto_mount: Option<bool>,
+    pub safety_copies: Option<bool>,
     pub encryption_enabled: Option<bool>,
     /// Needed when encryption is turned on for the first time on this PC.
     pub passphrase: Option<String>,
@@ -125,6 +141,8 @@ pub struct SettingsPatch {
     pub auto_sync_interval_min: Option<u32>,
     pub max_concurrent_uploads: Option<u32>,
     pub check_updates: Option<bool>,
+    pub install_updates: Option<bool>,
+    pub automatic: Option<bool>,
 }
 
 #[derive(Default)]
@@ -134,6 +152,8 @@ struct DerivedStats {
     media: Vec<MediaCategoryStat>,
     channels: Vec<ChannelStorageStat>,
     links: Vec<DriveChannelLink>,
+    /// Files with a second copy, and files that should have one.
+    safe: (u64, u64),
 }
 
 #[derive(Default)]
@@ -179,13 +199,21 @@ pub struct DriveEngine {
     data_dir: PathBuf,
     config_path: PathBuf,
     config: StdRwLock<AppConfig>,
+    credentials: StdRwLock<Credentials>,
+    /// Files being copied in from this PC, and how to stop that.
+    pub(crate) adding: Arc<Mutex<Option<(Adding, CancellationToken)>>>,
+    pub(crate) add_turn: tokio::sync::Mutex<()>,
+    pub(crate) sharing: Sharing,
+    pub(crate) pairings: Pairings,
+    /// What Telegram gave for the QR code on screen.
+    login_request: Mutex<Option<Vec<u8>>>,
     sandbox: Option<MemoryStorage>,
     pool: Arc<AccountPool>,
     drives: RwLock<BTreeMap<String, Arc<Drive>>>,
     /// Creating, changing and removing drives happens one at a time.
     drive_admin: tokio::sync::Mutex<()>,
     limiter: Arc<UploadLimiter>,
-    events: EventBus,
+    pub(crate) events: EventBus,
     login: Mutex<LoginState>,
     pending: tokio::sync::Mutex<Option<PendingLogin>>,
     tools: StdRwLock<MountTools>,
@@ -261,6 +289,7 @@ impl DriveEngine {
             .map_err(|_| TdError::Storage("Orbstow is already running with this data folder".into()))?;
         let config_path = data_dir.join("config.json");
         let mut config = AppConfig::load(&config_path)?;
+        let credentials = Credentials::load(&data_dir, &mut config)?;
         if sandbox && config.accounts.is_empty() {
             config.accounts.push(TelegramAccount {
                 id: "sandbox".into(),
@@ -273,7 +302,13 @@ impl DriveEngine {
             });
         }
         let engine = Arc::new(Self {
-            limiter: UploadLimiter::new(config.max_concurrent_uploads as usize),
+            limiter: UploadLimiter::new(config.upload_limit()),
+            credentials: StdRwLock::new(credentials),
+            adding: Default::default(),
+            add_turn: Default::default(),
+            sharing: Sharing::load(&data_dir)?,
+            pairings: Default::default(),
+            login_request: Default::default(),
             config: StdRwLock::new(config),
             sandbox: sandbox.then(sandbox_storage),
             pool: Default::default(),
@@ -313,6 +348,8 @@ impl DriveEngine {
         tokio::spawn(self.clone().run_probes());
         tokio::spawn(self.clone().run_sync());
         tokio::spawn(self.clone().run_mount_watch());
+        tokio::spawn(self.clone().run_sharing());
+        tokio::spawn(self.clone().run_converting());
         let me = self.clone();
         tokio::spawn(async move {
             for d in me.config().drives.iter().filter(|d| d.auto_mount) {
@@ -330,7 +367,7 @@ impl DriveEngine {
     }
 
     /// Changes the config and writes it. On a write error the change is undone.
-    fn change_config<R>(&self, f: impl FnOnce(&mut AppConfig) -> R) -> TdResult<R> {
+    pub(crate) fn change_config<R>(&self, f: impl FnOnce(&mut AppConfig) -> R) -> TdResult<R> {
         let mut g = self.config.write().unwrap();
         let before = g.clone();
         let r = f(&mut g);
@@ -364,15 +401,60 @@ impl DriveEngine {
             c.theme = p.theme.unwrap_or(c.theme);
             c.start_on_login = p.start_on_login.unwrap_or(c.start_on_login);
             c.check_updates = p.check_updates.unwrap_or(c.check_updates);
+            c.install_updates = p.install_updates.unwrap_or(c.install_updates);
+            c.automatic = p.automatic.unwrap_or(c.automatic);
             c.auto_sync_interval_min = p
                 .auto_sync_interval_min
                 .unwrap_or(c.auto_sync_interval_min)
                 .min(24 * 60);
             c.max_concurrent_uploads = p.max_concurrent_uploads.unwrap_or(c.max_concurrent_uploads).clamp(1, 8);
         })?;
-        let c = self.config();
-        self.limiter.set_max(c.max_concurrent_uploads as usize);
-        Ok(c.redacted())
+        self.apply_limits();
+        Ok(self.config())
+    }
+
+    pub(crate) fn apply_limits(&self) {
+        self.limiter.set_max(self.config().upload_limit());
+    }
+
+    /// Stops or continues all uploads. They always run again after a restart.
+    pub async fn pause_uploads(&self, paused: bool) {
+        self.limiter.set_paused(paused);
+        if paused {
+            for d in self.drives.read().await.values() {
+                d.rt.interrupt_uploads();
+            }
+        }
+    }
+
+    pub(crate) async fn stopped(&self) {
+        self.shutdown.cancelled().await;
+    }
+
+    pub(crate) fn is_sandbox(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
+    pub(crate) fn credentials(&self) -> Credentials {
+        self.credentials.read().unwrap().clone()
+    }
+
+    pub(crate) fn use_credentials(&self, c: Credentials) -> TdResult<()> {
+        c.save(&self.data_dir)?;
+        let changed = self.credentials() != c;
+        *self.credentials.write().unwrap() = c;
+        if changed {
+            self.open_accounts();
+            self.probe_now.notify_one();
+        }
+        Ok(())
+    }
+
+    fn telegram_app(&self) -> TdResult<(i32, String)> {
+        self.credentials()
+            .telegram()
+            .map(|(id, hash)| (id, hash.to_string()))
+            .ok_or_else(|| TdError::InvalidInput("Enter your Telegram app credentials first".into()))
     }
 
     // ── Accounts ─────────────────────────────────────────────────────────────
@@ -391,8 +473,11 @@ impl DriveEngine {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
+        // Without credentials nobody is signed out: the window asks for them.
+        let Ok((api_id, api_hash)) = self.telegram_app() else {
+            return;
+        };
         let cfg = self.config();
-        let (api_id, api_hash) = cfg.api_credentials();
         for (i, a) in cfg.accounts.iter().enumerate() {
             let path = self.session_path(&a.id);
             let mut old = vec![accounts_dir.join(format!("{}.session.json", a.id))];
@@ -463,7 +548,7 @@ impl DriveEngine {
             .data_dir
             .join("accounts")
             .join(format!("pending-{}", uuid::Uuid::new_v4().simple()));
-        let (api_id, api_hash) = self.config().api_credentials();
+        let (api_id, api_hash) = self.telegram_app()?;
         let client = AccountClient::open(&dir.join("session.dat"), api_id, &api_hash)?;
         let cancel = CancellationToken::new();
         *self.pending.lock().await = Some(PendingLogin {
@@ -480,6 +565,34 @@ impl DriveEngine {
             let _ = std::fs::remove_dir_all(&p.dir);
         }
         self.set_login(LoginState::default());
+    }
+
+    /// What another PC of the user can confirm, while a QR code is on screen.
+    pub(crate) fn login_request(&self) -> Option<Vec<u8>> {
+        if self.is_sandbox() {
+            return Some(b"sandbox".to_vec());
+        }
+        let on_screen = self.login_state().step == LoginStep::Qr;
+        self.login_request.lock().unwrap().clone().filter(|_| on_screen)
+    }
+
+    /// The account of the drive in use, otherwise the first one.
+    pub(crate) fn main_account(&self) -> TdResult<String> {
+        let c = self.config();
+        let drive = self.active_drive_id();
+        let of_drive = c.drives.iter().find(|d| Some(&d.id) == drive.as_ref());
+        let id = of_drive.and_then(|d| d.account_id.clone());
+        let on = |a: &&TelegramAccount| a.connected;
+        let all: Vec<_> = c.accounts.iter().filter(on).collect();
+        let hit = all.iter().find(|a| Some(&a.id) == id.as_ref()).or(all.first());
+        hit.map(|a| a.id.clone())
+            .ok_or_else(|| TdError::AuthRequired("Sign in with your Telegram account first".into()))
+    }
+
+    pub(crate) fn client_of(&self, account: &str) -> TdResult<Arc<AccountClient>> {
+        self.pool
+            .get(account)
+            .ok_or_else(|| TdError::AuthRequired("Sign in with your Telegram account first".into()))
     }
 
     async fn pending_client(&self) -> TdResult<Arc<AccountClient>> {
@@ -545,6 +658,7 @@ impl DriveEngine {
                     .as_ref()
                     .is_some_and(|p| Arc::ptr_eq(&p.client, client))
                 {
+                    *self.login_request.lock().unwrap() = AccountClient::request_in(&url);
                     self.set_login(state.clone());
                 }
                 (state, false)
@@ -713,7 +827,7 @@ impl DriveEngine {
         }
     }
 
-    fn storage_for(&self, account: Option<String>) -> Arc<dyn StorageBackend> {
+    pub(crate) fn storage_for(&self, account: Option<String>) -> Arc<dyn StorageBackend> {
         match &self.sandbox {
             Some(m) => Arc::new(m.clone()),
             None => Arc::new(DriveStorage::new(self.pool.clone(), account)),
@@ -881,6 +995,7 @@ impl DriveEngine {
             .clamp(MIN_PART_MIB, MAX_PART_MIB);
         p.mount_engine = patch.mount_engine.unwrap_or(p.mount_engine);
         p.auto_mount = patch.auto_mount.unwrap_or(p.auto_mount);
+        p.safety_copies = patch.safety_copies.unwrap_or(p.safety_copies);
         if let Some(on) = patch.encryption_enabled {
             if on && d.rt.key().is_none() {
                 let phrase = patch
@@ -973,7 +1088,7 @@ impl DriveEngine {
         let known: HashSet<String> = self.config().drives.into_iter().map(|d| d.marker_tag).collect();
         let mut found: BTreeMap<String, DiscoveredDrive> = BTreeMap::new();
         for (chat, about) in self.storage_for(None).discover_tagged_channels().await? {
-            let Some((tag, is_home)) = parse_tag(&about) else {
+            let Some((tag, role)) = parse_tag(&about).filter(|(t, _)| t != SHARED_TAG) else {
                 continue;
             };
             if known.contains(&tag) {
@@ -981,24 +1096,41 @@ impl DriveEngine {
             }
             let e = found.entry(tag.clone()).or_insert_with(|| DiscoveredDrive {
                 suggested_label: label_from_tag(&tag),
+                suggested_letter: None,
+                suggested_color: None,
                 account_id: chat.account.clone(),
                 tag,
                 channels: Vec::new(),
                 home: None,
+                safety: None,
             });
             if e.account_id != chat.account {
                 e.account_id = None; // spread over several accounts
             }
-            if is_home {
-                if let Some(label) = chat.title.as_deref().and_then(label_from_home) {
-                    e.suggested_label = label.to_string();
+            match role {
+                ChannelRole::Home => {
+                    if let Some(label) = chat.title.as_deref().and_then(label_from_home) {
+                        e.suggested_label = label.to_string();
+                    }
+                    e.home = Some(chat);
                 }
-                e.home = Some(chat);
-            } else {
-                e.channels.push(chat);
+                ChannelRole::Safety => e.safety = Some(chat),
+                ChannelRole::Folder => e.channels.push(chat),
+            }
+        }
+        for k in self.config().known_drives {
+            if let Some(d) = found.get_mut(&k.tag) {
+                d.suggested_label = k.label;
+                d.suggested_letter = Some(k.letter);
+                d.suggested_color = Some(k.color);
             }
         }
         Ok(found.into_values().collect())
+    }
+
+    /// Versions of a file that were replaced, newest first.
+    pub async fn list_versions(&self, drive: Option<&str>, path: &str) -> TdResult<Vec<Node>> {
+        Ok(self.runtime(drive).await?.index.read().await.versions(path))
     }
 
     /// Sets up a drive found by [`Self::discover_drives`] with all its files.
@@ -1014,8 +1146,13 @@ impl DriveEngine {
         profile.marker_tag = found.tag;
         let d = self.open_drive(profile.clone()).await?;
         let r = async {
-            d.rt.restore_from_telegram(&found.channels, found.home.as_ref(), n.passphrase.as_deref())
-                .await?;
+            d.rt.restore_from_telegram(
+                &found.channels,
+                found.home.as_ref(),
+                found.safety.as_ref(),
+                n.passphrase.as_deref(),
+            )
+            .await?;
             profile.encryption_enabled = d.rt.key().is_some();
             d.rt.set_profile(profile.clone());
             self.change_config(|c| {
@@ -1144,7 +1281,7 @@ impl DriveEngine {
     }
 
     /// Makes Explorer show changes made in the window or on another PC.
-    async fn refresh_explorer(&self, id: &str) {
+    pub(crate) async fn refresh_explorer(&self, id: &str) {
         let Ok(d) = self.drive(id).await else { return };
         // A drive that is just being connected has nothing old to show.
         if !d.view.lock().unwrap().connected() {
@@ -1215,38 +1352,6 @@ impl DriveEngine {
         Ok(n)
     }
 
-    /// Copies files and folders from this PC into a drive folder. Existing names are kept by
-    /// adding a number. Returns how many files were added.
-    pub async fn add_files(&self, drive: Option<&str>, folder: &str, sources: Vec<PathBuf>) -> TdResult<u64> {
-        let rt = self.runtime(drive).await?;
-        let mut todo = Vec::new();
-        for src in sources {
-            let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            let to = rt.index.read().await.free_path(&join_path(folder, &name));
-            todo.push((src, to));
-        }
-        let mut added = 0;
-        while let Some((src, to)) = todo.pop() {
-            let meta = tokio::fs::metadata(&src).await?;
-            if meta.is_dir() {
-                rt.create_folder(&to).await?;
-                let mut entries = tokio::fs::read_dir(&src).await?;
-                while let Some(e) = entries.next_entry().await? {
-                    todo.push((e.path(), join_path(&to, &e.file_name().to_string_lossy())));
-                }
-            } else {
-                let file = tokio::fs::File::open(&src).await?;
-                let body = tokio_util::io::ReaderStream::with_capacity(file, 1 << 20);
-                rt.write_file(&to, body, Some(meta.len()), mtime_ms(&meta)).await?;
-                added += 1;
-            }
-        }
-        self.refresh_explorer(&rt.id).await;
-        Ok(added)
-    }
-
     pub async fn rename_path(&self, drive: Option<&str>, from: &str, to: &str) -> TdResult<()> {
         valid_name(to)?;
         let rt = self.runtime(drive).await?;
@@ -1288,7 +1393,7 @@ impl DriveEngine {
         for d in self.drives.read().await.values() {
             let idx = d.rt.index.read().await;
             own.extend(idx.meta().folders.values().map(|e| e.chat.key()));
-            own.extend(idx.meta().home.iter().map(|h| h.key()));
+            own.extend(idx.meta().home.iter().chain(&idx.meta().safety).map(|h| h.key()));
         }
         let mut chats = rt.storage.list_dialogs(rt.profile().account_id.as_deref()).await?;
         chats.retain(|c| !own.contains(&c.chat.key()));
@@ -1390,8 +1495,11 @@ impl DriveEngine {
                     (_, None) => results.values().flatten().min().copied(),
                 };
                 let was_online = d.rt.telemetry.lock().unwrap().online();
+                if was_online.is_none() && ms.is_none() && accounts.is_empty() {
+                    continue; // before the first sign-in nothing was asked, so nothing failed
+                }
                 d.rt.telemetry.lock().unwrap().record_probe(ms);
-                if was_online == Some(false) && ms.is_some() {
+                if was_online != Some(true) && ms.is_some() {
                     d.rt.retry_uploads(None); // the network is back
                 }
             }
@@ -1467,7 +1575,12 @@ impl DriveEngine {
         }
         let rev_before = d.rt.index.read().await.rev();
         if full {
-            let minutes = self.config.read().unwrap().auto_sync_interval_min as i64;
+            let minutes = match self.config.read().unwrap() {
+                // Telegram reports changes at once. Look more often only when there is somebody to miss.
+                c if c.automatic && d.rt.other_pc_active() => 5,
+                c if c.automatic => 15,
+                c => c.auto_sync_interval_min as i64,
+            };
             let next = if minutes == 0 {
                 i64::MAX
             } else {
@@ -1480,13 +1593,20 @@ impl DriveEngine {
                 d.next_sync_ms
                     .fetch_min(now_ms() + d.rt.uploads.missing_grace_ms(), Ordering::Relaxed);
             }
+            d.rt.check_safety_copies().await?;
             d.rt.import_new_messages().await?;
         }
         let now = now_ms();
         let quiet = now - d.rt.last_change_ms.load(Ordering::Relaxed) > BACKUP_QUIET_MS;
         let overdue = now - d.rt.last_backup_ms().unwrap_or(0) > BACKUP_LATEST_MS;
         let allowed = now >= d.next_backup_ms.load(Ordering::Relaxed);
-        if allowed && (quiet || overdue) && !d.rt.has_pending_uploads() && d.rt.needs_backup().await {
+        // Long uploads must not hold up the backup of everything that is already done.
+        let ready = if d.rt.has_pending_uploads() {
+            overdue
+        } else {
+            quiet || overdue
+        };
+        if allowed && ready && d.rt.needs_backup().await {
             d.rt.sync_index().await?;
         }
         if d.rt.index.read().await.rev() != rev_before {
@@ -1575,6 +1695,7 @@ impl DriveEngine {
     // ── Snapshot ─────────────────────────────────────────────────────────────
 
     async fn derived(&self, d: &Drive) -> Arc<DerivedStats> {
+        let safe = d.rt.protected_files().await;
         let idx = d.rt.index.read().await;
         let last = d.derived.lock().unwrap().clone();
         if last.rev == idx.rev() && last.rev != 0 {
@@ -1612,6 +1733,7 @@ impl DriveEngine {
                 .collect(),
             channels: idx.channel_stats(),
             links,
+            safe,
         });
         *d.derived.lock().unwrap() = fresh.clone();
         fresh
@@ -1685,6 +1807,8 @@ impl DriveEngine {
             telegram_url: derived.links.first().map(|l| l.url.clone()),
             channel_links: derived.links.clone(),
             last_backup_ms: d.rt.last_backup_ms(),
+            safe_files: derived.safe.0,
+            stored_files: derived.safe.1,
             locked,
             problem,
             drive,
@@ -1693,9 +1817,16 @@ impl DriveEngine {
     }
 
     pub async fn snapshot(&self) -> EngineSnapshot {
-        let config = self.config().redacted();
+        let config = self.config();
         let signed_in = config.accounts.iter().any(|a| a.connected);
         let mut snap = EngineSnapshot {
+            needs_credentials: !self.is_sandbox() && self.credentials().telegram().is_none(),
+            api_id: self.credentials().api_id,
+            paused: self.limiter.is_paused(),
+            adding: self.adding(),
+            sharing: self.sharing_status(),
+            pairing: self.pairing(),
+            joining: self.is_joining(),
             signed_in,
             login: self.login_state(),
             tools: self.tools.read().unwrap().clone(),
@@ -1768,5 +1899,47 @@ impl DriveEngine {
         let idx = rt.index.read().await;
         let node = idx.get(path).ok_or_else(|| TdError::NotFound(path.into()))?;
         Ok(format!("{letter}:{}", node.path.replace('/', "\\")))
+    }
+
+    /// The drive and the path on it that belong to a path in Windows.
+    pub fn locate(&self, windows_path: &str) -> TdResult<(String, String)> {
+        let (letter, path) = split_windows_path(windows_path)
+            .ok_or_else(|| TdError::InvalidInput("Only files on an Orbstow drive can be shared".into()))?;
+        let config = self.config();
+        let drive = config.drives.iter().find(|d| d.letter.eq_ignore_ascii_case(&letter));
+        let drive = drive.ok_or_else(|| {
+            TdError::InvalidInput(format!("{letter}: is not an Orbstow drive. Copy the file to one first"))
+        })?;
+        if path == "/" {
+            return Err(TdError::InvalidInput("Choose a file or a folder on the drive".into()));
+        }
+        Ok((drive.id.clone(), path))
+    }
+}
+
+/// `P:\Trip\Film.mkv` becomes `P` and `/Trip/Film.mkv`.
+fn split_windows_path(p: &str) -> Option<(String, String)> {
+    let p = p.trim().trim_matches('"');
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let (letter, rest) = p.split_once(':')?;
+    if letter.len() != 1 || !letter.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    Some((letter.to_ascii_uppercase(), format!("/{}", parts.join("/"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_windows_path;
+
+    #[test]
+    fn reads_paths_as_explorer_gives_them() {
+        let split = |p| split_windows_path(p).map(|(l, p)| format!("{l} {p}"));
+        assert_eq!(split(r"p:\Trip\Film 1.mkv").as_deref(), Some("P /Trip/Film 1.mkv"));
+        assert_eq!(split(r"\\?\P:\Trip\").as_deref(), Some("P /Trip"));
+        assert_eq!(split("P:\\\"").as_deref(), Some("P /")); // `"%1"` with a path that ends with `\`
+        assert_eq!(split(r"\\server\share\x"), None);
+        assert_eq!(split("Film.mkv"), None);
     }
 }

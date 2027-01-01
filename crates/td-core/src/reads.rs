@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream, StreamExt};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -15,6 +16,7 @@ use crate::crypto::{self, HEADER_LEN};
 use crate::drive::DriveRuntime;
 use crate::error::{TdError, TdResult};
 use crate::index::{FilePart, Node};
+use crate::uploads::short_sum;
 
 /// Matches the download blocks, so plain reads never fetch a block twice.
 const PIECE: u64 = 512 * 1024;
@@ -115,6 +117,7 @@ impl DriveRuntime {
         let pieces = plan(&node.parts, start, end);
         let me = self.clone();
         let count = node.parts.len() as u32;
+        let parts = node.parts.clone();
         let node = Arc::new(node);
         let fetch = move |(i, from, to): (usize, u64, u64)| {
             let (me, node) = (me.clone(), node.clone());
@@ -130,7 +133,46 @@ impl DriveRuntime {
                 Ok(data)
             }
         };
-        Ok(read_ahead(pieces, fetch))
+        Ok(self.clone().verified(parts, start, end, read_ahead(pieces, fetch)))
+    }
+
+    /// Compares every part that is read completely with its checksum. Wrong data is never handed
+    /// out to the end: the reader gets an error, asks again, and then gets the safety copy.
+    fn verified(self: Arc<Self>, parts: Vec<FilePart>, start: u64, end: u64, data: ByteStream) -> ByteStream {
+        let mut at = 0;
+        let mut checks: VecDeque<(u64, u64, FilePart)> = VecDeque::new();
+        for p in parts {
+            let (from, to) = (at, at + p.size);
+            at = to;
+            if p.sum.is_some() && start <= from && to <= end && p.size > 0 {
+                checks.push_back((from, to, p));
+            }
+        }
+        if checks.is_empty() {
+            return data;
+        }
+        let state = (self, data, checks, Sha256::new(), start);
+        stream::unfold(state, |(me, mut data, mut checks, mut sum, mut pos)| async move {
+            let mut item = data.next().await?;
+            if let (Ok(b), Some((from, to, part))) = (&item, checks.front()) {
+                // A chunk never reaches into the next part, see `plan`.
+                if pos >= *from {
+                    sum.update(b);
+                }
+                pos += b.len() as u64;
+                if pos >= *to {
+                    let got = hex::encode(sum.finalize_reset());
+                    if part.sum.as_deref() != Some(&short_sum(&got)) {
+                        me.mark_damaged(part);
+                        me.storage.forget_cached(part).await;
+                        item = Err(TdError::Storage("Telegram returned damaged data".into()));
+                    }
+                    checks.pop_front();
+                }
+            }
+            Some((item, (me, data, checks, sum, pos)))
+        })
+        .boxed()
     }
 
     async fn read_local(mut f: tokio::fs::File, start: u64, end: u64) -> TdResult<ByteStream> {
@@ -150,7 +192,25 @@ impl DriveRuntime {
         Ok(s.boxed())
     }
 
+    /// Uses the safety copy when the message itself is gone or damaged.
     async fn read_piece(&self, part: &FilePart, from: u64, to: u64) -> TdResult<Bytes> {
+        let first = match self.is_damaged(part) {
+            true => Err(TdError::Crypto("This file is damaged on Telegram".into())),
+            false => self.read_message(part, from, to).await,
+        };
+        let Err(TdError::NotFound(_) | TdError::ChannelMissing(_) | TdError::Crypto(_)) = first else {
+            return first;
+        };
+        let copy = self.index.read().await.meta().copy_of(part);
+        match copy {
+            Some(c) => self.read_message(&c, from, to).await,
+            // It may have been the connection, so the message gets another chance.
+            None if self.is_damaged(part) => self.read_message(part, from, to).await,
+            None => first,
+        }
+    }
+
+    async fn read_message(&self, part: &FilePart, from: u64, to: u64) -> TdResult<Bytes> {
         if !part.encrypted {
             return self.storage.read_part_range(part, from, to).await;
         }
@@ -181,6 +241,8 @@ mod tests {
             chat: None,
             owned: true,
             encrypted: false,
+            copy: None,
+            sum: None,
         };
         let parts = [part(PIECE * 2 + 10), part(PIECE), part(5)];
         let total = PIECE * 3 + 15;

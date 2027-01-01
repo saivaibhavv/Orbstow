@@ -221,6 +221,12 @@ impl AccountClient {
         Ok(out.freeze())
     }
 
+    pub(crate) async fn forget_chunks(&self, key: &FileKey, size: u64) {
+        for n in 0..=size / CHUNK + 1 {
+            self.transfers.chunks.invalidate(&(key.clone(), n)).await;
+        }
+    }
+
     async fn fetch_chunk(&self, chat: &tl::enums::InputPeer, key: &FileKey, n: u64) -> TdResult<Bytes> {
         let mut dc = None;
         for _ in 0..5 {

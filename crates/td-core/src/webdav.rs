@@ -2,15 +2,17 @@
 //!
 //! Only protocol details live here; every file operation goes through [`DriveRuntime`].
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use futures_util::StreamExt;
+use futures_util::stream::{self, StreamExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -31,6 +33,45 @@ pub struct WebDavServer {
 struct Shared {
     drive: Arc<DriveRuntime>,
     token: String,
+    patience: Patience,
+}
+
+/// Which files can't be read, and since when.
+///
+/// rclone repeats a request that failed on the server's side for minutes, and the program that
+/// reads the file hangs meanwhile. A short loss of the connection should go unnoticed, a long one
+/// should end in an error.
+#[derive(Default)]
+struct Patience(Mutex<HashMap<String, (Instant, Instant)>>);
+
+impl Patience {
+    const LIMIT: Duration = Duration::from_secs(20);
+    /// Without the connection no file can be read, so they share one entry.
+    const OFFLINE: &str = "";
+
+    fn refuse(&self, path: &str, e: TdError) -> TdResult<Response> {
+        let what = match e {
+            TdError::Offline(_) => Self::OFFLINE,
+            _ => path,
+        };
+        let now = Instant::now();
+        let mut g = self.0.lock().unwrap();
+        // What failed long ago says nothing about now.
+        g.retain(|_, (_, last)| now - *last < Self::LIMIT * 2);
+        let (since, last) = g.entry(what.into()).or_insert((now, now));
+        *last = now;
+        if now - *since < Self::LIMIT {
+            return Err(e);
+        }
+        // Not one of the answers that rclone asks again after.
+        Ok((StatusCode::FAILED_DEPENDENCY, e.to_string()).into_response())
+    }
+
+    fn worked(&self, path: &str) {
+        let mut g = self.0.lock().unwrap();
+        g.remove(path);
+        g.remove(Self::OFFLINE);
+    }
 }
 
 impl WebDavServer {
@@ -43,6 +84,7 @@ impl WebDavServer {
         let app = Router::new().fallback(handle).with_state(Arc::new(Shared {
             drive,
             token: token.clone(),
+            patience: Patience::default(),
         }));
         let stopped = stop.clone();
         tokio::spawn(async move {
@@ -112,7 +154,7 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
             Err(TdError::AlreadyExists(_)) => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
             Err(e) => Err(e),
         },
-        "GET" | "HEAD" => get(d, &headers, &path, method == Method::HEAD).await,
+        "GET" | "HEAD" => get(&s, &headers, &path, method == Method::HEAD).await,
         "PUT" => put(d, req, &headers, &path).await,
         "DELETE" => d.delete(&path).await.map(|_| StatusCode::NO_CONTENT.into_response()),
         "MOVE" | "COPY" => transfer(d, &headers, &prefix, &path, method.as_str() == "COPY").await,
@@ -170,7 +212,8 @@ fn mime_of(node: &Node) -> String {
     mime_guess::from_path(&node.path).first_or_octet_stream().to_string()
 }
 
-async fn get(d: &Arc<DriveRuntime>, headers: &HeaderMap, path: &str, head: bool) -> TdResult<Response> {
+async fn get(s: &Shared, headers: &HeaderMap, path: &str, head: bool) -> TdResult<Response> {
+    let d = &s.drive;
     let node = d
         .index
         .read()
@@ -203,10 +246,25 @@ async fn get(d: &Arc<DriveRuntime>, headers: &HeaderMap, path: &str, head: bool)
     let body = if head || from == to {
         Body::empty()
     } else {
+        // The first piece is read before answering. If it can't be read, the client gets a clear
+        // refusal: after an answer that only breaks off, rclone would ask again forever.
+        let mut data = match d.read(&node, from, to).await {
+            Ok(data) => data,
+            Err(e) => return s.patience.refuse(path, e),
+        };
+        let first = match data.next().await {
+            Some(Err(e @ (TdError::NotFound(_) | TdError::ChannelMissing(_)))) => {
+                tracing::warn!(drive = %d.id, "Reading failed: {e}");
+                return Ok(StatusCode::GONE.into_response());
+            }
+            Some(Err(e)) => return s.patience.refuse(path, e),
+            first => stream::iter(first),
+        };
+        s.patience.worked(path);
         let id = d.id.clone();
         // An error inside the stream aborts the connection, so the client sees a failed read
         // instead of a truncated file.
-        Body::from_stream(d.read(&node, from, to).await?.inspect(move |r| {
+        Body::from_stream(first.chain(data).inspect(move |r| {
             if let Err(e) = r {
                 tracing::warn!(drive = %id, "Reading failed: {e}");
             }

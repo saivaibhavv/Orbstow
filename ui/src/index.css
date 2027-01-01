@@ -101,6 +101,13 @@
     /* An app, not a document: only fields and paths can be selected. */
     user-select: none;
     cursor: default;
+    /* Long names break instead of leaving the window. */
+    overflow-wrap: break-word;
+  }
+
+  dialog :is(h2, p) {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   input,

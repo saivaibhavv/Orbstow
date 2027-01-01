@@ -1,4 +1,4 @@
-import { ArrowUpDown, FolderOpen, HardDrive, MessagesSquare, Settings2 } from "lucide-react";
+import { ArrowUpDown, FolderOpen, HardDrive, Link2, MessagesSquare, Settings2 } from "lucide-react";
 import { useEffect, useRef, type ReactNode } from "react";
 import { cn, focusRing } from "@/knowns/lib/utils";
 import { BottomNav, BottomNavItem } from "@/knowns/ui/bottom-nav";
@@ -8,11 +8,13 @@ import { useSnap } from "@/lib/store";
 import { Logo } from "./logo";
 import { QuickActions } from "./quick-actions";
 import { UpdateNotice } from "./update-notice";
+import { UploadPanel } from "./upload-panel";
 
 const NAV: { id: Page; label: string; icon: ReactNode }[] = [
   { id: "drives", label: "Drives", icon: <HardDrive /> },
   { id: "files", label: "Files", icon: <FolderOpen /> },
   { id: "activity", label: "Activity", icon: <ArrowUpDown /> },
+  { id: "shared", label: "Shared", icon: <Link2 /> },
   { id: "chats", label: "Chats", icon: <MessagesSquare /> },
   { id: "settings", label: "Settings", icon: <Settings2 /> },
 ];
@@ -87,14 +89,15 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
       </aside>
 
-      <main ref={main} className="min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
-        <div className="mx-auto max-w-[1040px] px-4 pt-5 pb-28 sm:px-7 md:pt-7">
+      <main ref={main} className="min-w-0 flex-1 scroll-pt-4 scroll-pb-[calc(96px+var(--upload-panel,0px))] overflow-y-auto [scrollbar-gutter:stable]">
+        <div className="mx-auto max-w-[1040px] px-4 pt-5 pb-[calc(112px+var(--upload-panel,0px))] sm:px-7 md:pt-7">
           <UpdateNotice />
           {children}
         </div>
       </main>
 
       {(page === "drives" || page === "files") && <QuickActions />}
+      <UploadPanel />
       <BottomNav label="Pages" mobileOnly>
         {NAV.map((n) => (
           <BottomNavItem

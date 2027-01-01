@@ -4,7 +4,7 @@
 //! Each snapshot names the snapshot it was based on, which gives the merge a correct common
 //! ancestor even when two PCs saved at the same moment.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -15,19 +15,26 @@ use crate::crypto::CryptoMetadata;
 use crate::drive::DriveRuntime;
 use crate::drives::{QueueItem, QueueItemStatus};
 use crate::error::{TdError, TdResult};
-use crate::index::{merge_indices, ChannelEntry, ChatRef, Conflict, FilePart, IndexData, IndexMeta, Node, Removed};
+use crate::index::{
+    merge_indices, same_data, same_parts, ChannelEntry, ChatRef, Conflict, FilePart, IndexData, IndexMeta, Node,
+    Removed,
+};
 use crate::storage::RemoteMediaItem;
 use crate::util::{base_of, join_path, key_of, now_ms, parent_of, safe_windows_name, TRASH_ROOT};
 
 const PREFIX: &str = "td|index|v2|";
 /// Older snapshots are kept as merge ancestors and as a safety net.
 const KEEP_SNAPSHOTS: usize = 10;
+/// One snapshot per day stays this long, to go back after a mistake nobody noticed.
+const KEEP_DAILY: usize = 30;
+const KEEP_HISTORY: usize = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotInfo {
     msg_id: i32,
     size: u64,
     base: i32,
+    at_ms: i64,
     device: String,
     crypto: Option<CryptoMetadata>,
 }
@@ -49,6 +56,7 @@ impl SnapshotInfo {
             msg_id: item.msg_id,
             size: item.size,
             base: fields.get("base")?.parse().ok()?,
+            at_ms: fields.get("ts").and_then(|t| t.parse().ok()).unwrap_or(0),
             device: fields.get("dev")?.to_string(),
             crypto: fields
                 .get("key")
@@ -56,6 +64,17 @@ impl SnapshotInfo {
                 .and_then(|j| serde_json::from_slice(&j).ok()),
         })
     }
+}
+
+/// A snapshot and those it was based on, as far as they still exist.
+fn chain(snapshots: &[SnapshotInfo], from: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut id = from;
+    while id > 0 && !out.contains(&id) {
+        out.push(id);
+        id = snapshots.iter().find(|s| s.msg_id == id).map_or(0, |s| s.base);
+    }
+    out
 }
 
 fn pack(d: &IndexData) -> TdResult<Vec<u8>> {
@@ -79,6 +98,7 @@ fn empty_index() -> IndexData {
         nodes: Vec::new(),
         meta: IndexMeta::default(),
         discarded: Vec::new(),
+        history: Vec::new(),
     }
 }
 
@@ -99,8 +119,18 @@ impl DriveRuntime {
         d
     }
 
-    fn base_file(&self) -> std::path::PathBuf {
-        self.dir.join("base.json.gz")
+    /// The name tells which snapshot it is. After a crash or a rollback the database may point to
+    /// another one, and a wrong ancestor would make new files look deleted.
+    fn base_file(&self, msg_id: i32) -> std::path::PathBuf {
+        self.dir.join(format!("base-{msg_id}.json.gz"))
+    }
+
+    fn load_base(&self) -> Option<IndexData> {
+        let file = self.base_file(self.base_msg());
+        // Written by version 0.3 or older.
+        let old = self.dir.join("base.json.gz");
+        let raw = std::fs::read(file).or_else(|_| std::fs::read(old)).ok()?;
+        unpack(&raw).ok()
     }
 
     fn base_msg(&self) -> i32 {
@@ -108,9 +138,29 @@ impl DriveRuntime {
     }
 
     fn save_base(&self, msg_id: i32, rev: u64, data: &IndexData) -> TdResult<()> {
-        crate::util::write_atomic_bytes(&self.base_file(), &pack(data)?)?;
+        let file = self.base_file(msg_id);
+        crate::util::write_atomic_bytes(&file, &pack(data)?)?;
         self.db.set("base_msg", &msg_id.to_string())?;
-        self.db.set("backed_up_rev", &rev.to_string())
+        self.db.set("backed_up_rev", &rev.to_string())?;
+        for e in std::fs::read_dir(&self.dir)?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("base") && name.ends_with(".json.gz") && e.path() != file {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        Ok(())
+    }
+
+    /// Ids of all snapshots whose content this PC has taken in.
+    fn history(&self, snapshots: &[SnapshotInfo]) -> BTreeSet<i32> {
+        let mut h: BTreeSet<i32> = self.db.get_json("history").unwrap_or_default();
+        h.extend(chain(snapshots, self.base_msg()));
+        h
+    }
+
+    fn save_history(&self, h: BTreeSet<i32>) -> TdResult<()> {
+        let last: Vec<i32> = h.into_iter().rev().take(KEEP_HISTORY).collect();
+        self.db.set_json("history", &last)
     }
 
     pub fn last_backup_ms(&self) -> Option<i64> {
@@ -131,6 +181,8 @@ impl DriveRuntime {
             chat: Some(home.clone()),
             owned: true,
             encrypted: false,
+            copy: None,
+            sum: None,
         };
         let raw = self.storage.read_part_range(&part, 0, s.size).await?;
         if s.crypto.is_none() {
@@ -164,26 +216,49 @@ impl DriveRuntime {
             .collect();
         snapshots.sort_by_key(|s| s.msg_id);
 
+        if let Some(at) = snapshots.iter().filter(|s| s.device != device).map(|s| s.at_ms).max() {
+            self.saw_other_pc(at)?;
+        }
         let base_msg = self.base_msg();
-        let newest = snapshots
-            .last()
-            .filter(|s| s.msg_id > base_msg && s.device != device)
-            .cloned();
+        // Everything not taken in yet, newest first. This includes our own snapshots if this PC was
+        // set back to an older state, and one that another PC posted at the same moment as we did.
+        let (oldest, known) = match self.db.get("history") {
+            Some(_) => {
+                let h = self.history(&snapshots);
+                (h.first().copied().unwrap_or(0), h)
+            }
+            None => (base_msg, BTreeSet::new()), // written by version 0.3 or older
+        };
+        let new: Vec<&SnapshotInfo> = snapshots
+            .iter()
+            .rev()
+            .filter(|s| s.msg_id > oldest && !known.contains(&s.msg_id))
+            .collect();
+        let latest: Vec<SnapshotInfo> = new
+            .iter()
+            .filter(|s| !new.iter().any(|later| later.base == s.msg_id))
+            .map(|s| (*s).clone())
+            .collect();
         let mut parent = base_msg;
-        if let Some(remote) = newest {
+        for remote in latest {
             let theirs = self.download_snapshot(&home, &remote).await?;
-            let ancestor = if remote.base == base_msg && base_msg != 0 {
-                std::fs::read(self.base_file()).ok().and_then(|r| unpack(&r).ok())
-            } else {
-                // The other PC did not see our last snapshot; go back to the one it started from.
-                match snapshots.iter().find(|s| s.msg_id == remote.base) {
-                    Some(s) => Some(self.download_snapshot(&home, s).await?),
-                    None => None,
+            let (base_msg, ours) = (self.base_msg(), self.history(&snapshots));
+            if ours.contains(&remote.msg_id) && self.db.get("history").is_some() {
+                continue; // the one before had it
+            }
+            let mut known: BTreeSet<i32> = theirs.history.iter().copied().collect();
+            known.extend(chain(&snapshots, remote.base));
+            let mut ancestor = self.load_base().filter(|_| base_msg != 0 && known.contains(&base_msg));
+            if ancestor.is_none() {
+                // The other PC did not see our last snapshot; go back to the last one both know.
+                let both = |s: &&SnapshotInfo| ours.contains(&s.msg_id) && known.contains(&s.msg_id);
+                if let Some(s) = snapshots.iter().rev().find(both) {
+                    ancestor = Some(self.download_snapshot(&home, s).await?);
                 }
-            };
+            }
             // Without a common ancestor nothing counts as deleted: both sides are kept.
             let ancestor = ancestor.unwrap_or_else(empty_index);
-            outcome.conflicts = self.merge_remote(&ancestor, &theirs).await?;
+            outcome.conflicts += self.merge_remote(&ancestor, &theirs).await?;
             outcome.merged = true;
             parent = remote.msg_id;
             let rev = if self.export_matches(&theirs).await {
@@ -192,17 +267,28 @@ impl DriveRuntime {
                 0
             };
             self.save_base(remote.msg_id, rev, &theirs)?;
+            known.extend(ours);
+            known.insert(remote.msg_id);
+            self.save_history(known)?;
             self.folders_changed();
         }
 
-        // A snapshot must describe a consistent state, so wait until running uploads are done.
-        if self.needs_backup().await && !self.has_pending_uploads() {
+        // Files that are still uploading appear as they were before, so others do not miss them.
+        let prior = if self.has_pending_uploads() {
+            self.load_base()
+        } else {
+            None
+        };
+        let complete = !self.has_pending_uploads() || prior.is_some() || self.base_msg() == 0;
+        if self.needs_backup().await && complete {
             let crypto = self.index.read().await.meta().crypto.clone();
             let (mut data, rev) = {
                 let idx = self.index.read().await;
-                (idx.export(None), idx.rev())
+                (idx.export(prior.as_ref()), idx.rev())
             };
             data.discarded = self.db.all_garbage()?;
+            let mut history = self.history(&snapshots);
+            data.history = history.iter().copied().collect();
             let mut raw = pack(&data)?;
             let sealed = crypto.filter(|_| self.key().is_some());
             if let Some(key) = self.key().filter(|_| sealed.is_some()) {
@@ -214,6 +300,8 @@ impl DriveRuntime {
                 .upload_bytes(&home, "drive-index.bin", raw.into(), &caption)
                 .await?;
             self.save_base(msg, rev, &data)?;
+            history.insert(msg);
+            self.save_history(history)?;
             self.db.set("backup_ms", &now_ms().to_string())?;
             outcome.uploaded = true;
             self.prune_snapshots(&home, &snapshots).await?;
@@ -229,20 +317,36 @@ impl DriveRuntime {
 
     async fn prune_snapshots(&self, home: &ChatRef, seen: &[SnapshotInfo]) -> TdResult<()> {
         let extra = (seen.len() + 1).saturating_sub(KEEP_SNAPSHOTS);
+        // The last one of each day, newest days first.
+        let day = |s: &SnapshotInfo| s.at_ms.div_euclid(86_400_000);
+        let mut days = BTreeSet::new();
+        let daily: HashSet<i32> = seen[..extra]
+            .iter()
+            .rev()
+            .filter(|s| day(s) != day(&seen[seen.len() - 1]) && days.len() < KEEP_DAILY && days.insert(day(s)))
+            .map(|s| s.msg_id)
+            .collect();
         let old: Vec<FilePart> = seen[..extra]
             .iter()
+            .filter(|s| !daily.contains(&s.msg_id))
             .map(|s| FilePart {
                 msg_id: s.msg_id,
                 size: s.size,
                 chat: Some(home.clone()),
                 owned: true,
                 encrypted: false,
+                copy: None,
+                sum: None,
             })
             .collect();
         if !old.is_empty() {
             self.storage.delete_parts(&old).await?;
         }
-        if let Some(first) = seen.get(extra) {
+        let first = seen
+            .iter()
+            .enumerate()
+            .find(|(i, s)| *i >= extra || daily.contains(&s.msg_id));
+        if let Some((_, first)) = first {
             self.db.set("oldest_snapshot", &first.msg_id.to_string())?;
         }
         Ok(())
@@ -253,7 +357,8 @@ impl DriveRuntime {
         ours.nodes.len() == theirs.nodes.len()
             && ours.meta.folders.len() == theirs.meta.folders.len()
             && ours.nodes.iter().zip(&theirs.nodes).all(|(a, b)| {
-                a.path == b.path && a.size == b.size && a.mtime == b.mtime && a.parts.len() == b.parts.len()
+                let copies = |n: &Node| n.parts.iter().filter(|p| p.copy.is_some()).count();
+                a.path == b.path && a.mtime == b.mtime && same_parts(a, b) && copies(a) == copies(b)
             })
     }
 
@@ -266,13 +371,19 @@ impl DriveRuntime {
         let pending: Vec<Node> = idx.iter().filter(|n| n.pending.is_some()).cloned().collect();
         idx.replace_all(merged);
         let base_nodes: BTreeMap<String, &Node> = base.nodes.iter().map(|n| (key_of(&n.path), n)).collect();
-        for p in pending {
-            idx.mkdirp(&parent_of(&p.path))?;
+        for mut p in pending {
+            // The other PC may have put a file where the folder was, or a folder where the file was.
+            if idx.mkdirp(&parent_of(&p.path)).is_err() {
+                p.path = idx.free_path(&join_path("/", &base_of(&p.path)));
+            }
+            if idx.get(&p.path).is_some_and(Node::is_dir) {
+                p.path = idx.free_path(&conflict_name(&p.path));
+            }
             if let Some(other) = idx.get(&p.path).cloned() {
                 let changed_there = base_nodes
                     .get(&key_of(&p.path))
-                    .is_none_or(|b| b.mtime != other.mtime || b.size != other.size);
-                if changed_there && !other.is_dir() {
+                    .is_none_or(|b| b.mtime != other.mtime || !same_parts(b, &other));
+                if changed_there {
                     let copy = idx.free_path(&conflict_name(&p.path));
                     idx.move_node(&other.path, &copy, false)?;
                     conflicts.push(Conflict {
@@ -287,6 +398,15 @@ impl DriveRuntime {
         }
         idx.flush()?;
         // The PC that deleted a file also deletes its messages; `reconcile` is our safety net.
+        // Only when both moved the same file to another channel, our message is left over here.
+        let twice: Vec<FilePart> = ours
+            .nodes
+            .iter()
+            .filter(|n| idx.get(&n.path).is_some_and(|m| !same_parts(n, m) && same_data(n, m)))
+            .flat_map(|n| n.parts.iter().cloned())
+            .filter(|p| !idx.is_part_referenced(&p.tag()))
+            .collect();
+        self.db.add_garbage(&twice, 0)?;
         drop(idx);
         let n = conflicts.len();
         if n > 0 {
@@ -375,6 +495,7 @@ impl DriveRuntime {
         &self,
         channels: &[ChatRef],
         home: Option<&ChatRef>,
+        safety: Option<&ChatRef>,
         passphrase: Option<&str>,
     ) -> TdResult<u64> {
         let mut data = None;
@@ -396,6 +517,11 @@ impl DriveRuntime {
                 }
                 let d = self.download_snapshot(home, newest).await?;
                 self.save_base(newest.msg_id, 0, &d)?;
+                if !d.history.is_empty() {
+                    let mut h: BTreeSet<i32> = d.history.iter().copied().collect();
+                    h.insert(newest.msg_id);
+                    self.save_history(h)?;
+                }
                 data = Some(d);
             }
         }
@@ -403,7 +529,7 @@ impl DriveRuntime {
         let mut data = data.unwrap_or_else(empty_index);
         // Use the chats as this account sees them.
         let fresh = |c: &mut ChatRef| {
-            if let Some(f) = channels.iter().chain(home).find(|f| f.key() == c.key()) {
+            if let Some(f) = channels.iter().chain(home).chain(safety).find(|f| f.key() == c.key()) {
                 c.access_hash = f.access_hash;
                 c.account = f.account.clone();
             }
@@ -413,6 +539,7 @@ impl DriveRuntime {
         }
         data.meta.folders.values_mut().for_each(|e| fresh(&mut e.chat));
         data.meta.home = home.cloned().or(data.meta.home);
+        data.meta.safety = safety.cloned().or(data.meta.safety);
 
         let known: HashSet<String> = data.meta.folders.values().map(|e| e.chat.key()).collect();
         for c in channels.iter().filter(|c| !known.contains(&c.key())) {
@@ -445,7 +572,13 @@ impl DriveRuntime {
         }
         // Pick up files added after the snapshot, or everything when there was none.
         let scan: Vec<ChatRef> = channels.iter().chain(home).cloned().collect();
-        let added = self.recover_from_captions(&scan, !from_snapshot, &discarded).await?;
+        let mut added = self.recover_from_captions(&scan, !from_snapshot, &discarded).await?;
+        if let Some(s) = safety.filter(|_| !from_snapshot) {
+            // Nothing says which copies belong to which file. Use them only for what is missing.
+            added += self
+                .recover_from_captions(std::slice::from_ref(s), false, &discarded)
+                .await?;
+        }
         self.touch();
         self.folders_changed();
         let files = self.index.read().await.stats().files;
@@ -475,6 +608,8 @@ impl DriveRuntime {
                     chat: Some(chat.clone()),
                     owned: true,
                     encrypted: c.encrypted,
+                    copy: None,
+                    sum: c.sum.clone(),
                 };
                 let group = match c.upload_id.rsplit_once('-') {
                     Some((job, _)) => job.to_string(),

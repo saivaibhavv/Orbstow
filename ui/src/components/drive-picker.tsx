@@ -13,7 +13,7 @@ export function DrivePicker() {
   const active = useActiveId();
   if (drives.length < 2) return null;
   return (
-    <Select aria-label="Drive" value={active} options={drives} onChange={(e) => void api.selectDrive(e.target.value).then(refresh)} />
+    <Select className="w-[200px] max-sm:w-full" aria-label="Drive" value={active} options={drives} onChange={(e) => void api.selectDrive(e.target.value).then(refresh)} />
   );
 }
 

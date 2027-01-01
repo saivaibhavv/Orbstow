@@ -6,9 +6,12 @@ import { Stepper } from "@/knowns/ui/stepper";
 import { useNav } from "@/lib/nav";
 import { useSnap } from "@/lib/store";
 import { Logo } from "./logo";
+import { CredentialsForm, ImportSetup } from "./setup-file";
+import { JoinPc } from "./pairing";
 import { SignIn } from "./sign-in";
 
 const STEPS = [
+  { id: "app", title: "Telegram app" },
   { id: "account", title: "Sign in" },
   { id: "windows", title: "Windows" },
   { id: "drive", title: "First drive" },
@@ -44,21 +47,43 @@ function Program({ name, does, ready }: { name: string; does: string; ready: boo
   );
 }
 
-/** The first start: sign in, connect Windows, first drive. Also shown when every account is signed out. */
+/** The first start: sign in, connect Windows, first drive. Also shown when every account is signed out,
+ * and after an update from version 0.3, which came with a shared key. */
 export function Onboarding({ onDone }: { onDone: () => void }) {
   const { newDrive, installTools, installing } = useNav();
+  const needsApp = useSnap((s) => s.needs_credentials);
+  const known = useSnap((s) => s.config.known_drives?.length ?? 0);
   const signedIn = useSnap((s) => s.signed_in);
   const returning = useSnap((s) => s.config.drives.length > 0);
   const tools = useSnap((s) => s.tools);
   const toolsReady = tools.rclone_available && tools.winfsp_installed;
   const [skipped, setSkipped] = useState(false);
-  const step = !signedIn ? 0 : !toolsReady && !skipped ? 1 : 2;
+  const step = needsApp ? 0 : !signedIn ? 1 : !toolsReady && !skipped ? 2 : 3;
 
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto flex min-h-full max-w-[460px] flex-col justify-center px-5 py-8">
         <Logo className="mx-auto mb-5 size-12" />
         {step === 0 && (
+          <Panel
+            title="Connect your own Telegram app"
+            text={
+              returning
+                ? "Orbstow now uses your own free key from Telegram. Your drives and files are still here. Enter the key once to connect them again."
+                : "Telegram gives everyone a free key for their own apps. Orbstow uses yours, so nobody else is between you and your files."
+            }
+          >
+            <CredentialsForm />
+            <div className="mt-5 grid gap-2 border-t pt-4 text-center">
+              <p className="text-[12.5px] text-muted-foreground">Already using Orbstow on another PC? Get a code or a setup file there in Settings, Accounts.</p>
+              <div className="grid gap-2 min-[420px]:grid-cols-2">
+                <JoinPc />
+                <ImportSetup>Open a setup file</ImportSetup>
+              </div>
+            </div>
+          </Panel>
+        )}
+        {step === 1 && (
           <Panel
             title={returning ? "Sign in again" : "Your Telegram, as a drive on this PC"}
             text={
@@ -77,7 +102,7 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
             </p>
           </Panel>
         )}
-        {step === 1 && (
+        {step === 2 && (
           <Panel title="Connect it with Windows" text="Two free programs give your drive its letter in Explorer. They come with Orbstow; Windows asks for your permission once.">
             <ul className="divide-y">
               <Program name="WinFsp" does="Lets Windows show the drive" ready={tools.winfsp_installed} />
@@ -93,8 +118,15 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
             </div>
           </Panel>
         )}
-        {step === 2 && (
-          <Panel title="Set up your first drive" text="Start with an empty drive, or bring back one you used before.">
+        {step === 3 && (
+          <Panel
+            title="Set up your first drive"
+            text={
+              known
+                ? "Bring back the drives from your other PC, or start with an empty one."
+                : "Start with an empty drive, or bring back one you used before."
+            }
+          >
             <div className="grid gap-2">
               <Button icon={<Plus />} onClick={() => newDrive()}>
                 Create a drive
@@ -108,7 +140,7 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
             </div>
           </Panel>
         )}
-        {!returning && <Stepper size="sm" className="mx-auto mt-7 w-full max-w-[340px]" steps={STEPS} current={step} />}
+        {!returning && <Stepper size="sm" className="mx-auto mt-7 w-full max-w-[420px]" steps={STEPS} current={step} />}
       </div>
     </div>
   );

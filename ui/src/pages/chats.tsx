@@ -52,7 +52,7 @@ function Chats({ id }: { id: string }) {
         description="Show the files of a chat on the drive. They stay in the chat and take up no space on this PC."
         actions={<DrivePicker />}
       />
-      <div className="grid gap-5">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-5">
         {synced.length > 0 && (
           <Card className="overflow-hidden">
             <h2 className="px-5 pt-4 pb-3 text-[14.5px] font-semibold tracking-tight">On this drive</h2>

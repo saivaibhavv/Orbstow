@@ -31,6 +31,8 @@ impl DriveRuntime {
                 chat: Some(chat.clone()),
                 owned: false,
                 encrypted: false,
+                copy: None,
+                sum: None,
             };
             if item.size == 0 || idx.is_part_referenced(&part.tag()) {
                 continue;

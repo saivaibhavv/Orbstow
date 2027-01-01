@@ -6,6 +6,7 @@ import { Field, Input } from "@/knowns/ui/input";
 import { OtpInput } from "@/knowns/ui/otp-input";
 import { PasswordField } from "@/knowns/ui/password-field";
 import { SegmentedControl } from "@/knowns/ui/segmented-control";
+import { Spinner } from "@/knowns/ui/spinner";
 import { Skeleton } from "@/knowns/ui/skeleton";
 import { api, messageOf } from "@/lib/api";
 import { refresh, useSnap } from "@/lib/store";
@@ -13,9 +14,12 @@ import { Beam } from "./effects";
 
 type Method = "qr" | "phone";
 
+let leaving: ReturnType<typeof setTimeout> | undefined;
+
 /** Both ways to sign in. The result arrives with the state, so there is no "done" callback. */
 export function SignIn() {
   const login = useSnap((s) => s.login);
+  const joining = useSnap((s) => s.joining);
   const [method, setMethod] = useState<Method>("qr");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -37,10 +41,15 @@ export function SignIn() {
     }
   };
 
-  // Shows a QR code when the form opens and ends the attempt when it closes.
+  // Shows a QR code when the form opens and ends the attempt when it closes. A new attempt ends the
+  // old one itself: a late cancel would hit the new one.
   useEffect(() => {
+    clearTimeout(leaving);
     if (method === "qr") void attempt(api.startQrLogin);
-    return () => void api.cancelLogin();
+    else void api.cancelLogin();
+    return () => {
+      leaving = setTimeout(() => void api.cancelLogin(), 100);
+    };
   }, [method]);
 
   const shown = error ?? login.error;
@@ -113,6 +122,21 @@ export function SignIn() {
           }}
         >
           Use another number
+        </Button>
+      </div>
+    );
+  }
+
+  if (joining) {
+    return (
+      <div className="grid justify-items-center gap-4 py-3 text-center">
+        <Spinner className="size-6" />
+        <p role="status" className="text-[13px] text-muted-foreground">
+          Your other PC lets this one in. Keep Orbstow open there.
+        </p>
+        {problem}
+        <Button variant="ghost" size="md" onClick={() => void attempt(api.stopJoining)}>
+          Sign in another way
         </Button>
       </div>
     );

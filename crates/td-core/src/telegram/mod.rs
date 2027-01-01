@@ -6,10 +6,12 @@
 //! * [`storage`]: the [`StorageBackend`](crate::storage::StorageBackend) that drives use.
 
 pub mod account;
+pub mod bot;
 pub mod session;
 pub mod storage;
 mod transfer;
 
 pub use account::{AccountClient, CodeOutcome, QrOutcome, UserInfo};
+pub use bot::Bot;
 pub use session::FileSession;
 pub use storage::{AccountPool, DriveStorage};
