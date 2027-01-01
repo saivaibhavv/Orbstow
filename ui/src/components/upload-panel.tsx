@@ -24,6 +24,9 @@ function State({ item: q, paused }: { item: QueueItem; paused: boolean }) {
   return <span className="text-[12px] text-muted-foreground">{paused ? "Paused" : "Waiting"}</span>;
 }
 
+/** There the open panel would cover the page. */
+const small = () => innerWidth < 768 || innerHeight < 560;
+
 /** Uploads at a glance on every page, like a small window in the corner. */
 export function UploadPanel() {
   const { page, go } = useNav();
@@ -33,8 +36,14 @@ export function UploadPanel() {
   const bps = useSnap((s) => s.telemetry.upload_bps);
   const finished = useSnap((s) => s.telemetry.completed.filter((t) => t.kind === "upload").map((t) => t.finished_at_ms));
   const { run } = useAction();
-  const [folded, setFolded] = useState(() => innerWidth < 768);
+  const [folded, setFolded] = useState(small);
+  const root = useRef<HTMLElement>(null);
   const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    const fit = () => small() && setFolded(true);
+    addEventListener("resize", fit);
+    return () => removeEventListener("resize", fit);
+  }, []);
   const busy = queue.length > 0 || adding !== null;
   // When this round of uploads began, to count what is done. Null while the panel is not shown.
   const [since, setSince] = useState<number | null>(null);
@@ -59,7 +68,13 @@ export function UploadPanel() {
 
   const shown = since !== null && seen.current && !hidden && page !== "activity" && (busy || done > 0);
   useEffect(() => {
-    document.documentElement.style.setProperty("--upload-panel", shown ? "60px" : "0px");
+    // The page and the round button keep clear of the panel, however high it is at the moment.
+    const say = (px: number) => document.documentElement.style.setProperty("--upload-panel", `${px}px`);
+    const el = root.current;
+    if (!shown || !el) return say(0);
+    const o = new ResizeObserver(() => say(el.offsetHeight + 4));
+    o.observe(el);
+    return () => o.disconnect();
   }, [shown]);
   useEffect(() => {
     if (busy || since === null) return;
@@ -86,8 +101,9 @@ export function UploadPanel() {
 
   return (
     <section
+      ref={root}
       aria-label="Uploads"
-      className="fixed right-4 bottom-[84px] z-30 w-[min(348px,calc(100vw-32px))] overflow-hidden rounded-2xl border bg-popover shadow-lg md:right-5 md:bottom-5"
+      className="fixed right-4 bottom-[84px] z-30 max-h-[calc(100dvh-100px)] w-[min(348px,calc(100vw-32px))] overflow-x-hidden overflow-y-auto rounded-2xl border bg-popover shadow-lg md:right-5 md:bottom-5"
     >
       <div className="flex items-center gap-1 py-2 pr-2 pl-4">
         <div className="min-w-0 flex-1" role="status">

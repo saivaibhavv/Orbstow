@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit && tsc --noEmit -p page && tsc --noEmit -p names",
+    "fit": "node fit.mjs",
     "test": "vitest run && vitest run -c names/vitest.config.ts",
     "build": "vite build && wrangler deploy --dry-run --outdir ../target/share && node pack.mjs"
   },

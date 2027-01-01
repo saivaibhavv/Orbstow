@@ -26,6 +26,9 @@
 
 **Fixes**
 
+- The controls of a film are always in the window. Before, a film could be higher than the browser window, and its controls were visible only in full screen.
+- The page fits every window, from a large screen down to a phone on its side: films, music, pictures, documents, lists and dialogs. Subtitles stand above the controls, and details open beside a film instead of over it where there is room.
+- In the app, the list of uploads no longer covers the round button or the end of a page.
 - Drives that were connected when the app ended or was updated are connected again at the next start.
 - With two PCs on, a renamed file reaches its link within seconds. Before, it could take more than a minute.
 - Some links did not open after the bot of the sharing service had changed.

@@ -67,7 +67,7 @@ export function player(el: HTMLVideoElement | HTMLAudioElement, o: Options): Pla
   const notes = h("div", { class: "flash", "aria-hidden": "true" });
 
   const words = o.subtitles && film ? tool("captions", "Subtitles", () => captions(), { "aria-pressed": "false" }) : null;
-  const pip = film && document.pictureInPictureEnabled ? tool("pip", "Small window", () => void small()) : null;
+  const pip = film && document.pictureInPictureEnabled ? tool("pip", "Small window", () => void small(), { class: "tool small-window" }) : null;
   const full = film ? tool("full", "Full screen", () => void wide()) : null;
 
   const places_ = h("div", { class: "times" }, past, film ? " / " : null, whole);

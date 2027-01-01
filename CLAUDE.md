@@ -14,6 +14,7 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - A file of 4.6 GB in parts of the real size: `cargo test -p td-core --test large_files -- --ignored`
 - UI: in `ui/`, `npm run build` (type-checks too)
 - Service for links: in `share/`, `npm run check`, `npm test`, `npm run build` (packs it into `src-tauri/vendor/share.json.gz`).
+  After a build, `npm run fit` opens the page in Chrome at many window sizes and finds controls that are outside the window or covered.
   For the sandbox: `node dev.mjs` runs the service with Telegram in memory, then connect `http://127.0.0.1:8799` with the key `test-key`
   under Settings, Sharing. App and service each have their own memory, so names and changes cross over, but not the content of files.
 - Names for addresses: `npx wrangler deploy` in `share/names` with the token of Orbstow's own account. It is not part of the service of the users.
@@ -50,6 +51,8 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - Transfer blocks are 512 KiB because grammers panics on 1 MiB answers (`telegram/transfer.rs`).
 - Telegram limits a file to 2000 MiB, so parts are at most 1900 MiB.
 - `reconcile` drops files whose channel vanished only after a second check. One failed check is often the network.
+- In the page for links, a file gets exactly the window (`.stage` in `style.css`). Grid and flex tracks there need `minmax(0, 1fr)` or `min-height: 0`,
+  otherwise a large film pushes its controls out of the window. `npm run fit` checks this, and CI runs it.
 - `custom-protocol` is on by default and embeds `ui/dist`. Without it the window loads the Vite server.
 - Channels carry `#td-` tags and backups say `telegram-drive`, the app's old name. Changing either breaks existing drives.
 - The sharing service holds the list of links, not the PC. A link finds its file by content, so a new file with an old

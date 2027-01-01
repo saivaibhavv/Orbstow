@@ -354,7 +354,8 @@ for (const t of ["dragover", "drop"]) addEventListener(t, (e) => (e as DragEvent
 // ── The list of uploads ─────────────────────────────────────────────────────
 
 const sends = h("section", { class: "sends", "aria-label": "Uploads", hidden: true });
-let small = false;
+/** On a small window the whole list would cover the files. */
+let small = innerHeight < 520 || innerWidth < 560;
 const lines = new Map<number, { root: HTMLElement; paint: () => void }>();
 
 function lineFor(j: uploads.Job) {
