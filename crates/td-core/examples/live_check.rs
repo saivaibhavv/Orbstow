@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use grammers_client::tl;
 use serde_json::{json, Value};
 use td_core::config::AppConfig;
+use td_core::drive::DriveRuntime;
 use td_core::engine::{DriveEngine, DrivePatch, NewDrive};
 use td_core::index::{ChatRef, FilePart, Node};
 use td_core::sharing::{LinkSettings, NameState};
@@ -513,8 +514,8 @@ async fn sharing(e: &Arc<DriveEngine>, id: &str, dir: &str, big: &[u8], links: &
         }
     }
 
-    // A drive of the user stays as it is.
-    if !dir.starts_with("/Docs") {
+    // A drive of the user stays as it is. Only the test's own drive uses this folder itself.
+    if dir != "/Docs" {
         return Ok(());
     }
 
@@ -622,10 +623,17 @@ impl Browser {
     }
 }
 
-/// How many bots are in the channels of the test drive.
+/// In how many of these channels the bot of the service is.
 async fn bots_in(e: &DriveEngine, rooms: &[ChatRef]) -> Result<usize> {
     let account = e.config().accounts[0].id.clone();
     let client = e.accounts().get(&account).context("signed out")?;
+    use std::env::var;
+    let (url, key) = (var("ORBSTOW_SHARE_URL")?, var("ORBSTOW_SHARE_KEY")?);
+    let state = td_core::sharing::http_client()?
+        .get(format!("{url}/api/state"))
+        .bearer_auth(key);
+    let state: Value = serde_json::from_slice(&state.send().await?.error_for_status()?.bytes().await?)?;
+    let ours = state["bot"].as_str().context("the service has no bot")?.to_string();
     let mut n = 0;
     for c in rooms {
         let channel = tl::types::InputChannel {
@@ -636,14 +644,25 @@ async fn bots_in(e: &DriveEngine, rooms: &[ChatRef]) -> Result<usize> {
             channel: channel.into(),
             filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsBots,
             offset: 0,
-            limit: 10,
+            limit: 50,
             hash: 0,
         };
         if let tl::enums::channels::ChannelParticipants::Participants(p) = client.raw().invoke(&req).await? {
-            n += p.participants.len();
+            let is_ours = |u: &tl::enums::User| match u {
+                tl::enums::User::User(u) => u.username.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(&ours)),
+                _ => false,
+            };
+            n += usize::from(p.users.iter().any(is_ours));
         }
     }
     Ok(n)
+}
+
+async fn rooms_of(rt: &DriveRuntime) -> Vec<ChatRef> {
+    let idx = rt.index.read().await;
+    let m = idx.meta();
+    let all = m.home.iter().chain(m.folders.values().map(|f| &f.chat));
+    all.cloned().collect()
 }
 
 /// This run has turned the page on, and not the user.
@@ -693,15 +712,7 @@ async fn named(e: &Arc<DriveEngine>, url: &str) -> Result<String> {
 async fn web_page(e: &Arc<DriveEngine>, id: &str, url: &str, dir: &str) -> Result<()> {
     let rt = e.runtime(Some(id)).await?;
     let tag = rt.profile().marker_tag;
-    let rooms: Vec<ChatRef> = {
-        let idx = rt.index.read().await;
-        let m = idx.meta();
-        m.home
-            .iter()
-            .chain(m.folders.values().map(|f| &f.chat))
-            .cloned()
-            .collect()
-    };
+    let rooms = rooms_of(&rt).await;
     save(e, id, &format!("{dir}/for the page.bin"), noise(5 * MIB + 3)).await?;
     let password = uuid::Uuid::new_v4().to_string();
     let t = Instant::now();
@@ -1052,21 +1063,20 @@ async fn on_drive(e: &Arc<DriveEngine>, from: &Path, label: &str) -> Result<()> 
     };
     println!("in a folder with a channel   {}", top.is_some());
     let top = top.unwrap_or_default();
-    // What a run left that was broken off.
-    let old: Vec<String> = {
-        let idx = rt.index.read().await;
-        let ours = |n: &Node| {
-            let number = n.name().strip_prefix("Orbstow test ").map(str::to_string);
-            n.is_dir() && number.is_some_and(|r| r.parse::<u32>().is_ok())
-        };
-        let all = idx.list(if top.is_empty() { "/" } else { &top });
-        all.into_iter().filter(ours).map(|n| n.path).collect()
-    };
-    for p in old {
-        println!("removing what an earlier run left");
-        remove_for_good(e, &d.id, &p).await?;
+    // What a run left that was broken off. Only folders that such a run has noted are its own.
+    let notes = std::env::temp_dir().join("orbstow-live-check.txt");
+    let noted = fs::read_to_string(&notes).unwrap_or_default();
+    for p in noted
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("{}\t", real.marker_tag)))
+    {
+        if rt.index.read().await.get(p).is_some() {
+            println!("removing what an earlier run left");
+            remove_for_good(e, &d.id, p).await?;
+        }
     }
-    let dir = format!("{top}/Orbstow test {}", std::process::id());
+    let dir = format!("{top}/Orbstow test {}", uuid::Uuid::new_v4().simple());
+    fs::write(&notes, format!("{}\t{dir}\n", real.marker_tag))?;
     let before = others(e, &d.id, &dir).await?;
     println!("files and folders there      {}", before.len());
     let r = on_drive_in(e, &d.id, &dir, &url, &key).await;
@@ -1077,9 +1087,17 @@ async fn on_drive(e: &Arc<DriveEngine>, from: &Path, label: &str) -> Result<()> 
     if OUR_PAGE.load(Relaxed) && e.sharing_status().web == Some(true) {
         e.turn_web_off().await?;
         // The bot leaves the channels, which only this engine knows to do.
-        tokio::time::sleep(Duration::from_secs(40)).await;
+        let (t, rooms) = (Instant::now(), rooms_of(&rt).await);
+        while bots_in(e, &rooms).await? > 0 {
+            if t.elapsed() > Duration::from_secs(180) {
+                println!("NOTE: the bot is still in some channels of the drive");
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
     remove_for_good(e, &d.id, &dir).await?;
+    fs::remove_file(&notes)?;
     rt.sync_index().await?;
     let after = others(e, &d.id, &dir).await?;
     let lost = before.iter().filter(|x| !after.contains(x)).count();

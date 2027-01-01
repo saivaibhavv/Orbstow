@@ -29,8 +29,6 @@ const ADMITTED: &str = "web_bot";
 /// In place of the revision: the page knows nothing of what is in the drive.
 const ENCRYPTED: u64 = u64::MAX;
 const TRASH_KEY: &str = "/.trash";
-/// The file system and the page round times differently, and an upload may get another second.
-const SAME_TIME_MS: i64 = 60_000;
 
 #[derive(Default)]
 pub(super) struct WebPage {
@@ -44,6 +42,8 @@ pub(super) struct WebPage {
     /// One round at a time.
     round: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
+    /// The page is off, but not all changes made on it are in the drives.
+    closing: AtomicBool,
     /// The service has to be asked, because something has happened there.
     due: AtomicBool,
     /// Somebody uses the page.
@@ -88,6 +88,12 @@ struct Poll {
     /// There are changes, maybe for another PC. If that one does not do it, this one has to.
     #[serde(default)]
     waiting: bool,
+    /// The page is off, and the service keeps only the changes that are not in the drives yet.
+    #[serde(default)]
+    closing: bool,
+    /// The bot that the service has now. The channels in `rooms` are open for this one.
+    #[serde(default)]
+    bot: Option<String>,
     drives: HashMap<String, Remote>,
 }
 
@@ -101,8 +107,11 @@ struct Remote {
     ops: Vec<(u64, Op)>,
 }
 
-/// Size and time of the file that the user saw.
-type Seen = Option<(u64, i64)>;
+/// The file that the user saw: size, time and first message. An upload may be stored with another
+/// time, and a file can move to another channel, but never both at once.
+#[derive(Debug, Clone, Deserialize)]
+struct Shown(u64, i64, #[serde(default)] Option<String>);
+type Seen = Option<Shown>;
 
 /// A change made on the page, see `share/src/tree.ts`.
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +140,7 @@ enum Op {
     Delete {
         path: String,
         is: Seen,
+        at: i64,
     },
     Restore {
         path: String,
@@ -255,7 +265,14 @@ fn folders_of(idx: &IndexStore, open: &HashSet<String>) -> BTreeMap<String, Vec<
 }
 fn fits(n: Option<&Node>, seen: &Seen) -> bool {
     match (n, seen) {
-        (Some(n), Some((size, mtime))) => !n.is_dir() && n.size == *size && (n.mtime - mtime).abs() <= SAME_TIME_MS,
+        (Some(n), Some(Shown(size, mtime, mark))) => {
+            let first = || {
+                let p = n.parts.first()?;
+                Some(format!("{}:{}", p.chat.as_ref()?.id, p.msg_id))
+            };
+            // Another version of the same size has another time, see `distinct_mtime`.
+            !n.is_dir() && n.size == *size && (n.mtime == *mtime || mark.is_some() && *mark == first())
+        }
         (Some(n), None) => n.is_dir(),
         (None, _) => false,
     }
@@ -272,7 +289,7 @@ impl DriveRuntime {
 
     /// Does what the user did on the page. A change that is already done is fine, because a PC may
     /// have been switched off before it could say so.
-    async fn carry_out(&self, op: &Op) -> TdResult<()> {
+    async fn carry_out(&self, id: u64, op: &Op) -> TdResult<()> {
         match op {
             Op::Mkdir { path } => {
                 Self::check_writable(path)?;
@@ -292,30 +309,31 @@ impl DriveRuntime {
                 parts,
                 replace,
             } => self.adopt(path, *size, *mtime, parts, *replace).await,
-            Op::Move { from, to, is } => self.relocate_for_page(from, to, is, false).await,
-            Op::Copy { from, to, is } => self.relocate_for_page(from, to, is, true).await,
-            Op::Delete { path, is } => {
+            Op::Move { from, to, is } => self.relocate_for_page(id, from, to, is, false).await,
+            Op::Copy { from, to, is } => self.relocate_for_page(id, from, to, is, true).await,
+            Op::Delete { path, is, at } => {
                 Self::check_writable(path)?;
                 if self.index.read().await.get(path).is_none() {
                     return Ok(());
                 }
-                match self.delete_if(path, |idx| fits(idx.get(path), is)).await? {
+                // With the time of the page, which tells this deletion from others.
+                match self.delete_at(path, *at, |idx| fits(idx.get(path), is)).await? {
                     true => Ok(()),
                     false => Err(changed_meanwhile()),
                 }
             }
             Op::Restore { path, was } => {
-                let from = was.as_ref().map(|w| key_of(&w.0));
                 let item = {
                     let idx = self.index.read().await;
-                    let ours = |n: &Node| match &from {
-                        Some(f) => n.trashed_from.as_ref().is_some_and(|t| key_of(t) == *f),
-                        None => true,
+                    // It may have another name in the Trash here, but it is the same deletion.
+                    let ours = |n: &Node| match was {
+                        Some((from, at)) => {
+                            n.trashed_at.unwrap_or(n.mtime) == *at
+                                && n.trashed_from.as_ref().is_some_and(|t| key_of(t) == key_of(from))
+                        }
+                        None => key_of(&n.path) == key_of(path),
                     };
-                    let mut all = idx.list(TRASH_ROOT);
-                    all.retain(|n| !n.replaced && ours(n));
-                    let named = all.iter().find(|n| key_of(&n.path) == key_of(path)).cloned();
-                    match named.or_else(|| all.into_iter().max_by_key(|n| n.trashed_at)) {
+                    match idx.list(TRASH_ROOT).into_iter().find(|n| !n.replaced && ours(n)) {
                         Some(n) => n.path,
                         None if was.as_ref().is_some_and(|w| idx.get(&w.0).is_some()) => return Ok(()),
                         None => return Err(TdError::NotFound(norm_path(path))),
@@ -326,7 +344,7 @@ impl DriveRuntime {
         }
     }
 
-    async fn relocate_for_page(&self, from: &str, to: &str, is: &Seen, copy: bool) -> TdResult<()> {
+    async fn relocate_for_page(&self, id: u64, from: &str, to: &str, is: &Seen, copy: bool) -> TdResult<()> {
         Self::check_writable(from)?;
         Self::check_writable(to)?;
         let target = {
@@ -357,9 +375,15 @@ impl DriveRuntime {
                 target
             }
         };
-        let done = self
-            .move_or_copy_if(from, &target, false, copy, |idx| fits(idx.get(from), is))
-            .await?;
+        // Saved together, because a second try could not tell that a folder was already copied.
+        let note = |idx: &mut IndexStore| {
+            let ok = fits(idx.get(from), is);
+            if ok {
+                idx.update_meta(|m| m.web_op = id);
+            }
+            ok
+        };
+        let done = self.move_or_copy_if(from, &target, false, copy, note).await?;
         done.map(drop).ok_or_else(changed_meanwhile)
     }
 
@@ -455,14 +479,17 @@ impl DriveEngine {
         Ok(())
     }
 
-    /// Turns the page off. Changes that were made on it are carried out first.
+    /// Turns the page off at once. Changes that were made on it before are still carried out.
     pub async fn turn_web_off(&self) -> TdResult<()> {
         let access = self.web_service()?;
-        self.follow_web().await?;
         self.sharing.call(&access, Method::DELETE, "web", None).await?;
         self.sharing.web.set_on(Some(false));
         self.sharing.web.sent.lock().unwrap().clear();
+        self.sharing.web.closing.store(true, Relaxed);
         self.sharing.web.ask();
+        if let Err(e) = self.follow_web().await {
+            tracing::info!("The last changes of the web page have to wait: {e}");
+        }
         Ok(())
     }
 
@@ -522,6 +549,7 @@ impl DriveEngine {
         let drives = self.runtimes().await;
         // Another PC may have turned it on or off.
         let called = self.sharing.web.due.swap(false, Relaxed) && self.sharing.live.hears_page();
+        let called = called || self.sharing.web.closing.load(Relaxed);
         if self.sharing.web.on() != Some(true) && !called {
             if self.sharing.web.on() == Some(false) {
                 self.dismiss_bot(&drives).await;
@@ -535,13 +563,29 @@ impl DriveEngine {
         let raw = self.sharing.call(&access, Method::POST, "web/poll", Some(body)).await?;
         let mut poll: Poll = serde_json::from_slice(&raw)?;
         *self.sharing.web.asked.lock().unwrap() = (now_ms(), all);
+        self.sharing.web.set_on(Some(poll.on));
+        self.sharing.web.closing.store(poll.closing, Relaxed);
+        if poll.waiting {
+            self.sharing.web.due.store(true, Relaxed);
+        }
         if !poll.on {
-            self.sharing.web.set_on(Some(false));
+            for (rt, tag) in drives.iter().zip(tags) {
+                let ops = poll.drives.remove(&tag).map(|r| r.ops).unwrap_or_default();
+                if !ops.is_empty() {
+                    rt.log_failure(
+                        "The last changes of the web page",
+                        self.finish_web(&access, rt, &tag, &ops).await,
+                    );
+                }
+            }
             self.dismiss_bot(&drives).await;
             return Ok(false);
         }
-        self.sharing.web.set_on(Some(true));
-        self.sharing.web.due.store(poll.waiting, Relaxed);
+        if poll.bot.is_some() && poll.bot != self.sharing.bot_name() {
+            // Another PC has changed the bot.
+            let state = self.read_state(&access).await?;
+            self.take_list(state);
+        }
         self.sharing.web.active.store(poll.active, Relaxed);
         for (rt, tag) in drives.iter().zip(tags) {
             let remote = poll.drives.remove(&tag);
@@ -550,6 +594,22 @@ impl DriveEngine {
             }
         }
         Ok(poll.active)
+    }
+
+    /// What was done on the page before it was turned off.
+    async fn finish_web(&self, access: &Access, rt: &DriveRuntime, tag: &str, ops: &[(u64, Op)]) -> TdResult<()> {
+        rt.sync_index().await?;
+        self.carry_out_all(rt, tag, ops).await?;
+        let o = rt.sync_index().await?;
+        if !o.uploaded && rt.needs_backup().await {
+            return Ok(()); // The service asks again, and nothing is done twice.
+        }
+        for (_, why) in self.sharing.web.failed.lock().unwrap().remove(tag).unwrap_or_default() {
+            tracing::info!("A change from the web page did not work: {why}");
+        }
+        let body = serde_json::to_vec(&json!({ "drive": tag, "op": rt.web_op().await }))?;
+        self.sharing.call(access, Method::PUT, "web/done", Some(body)).await?;
+        Ok(())
     }
 
     /// Whether the service may have something new, or this PC has something that the service does not know.
@@ -748,13 +808,17 @@ impl DriveEngine {
     async fn carry_out_all(&self, rt: &DriveRuntime, tag: &str, ops: &[(u64, Op)]) -> TdResult<()> {
         let mut did = false;
         for (id, op) in ops {
-            if *id <= rt.web_op().await {
+            let before = rt.web_op().await;
+            if *id <= before {
                 continue;
             }
-            match rt.carry_out(op).await {
+            match rt.carry_out(*id, op).await {
                 Ok(()) => did = true,
                 // This PC has a problem, not the change.
-                Err(e @ (TdError::Io(_) | TdError::Storage(_) | TdError::DiskFull)) => return Err(e),
+                Err(e @ (TdError::Io(_) | TdError::Storage(_) | TdError::DiskFull)) => {
+                    rt.index.write().await.update_meta(|m| m.web_op = before);
+                    return Err(e);
+                }
                 Err(e) => {
                     let mut all = self.sharing.web.failed.lock().unwrap();
                     all.entry(tag.into()).or_default().push((*id, op.failed(&e)));

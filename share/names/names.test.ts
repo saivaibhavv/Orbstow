@@ -11,17 +11,22 @@ const BERT = { target: "orbstow-share.bert-account.workers.dev", front: "b".repe
 let seen: { method: string; url: string; headers: Headers }[] = [];
 let away = new Set<string>();
 let broken = false;
+/** A kind of request that Cloudflare does not carry out, or "throws". */
+let stuck = "";
 beforeEach(async () => {
-  await inBook((b) => b.sql.exec("DELETE FROM names"));
+  await inBook((b) => b.sql.exec("DELETE FROM names; DELETE FROM doors"));
   seen = [];
   away = new Set();
   broken = false;
+  stuck = "";
   vi.stubGlobal("fetch", async (to: string, init: RequestInit = {}) => {
     const url = new URL(to);
     const headers = new Headers(init.headers);
     seen.push({ method: init.method ?? "GET", url: to, headers });
     if (url.host === "api.cloudflare.com") {
       expect(headers.get("authorization")).toBe("Bearer test-token");
+      if (stuck === "throws") throw new Error("no connection");
+      if (stuck === init.method) return Response.json({}, { status: 500 });
       return Response.json({}, { status: broken ? 500 : 200 });
     }
     if (away.has(url.host)) return new Response(null, { status: 404 });
@@ -129,7 +134,44 @@ it("frees names of services that stay away", async () => {
   await night();
   expect(await ask("GET", "anna")).toMatchObject({ target: ANNA.target });
   await inBook((b) => b.sql.exec("UPDATE names SET away = away - ? WHERE away IS NOT NULL", AWAY + 1));
-  expect(await inBook((b) => [b.checked("anna", false), b.checked("bert", true)])).toEqual([true, false]);
+  seen = [];
+  await night();
+  expect(doors()).toEqual(["DELETE anna?force=true"]);
+  expect((await SELF.fetch(at("bert"))).status).toBe(200);
+  expect(await inBook((b) => [b.find("anna"), b.find("bert")?.target])).toEqual([null, BERT.target]);
+});
+
+it("ends the old name at once, also when Cloudflare does not remove its Worker yet", async () => {
+  await ask("PUT", "anna", ANNA);
+  stuck = "DELETE";
+  expect(await ask("PUT", "anna-b", ANNA)).toMatchObject({ status: 200 });
+  expect(await inBook((b) => b.find("anna"))).toBeNull();
+  stuck = "";
+  seen = [];
+  await inBook((b) => b.tidy());
+  expect(doors()).toEqual(["DELETE anna?force=true"]);
+  await inBook((b) => b.tidy());
+  expect(doors()).toHaveLength(1);
+});
+
+it("takes back a Worker that was made only in part", async () => {
+  for (const how of ["POST", "throws"]) {
+    stuck = how;
+    expect(await ask("PUT", "anna", ANNA)).toMatchObject({ status: 502, state: "away" });
+    stuck = "";
+    expect(await ask("GET", "anna")).toMatchObject({ state: "free" });
+  }
+  seen = [];
+  expect(await ask("PUT", "anna", ANNA)).toMatchObject({ state: "yours" });
+  expect(doors()).toEqual(["PUT anna", "POST anna/subdomain"]);
+});
+
+it("leaves one name when two PCs choose at the same moment", async () => {
+  await Promise.all([ask("PUT", "anna", ANNA), ask("PUT", "anna-b", ANNA)]);
+  const all = await inBook((b) => b.sql.exec("SELECT name FROM names WHERE given_up IS NULL").toArray());
+  const open = await inBook((b) => b.sql.exec("SELECT name FROM doors WHERE ready = 1").toArray());
+  expect(all).toHaveLength(1);
+  expect(open).toEqual(all);
 });
 
 it("slows down who asks too often", async () => {

@@ -9,6 +9,7 @@
 - The explorer works as on Windows: change between drives at the top, open, preview, search, sort, rename, copy, cut, paste, drag, delete and restore, by mouse, keyboard or touch.
 - Everything stays current without reloading. A change on a PC shows on the page, and a change on the page reaches the drive.
 - See who has signed in and sign everybody out at once. Your bot tells you on Telegram when a new device signs in. You can change the password on any of your PCs.
+- Turning the page off closes it at once. Changes that were made on it before still reach your drives.
 - Encrypted drives stay closed there, because the page never gets their key.
 
 **An address with your name**

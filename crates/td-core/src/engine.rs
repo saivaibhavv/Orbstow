@@ -1360,7 +1360,6 @@ impl DriveEngine {
     /// Disconnects the drive letter, or gives up connecting it.
     pub async fn unmount(&self, id: &str) -> TdResult<()> {
         let d = self.drive(id).await?;
-        self.note_connected(id, false);
         let mut slot = loop {
             // Asked again each time, because another mount may have been waiting for its turn.
             d.stop_mounting.lock().unwrap().cancel();
@@ -1368,6 +1367,7 @@ impl DriveEngine {
                 break slot;
             }
         };
+        self.note_connected(id, false);
         let Some(m) = slot.take() else {
             *d.view.lock().unwrap() = MountView::default();
             return Ok(());

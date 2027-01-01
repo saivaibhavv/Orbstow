@@ -77,6 +77,8 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - Films that browsers cannot play are converted with Windows' own `MediaTranscoder` (`transcode.rs`). It is missing on Windows Server.
 - The web page with all files (`/`, `share/src/files.ts`, `sharing/web.rs`) never writes the index. PCs send a mirror of it, folder by folder.
   A change on the page is an op on top of the mirror, and one PC carries it out with the engine's functions. Its id goes into `web_op` of the index.
+  An op names the file the user saw (`Seen`: size, time, first message) and a deletion its time, so a PC never touches another file with that name.
+- After the page is turned off, the service keeps only open ops (`closing`), until a PC reports them with `web/done`.
 - Uploads on the page go from the service to the folder's channel by the bot. So the bot is an admin there that may post, as long as the page is on.
 - PCs do not poll the service. Each holds two sleeping WebSockets (`sharing/live.rs`): `/api/live` of `Gate` and `/api/web/live` of `Files`.
   They carry only words such as `links` or `work`, and the PC then asks. So every change in the service that a PC must know needs a `#call` there,
@@ -84,6 +86,7 @@ Windows app that shows Telegram accounts as drive letters. `crates/td-core` is t
 - The bot and the page get nothing of encrypted drives but their name and colour.
 - Names such as `anna.orbstow-share.workers.dev` belong to Orbstow's own Cloudflare account (not the PiCode one), which has only the
   Worker `names` (`share/names`) and one tiny Worker per name, because `workers.dev` has no wildcards. An account may have 100 Workers.
+  A change of names runs in the Durable Object one at a time (`book.ts`). Its table `doors` lists Workers that may exist, so none is forgotten.
   They lead visitors to the user's service with a proof (`share/src/front.ts`, `sharing/names.rs`). PCs never go through a name:
   `Access.url` is the service itself, `public_url()` is what people see.
 - All names count as one site for browsers, so cookies of the page need the prefix `__Host-`, and with it `Path=/`.

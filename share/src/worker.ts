@@ -234,8 +234,11 @@ async function answer(asked: Request, env: Env, ctx: ExecutionContext): Promise<
   return env.ASSETS.fetch(req);
 }
 
+/** Everything to do with the files of a link can count as a download. */
+const isCounted = (req: Request) => /^\/s\/[^/]+\/(f\/|zip$)/.test(new URL(req.url).pathname);
+
 export default {
-  fetch: (req, env, ctx) => patiently(req, () => answer(req, env, ctx)),
+  fetch: (req, env, ctx) => patiently(req, () => answer(req, env, ctx), isCounted(req)),
   async scheduled(_event, env) {
     await gate(env).clean();
     await cleanWeb(env);

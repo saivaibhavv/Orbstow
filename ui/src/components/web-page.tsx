@@ -81,7 +81,7 @@ export function WebPage() {
 export function AskPassword({ open, isNew, onClose }: { open: boolean; isNew: boolean; onClose: () => void }) {
   const [password, setPassword] = useState("");
   const { busy, run } = useAction();
-  const ready = password.length >= MIN;
+  const ready = [...password].length >= MIN;
   const close = () => {
     setPassword("");
     onClose();
@@ -169,7 +169,12 @@ function SignInList() {
 
   if (error && !all) return <div className="border-t p-4"><Alert tone="danger">{error}</Alert></div>;
   if (!all) return <div className="border-t p-4"><SkeletonList rows={2} label="Loading sign-ins" /></div>;
-  if (!all.length) return <p className="border-t px-5 py-5 text-center text-[12.5px] text-muted-foreground">Nobody has signed in yet.</p>;
+  if (!all.length)
+    return (
+      <p role="status" className="border-t px-5 py-5 text-center text-[12.5px] text-muted-foreground">
+        {error ?? "Nobody has signed in yet."}
+      </p>
+    );
   const endAll = async () => {
     await run("end", api.endWebSessions, "Everybody was signed out");
     setRound((n) => n + 1);

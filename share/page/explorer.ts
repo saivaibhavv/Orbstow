@@ -464,7 +464,7 @@ export function explorer(into: HTMLElement, drive: DriveShown, path: string, way
     const step = { ArrowDown: perLine(), ArrowUp: -perLine(), ArrowRight: grid() ? 1 : 0, ArrowLeft: grid() ? -1 : 0, PageDown: 10, PageUp: -10 }[e.key];
     const to = step ? Math.min(lines.length - 1, Math.max(0, i < 0 ? 0 : i + step)) : e.key === "Home" ? 0 : e.key === "End" ? lines.length - 1 : -1;
     const key = e.key.toLowerCase();
-    if (to >= 0 && !e.altKey) {
+    if (to >= 0 && to < lines.length && !e.altKey) {
       const l = lines[to]!;
       while (shown <= to) append();
       if (e.shiftKey) range(l, ctrl);
@@ -530,6 +530,8 @@ export function explorer(into: HTMLElement, drive: DriveShown, path: string, way
       chosen.clear();
       arrange();
       paint();
+      // The folder may have changed during the search.
+      if (!text) void refresh();
     } catch (e) {
       if (!over && mine === turn) ways.failed(e);
     }

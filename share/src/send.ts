@@ -10,20 +10,29 @@ export const json = (data: unknown, init: ResponseInit = {}) =>
 export const empty = (status: number, headers: Record<string, string> = {}) => new Response(null, { status, headers: { ...SAFE, ...headers } });
 
 const TRIES = 3;
+type Trouble = Error & { retryable?: boolean; overloaded?: boolean };
 /** An object can be away for a moment, for example while a new version starts. An overloaded one is not asked again. */
-export async function patiently(req: Request, f: () => Promise<Response>): Promise<Response> {
+async function again<T>(f: () => Promise<T>): Promise<T> {
   for (let n = 1; ; n++) {
     try {
       return await f();
     } catch (e) {
-      const { retryable, overloaded, message } = e as Error & { retryable?: boolean; overloaded?: boolean };
-      const again = retryable && !overloaded && (req.method === "GET" || req.method === "HEAD") && !req.headers.has("upgrade");
-      if (!again || n >= TRIES) {
-        console.error(`${req.method} failed: ${message}`);
-        return empty(503, { "retry-after": overloaded ? "30" : "5", "cache-control": "no-store" });
-      }
+      const { retryable, overloaded } = e as Trouble;
+      if (!retryable || overloaded || n >= TRIES) throw e;
       await scheduler.wait(100 * 2 ** n * (0.5 + Math.random()));
     }
+  }
+}
+
+/** `counts`: the answer uses up something, such as a download of a link, so it is not simply made again. */
+export async function patiently(req: Request, f: () => Promise<Response>, counts = false): Promise<Response> {
+  const safe = !counts && (req.method === "GET" || req.method === "HEAD") && !req.headers.has("upgrade");
+  try {
+    return await (safe ? again(f) : f());
+  } catch (e) {
+    const { overloaded, message } = e as Trouble;
+    console.error(`${req.method} failed: ${message}`);
+    return empty(503, { "retry-after": overloaded ? "30" : "5", "cache-control": "no-store" });
   }
 }
 
@@ -44,7 +53,7 @@ export function pipe(env: Env, name: string) {
 /** All of them, for the daily clean-up. */
 export const pipes = (env: Env) => Array.from({ length: PIPES }, (_, n) => env.PIPE.get(env.PIPE.idFromName(`pipe-${n}`)));
 type Pipe = ReturnType<typeof pipe>;
-const ask = (req: Request, to: Pipe, w: Wanted) => to.fetch("https://pipe/", { method: "POST", body: JSON.stringify(w), signal: req.signal });
+const ask = (req: Request, to: Pipe, w: Wanted) => again(() => to.fetch("https://pipe/", { method: "POST", body: JSON.stringify(w), signal: req.signal }));
 
 const COMMON = { ...SAFE, "cache-control": "private, no-cache", "content-security-policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'" };
 

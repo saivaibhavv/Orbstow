@@ -1027,7 +1027,9 @@ impl DriveEngine {
             from.is_some_and(|n| same_file(n, l.size, l.mtime) && content(n) == content(&node))
                 && !idx.get(to).is_some_and(Node::is_dir)
         };
-        let done = rt.move_or_copy_if(from, to, true, !moved, as_compared).await?;
+        let done = rt
+            .move_or_copy_if(from, to, true, !moved, |idx| as_compared(idx))
+            .await?;
         Ok(done.map_or(Reuse::Waiting, |_| Reuse::Done))
     }
 
@@ -1108,7 +1110,9 @@ async fn set_aside(rt: &Arc<DriveRuntime>, f: &PcFolder, path: &str, sent: &Sent
         })
     };
     let all_ours = |idx: &IndexStore| idx.subtree(path).iter().all(&ours);
-    let done = rt.move_or_copy_if(path, &free, false, false, all_ours).await?;
+    let done = rt
+        .move_or_copy_if(path, &free, false, false, |idx| all_ours(idx))
+        .await?;
     Ok(done.is_some())
 }
 

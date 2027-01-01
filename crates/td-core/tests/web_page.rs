@@ -31,6 +31,7 @@ struct Page {
     ops: Vec<(u64, Value)>,
     /// Does not notice that a PC has carried out something.
     forgetful: bool,
+    closing: bool,
     failed: Vec<String>,
     puts: u32,
     polls: u32,
@@ -51,11 +52,25 @@ async fn serve(s: Service) -> String {
     }
     async fn off(State(s): State<Service>) -> StatusCode {
         let mut s = s.lock().unwrap();
-        let live = s.live.take();
-        *s = Page {
-            live,
-            ..Page::default()
-        };
+        (s.password, s.closing) = (None, true);
+        close(&mut s);
+        StatusCode::NO_CONTENT
+    }
+    /// Changes that are not in the drives yet stay.
+    fn close(s: &mut Page) {
+        if s.ops.is_empty() {
+            let live = s.live.take();
+            *s = Page {
+                live,
+                ..Page::default()
+            };
+        }
+    }
+    async fn done(State(s): State<Service>, Json(b): Json<Value>) -> StatusCode {
+        let mut s = s.lock().unwrap();
+        assert!(s.closing);
+        s.ops.retain(|(id, _)| *id > b["op"].as_u64().unwrap());
+        close(&mut s);
         StatusCode::NO_CONTENT
     }
     async fn poll(State(s): State<Service>, Json(b): Json<Value>) -> Json<Value> {
@@ -66,12 +81,15 @@ async fn serve(s: Service) -> String {
             .filter_map(|t| {
                 let tag = t.as_str().unwrap();
                 let d = s.drives.get(tag)?;
-                let ops: Vec<Value> = s.ops.iter().map(|(id, op)| json!([id, op])).collect();
+                // Not more at once.
+                let ops: Vec<Value> = s.ops.iter().take(200).map(|(id, op)| json!([id, op])).collect();
                 let state = json!({ "at": d["at"], "op": d["op"], "sum": d["sum"], "rooms": d["rooms"], "ops": ops });
                 Some((tag.to_string(), state))
             })
             .collect();
-        Json(json!({ "on": s.password.is_some(), "active": s.active, "waiting": !s.ops.is_empty(), "drives": drives }))
+        Json(
+            json!({ "on": s.password.is_some(), "closing": s.closing, "bot": "test_bot", "active": s.active, "waiting": !s.ops.is_empty(), "drives": drives }),
+        )
     }
     async fn bodies(State(s): State<Service>, Json(b): Json<BTreeMap<String, Value>>) -> StatusCode {
         s.lock().unwrap().bodies.extend(b);
@@ -118,6 +136,7 @@ async fn serve(s: Service) -> String {
         .route("/api/state", get(state))
         .route("/api/web", put(on).delete(off))
         .route("/api/web/poll", post(poll))
+        .route("/api/web/done", put(done))
         .route("/api/web/bodies", put(bodies))
         .route("/api/web/drives/{tag}", put(drive))
         .with_state(s);
@@ -342,11 +361,33 @@ async fn what_is_done_on_the_page_happens_in_the_drive() {
     w.change([
         json!({ "do": "restore", "path": "/.Trash/plan.txt", "to": "/Work/plan.txt", "was": ["/Work/plan.txt", TIME] }),
         json!({ "do": "restore", "path": "/.Trash/Trip", "to": "/Trip", "was": ["/Trip", TIME] }),
+        // Its deletion is no longer in the Trash, and no other may take its place.
+        json!({ "do": "restore", "path": "/.Trash/plan.txt", "to": "/Work/plan.txt", "was": ["/Work/plan.txt", TIME] }),
     ])
     .await;
+    assert_eq!(w.names("/work"), ["plan.txt"]);
     assert_eq!(w.read("/Work/plan.txt").await.unwrap(), b"better plan");
     assert_eq!(w.read("/Trip/Day 1/a.txt").await.unwrap(), b"from far away");
     assert!(w.page.lock().unwrap().failed.is_empty());
+
+    // Two files had the same place. The older deletion is the one the user wants back.
+    w.change([json!({ "do": "delete", "path": "/Trip/readme.txt", "to": "/.Trash/readme.txt", "is": [6, TIME], "at": TIME + 1 })])
+        .await;
+    w.save("/Trip/readme.txt", b"second").await;
+    w.change([
+        json!({ "do": "delete", "path": "/Trip/readme.txt", "to": "/.Trash/readme (2).txt", "is": [6, TIME], "at": TIME + 2 }),
+        json!({ "do": "restore", "path": "/.Trash/readme.txt", "to": "/Trip/readme.txt", "was": ["/Trip/readme.txt", TIME + 1] }),
+    ])
+    .await;
+    assert_eq!(w.read("/Trip/readme.txt").await.unwrap(), b"readme");
+
+    // A folder is copied once, also when the service did not hear of it.
+    w.page.lock().unwrap().forgetful = true;
+    w.page.lock().unwrap().ops = vec![(1_000, json!({ "do": "copy", "from": "/Trip", "to": "/Copy" }))];
+    for _ in 0..3 {
+        w.e.follow_web().await.unwrap();
+    }
+    assert_eq!(w.names("/"), ["Copy", "Trip", "Work", "empty.txt", "README.md"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -383,14 +424,14 @@ async fn a_change_is_made_once_and_never_to_another_file() {
     }
 
     // The file was replaced on the PC after the user saw it on the page.
-    w.save("/b.txt", b"something else").await;
+    w.save("/b.txt", b"six").await;
     w.change([
         json!({ "do": "delete", "path": "/b.txt", "to": "/.Trash/b.txt", "is": [3, TIME], "at": TIME }),
         json!({ "do": "move", "from": "/gone.txt", "to": "/c.txt", "is": [3, TIME] }),
         json!({ "do": "mkdir", "path": "/Still works", "at": TIME }),
     ])
     .await;
-    assert_eq!(w.read("/b.txt").await.unwrap(), b"something else");
+    assert_eq!(w.read("/b.txt").await.unwrap(), b"six", "the same size and time");
     assert!(w.names("/").contains(&"Still works".to_string()));
     let failed = w.page.lock().unwrap().failed.clone();
     assert_eq!(
@@ -450,10 +491,13 @@ async fn it_can_be_turned_off_and_needs_a_real_password() {
     w.until("no list", || w.names("/") == ["a.txt"]).await;
     assert!(w.e.set_web_password("short").await.is_err());
     // What was done on the page before is not lost.
-    w.page.lock().unwrap().ops = vec![(9, json!({ "do": "mkdir", "path": "/Last", "at": TIME }))];
+    let many = (1..=250).map(|n| (n, json!({ "do": "mkdir", "path": format!("/Last/{n}"), "at": TIME })));
+    w.page.lock().unwrap().ops = many.collect();
     w.e.turn_web_off().await.unwrap();
+    assert!(w.page.lock().unwrap().password.is_none());
+    w.e.follow_web().await.unwrap();
     assert_eq!(w.e.sharing_status().web, Some(false));
-    assert!(w.e.list_folder(Some(&w.drive), "/Last").await.is_ok());
+    assert_eq!(w.e.list_folder(Some(&w.drive), "/Last").await.unwrap().len(), 250);
     assert!(!w.e.follow_web().await.unwrap());
     assert!(w.page.lock().unwrap().drives.is_empty());
 }

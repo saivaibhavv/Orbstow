@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -39,6 +39,7 @@ struct Calls {
     to: OnceLock<broadcast::Sender<&'static str>>,
     lists: AtomicU32,
     name: Mutex<Option<String>>,
+    forgets_names: AtomicBool,
 }
 
 impl Service {
@@ -112,6 +113,9 @@ async fn serve(s: Service) -> String {
     }
     async fn name(State(s): State<Service>, h: HeaderMap, Json(b): Json<Value>) -> StatusCode {
         assert!(known(&h));
+        if s.3.forgets_names.load(Relaxed) {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
         *s.3.name.lock().unwrap() = b["name"].as_str().map(Into::into);
         StatusCode::NO_CONTENT
     }
@@ -826,6 +830,16 @@ async fn a_name_of_ones_own_is_in_every_address() {
     book.lock().unwrap().insert("anna".into(), other());
     w.e.confirm_name().await.unwrap();
     assert_eq!(w.e.sharing_status().name, None);
+
+    // The name is taken, but the service does not hear of it. That is made good later.
+    w.service.3.forgets_names.store(true, Relaxed);
+    assert!(w.e.take_name("carla").await.is_err());
+    assert!(book.lock().unwrap().contains_key("carla"));
+    assert_eq!(w.e.sharing_status().name, None);
+    w.service.3.forgets_names.store(false, Relaxed);
+    w.e.confirm_name().await.unwrap();
+    assert_eq!(w.e.sharing_status().url, shown("carla"));
+    assert_eq!(w.service.3.name.lock().unwrap().as_deref(), Some("carla"));
 }
 
 /// Another PC of the same user, which is a second engine at the same Telegram.

@@ -387,7 +387,17 @@ impl AccountClient {
             match fail {
                 // The request was refused, not executed, so repeating it is always safe. The wait
                 // is at the start of the next round, for everybody who asks the same.
-                Fail::Flood(s) => self.note_wait::<R>(s),
+                Fail::Flood(s) => {
+                    self.note_wait::<R>(s);
+                    // Without a time it must not go on forever.
+                    if s == 0 {
+                        attempt += 1;
+                        if attempt >= attempts {
+                            return Err(Fail::Flood(1));
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
                 Fail::Offline(_) if attempt + 1 < attempts => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(400 << attempt)).await;

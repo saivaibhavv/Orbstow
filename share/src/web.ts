@@ -13,6 +13,8 @@ const PART = 1900 * 1024 * 1024;
 const PIECE = 8 * BLOCK;
 const BIGGEST = 2 ** 40;
 const TICKET_MS = 2 * 86_400_000;
+/** A file of 1 TB with a long path in any script. */
+const LONGEST_TICKET = 40_000;
 const TAG = /^[\w#-]{1,80}$/;
 // All users' names share one parent address, and with this prefix no other name can set them.
 const COOKIE = "__Host-orbstow";
@@ -32,7 +34,7 @@ async function seal(env: Env, p: Pass): Promise<string> {
 }
 
 async function unseal(env: Env, ticket: unknown): Promise<Pass | null> {
-  if (typeof ticket !== "string" || ticket.length > 20_000) return null;
+  if (typeof ticket !== "string" || ticket.length > LONGEST_TICKET) return null;
   const [text, mark] = ticket.split(".");
   if (!text || !mark || !(await same(mark, await sign(env.KEY, `upload\n${text}`)))) return null;
   const p = JSON.parse(unb64(text)) as Pass;
@@ -75,6 +77,11 @@ export async function webApi(req: Request, env: Env, path: string[]): Promise<Re
     if (typeof device !== "string" || !Array.isArray(drives)) return empty(400);
     const known = (tags: string[]) => tags.filter((t) => TAG.test(t));
     return json(await f.poll(device, known(drives), known(Array.isArray(all) ? all : drives)));
+  }
+  if (what === "done" && req.method === "PUT") {
+    const { drive, op } = await req.json<{ drive?: string; op?: number }>();
+    if (!drive || !TAG.test(drive) || !Number.isSafeInteger(op)) return empty(400);
+    return await f.done(drive, op!), empty(204);
   }
   if (what === "live") {
     if (req.headers.get("upgrade") !== "websocket") return empty(426, { upgrade: "websocket" });
@@ -152,16 +159,20 @@ async function upload(req: Request, env: Env, what: string, visit: string | null
     const r = await to.post(p.chat, { id: p.ids[body.n!]!, size }, baseName(p.path), typeOf(p.path).split(";")[0]!, caption(p, body.n!, all));
     if ("wait" in r) return json({}, { status: 429, headers: { "retry-after": String(r.wait) } });
     if ("why" in r) return json({ lost: /FILE_PART|FILE_ID|incomplete/.test(r.why) }, { status: 502 });
-    await f.keep(p.up, body.n!, { c: p.chat, m: r.m, size });
-    return json({ ok: true });
+    if (await f.keep(p.up, body.n!, { c: p.chat, m: r.m, size })) return json({ ok: true });
+    await to.delete(p.chat, [r.m]);
+    return refused({ error: "This upload was stopped" });
   }
   if (what === "end") {
     const r = await f.finish(p.up, p.tag, p.path, p.replace, p.size, p.mtime, p.ids.length, visit);
     return "error" in r ? refused(r) : json(r);
   }
   if (what === "stop") {
-    const gone = await f.drop(p.up);
-    if (gone.length) await to.delete(p.chat, gone.map((g) => g.m));
+    const gone = (await f.stop(p.up)).map((g) => g.m);
+    if (gone.length) {
+      await to.delete(p.chat, gone);
+      await f.forget(p.up, gone);
+    }
     return empty(204);
   }
   return empty(404);
@@ -245,7 +256,11 @@ export async function web(req: Request, env: Env, ctx: ExecutionContext, url: UR
 export async function cleanWeb(env: Env): Promise<void> {
   const f = files(env);
   for (const { up, c, m } of await f.clean()) {
-    await pipe(env, up).delete(c, [m]).catch((e) => console.warn(`Not deleted: ${(e as Error).message}`));
-    await f.drop(up);
+    try {
+      await pipe(env, up).delete(c, [m]);
+      await f.forget(up, [m]);
+    } catch (e) {
+      console.warn(`Not deleted, tomorrow again: ${(e as Error).message}`);
+    }
   }
 }

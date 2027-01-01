@@ -19,6 +19,7 @@ const LEASE_MS = 90_000;
 const ACTIVE_MS = 3 * 60_000;
 /** An open page that nobody touches is not worth a question every few seconds. */
 const WATCHED_MS = 30 * 60_000;
+const BEHIND_MS = 10 * 60_000;
 /** No PC has the drive any more. */
 const DRIVE_MS = 45 * DAY;
 const PAGE = "page";
@@ -96,6 +97,11 @@ export class Files extends DurableObject<Env> {
     const hash = await hashPassword(password);
     this.sql.exec("INSERT OR REPLACE INTO settings VALUES ('password', ?)", hash);
     this.sql.exec("DELETE FROM tries");
+    if (this.#isClosing()) {
+      // The PCs send everything again. What they still have to do stays.
+      this.sql.exec("DELETE FROM settings WHERE name = 'closing'");
+      this.sql.exec("UPDATE drives SET sum = '', at = 0");
+    }
     this.endSessions();
   }
 
@@ -106,12 +112,32 @@ export class Files extends DurableObject<Env> {
     this.#call();
   }
 
-  /** Nothing about the drives stays here. */
+  /** Nobody gets in any more. Nothing about the drives stays here, once the PCs have made all changes. */
   turnOff(): void {
-    for (const t of ["settings", "drives", "holders", "dirs", "bodies", "ops", "notes", "visits", "tries"]) this.sql.exec(`DELETE FROM ${t}`);
+    for (const t of ["settings", "dirs", "bodies", "notes", "visits", "tries"]) this.sql.exec(`DELETE FROM ${t}`);
+    this.sql.exec("INSERT INTO settings VALUES ('closing', ?)", String(Date.now()));
     this.#trees.clear();
+    this.#close();
     this.#tell();
     this.#call();
+  }
+
+  /** The last step, when no change waits for a PC that is still there. */
+  #close(): void {
+    const q = "SELECT 1 FROM ops o JOIN drives d ON d.tag = o.tag WHERE o.id > d.op AND o.tag IN (SELECT tag FROM holders) LIMIT 1";
+    if (!this.#isClosing() || this.sql.exec(q).toArray().length) return;
+    for (const t of ["settings", "drives", "holders", "ops"]) this.sql.exec(`DELETE FROM ${t}`);
+  }
+
+  #isClosing(): boolean {
+    return this.#setting("closing") !== null;
+  }
+
+  /** A PC has made the changes up to this one, and the page is off. */
+  done(tag: string, op: number): void {
+    if (!this.#isClosing()) return;
+    this.sql.exec("DELETE FROM ops WHERE tag = ? AND id <= ?", tag, op);
+    this.#close();
   }
 
   signIns(): SignIn[] {
@@ -130,7 +156,9 @@ export class Files extends DurableObject<Env> {
    */
   poll(device: string, tags: string[], all = tags) {
     const now = Date.now();
-    if (this.isOn()) this.#hold(device, new Set(all));
+    this.#checkBot();
+    if (this.isOn() || this.#isClosing()) this.#hold(device, new Set(all));
+    this.#close();
     let waiting = false;
     const drives: Record<string, { at: number; op: number; sum: string; rooms: Record<string, string>; ops: [number, Op][] }> = {};
     for (const tag of tags) {
@@ -146,7 +174,20 @@ export class Files extends DurableObject<Env> {
       drives[tag] = { at: d.at, op: d.op, sum: d.sum, rooms: JSON.parse(d.rooms), ops };
     }
     const active = now - this.#active < ACTIVE_MS || (this.ctx.getWebSockets(PAGE).length > 0 && now - this.#lastSeen() < WATCHED_MS);
-    return { on: this.isOn(), active, waiting, drives };
+    return { on: this.isOn(), closing: this.#isClosing(), bot: this.#bot(), active, waiting, drives };
+  }
+
+  #bot(): string {
+    return String((JSON.parse(this.env.ACCESS) as { username?: string }).username);
+  }
+
+  /** A new bot has to be let into the channels first, whatever the PCs did for the one before. */
+  #checkBot(): void {
+    const bot = this.#bot();
+    const before = this.#setting("bot");
+    if (before === bot || !this.isOn()) return;
+    if (before !== null) this.sql.exec("UPDATE drives SET rooms = '{}', sum = ''");
+    this.sql.exec("INSERT OR REPLACE INTO settings VALUES ('bot', ?)", bot);
   }
 
   /** A drive that the user has removed from every PC is no longer shown. Changes that wait for it stay until it is back. */
@@ -175,12 +216,14 @@ export class Files extends DurableObject<Env> {
   putDrive(tag: string, d: DriveInput): { need: string[] } | { stale: true } {
     if (!this.isOn()) return { stale: true };
     const old = this.#drive(tag);
-    // A PC that has slept must not show an older state.
-    if (old && old.home === d.home && (d.at < old.at || (d.at === old.at && d.op < old.op))) return { stale: true };
+    const now = Date.now();
+    // A PC that has slept must not show an older state. One that does not know the last changes yet waits for them, but
+    // not forever, because the drive may have been restored from an older backup.
+    const behind = (o: Drive) => d.op < o.op && (d.at === o.at || now - o.seen < BEHIND_MS);
+    if (old && old.home === d.home && (d.at < old.at || behind(old))) return { stale: true };
     const have = new Set([...this.sql.exec<{ hash: string }>("SELECT DISTINCT hash FROM bodies")].map((r) => r.hash));
     const need = [...new Set(Object.values(d.dirs))].filter((h) => !have.has(h));
     if (need.length) return { need };
-    const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       const was = new Map([...this.sql.exec<{ key: string; hash: string }>("SELECT key, hash FROM dirs WHERE tag = ?", tag)].map((r) => [r.key, r.hash]));
       for (const [key, hash] of Object.entries(d.dirs)) if (was.get(key) !== hash) this.sql.exec("INSERT OR REPLACE INTO dirs VALUES (?, ?, ?)", tag, key, hash);
@@ -216,6 +259,9 @@ export class Files extends DurableObject<Env> {
   clean(): Posted[] {
     const now = Date.now();
     forgetTries(this.sql);
+    const closing = this.#setting("closing");
+    if (closing && Number(closing) < now - 30 * DAY) this.sql.exec("DELETE FROM ops");
+    this.#close();
     this.sql.exec("DELETE FROM notes WHERE at < ?", now - 7 * DAY);
     this.sql.exec("DELETE FROM finished WHERE at < ?", now - 2 * DAY);
     this.sql.exec("DELETE FROM visits WHERE at < ? AND until < ?", now - 90 * DAY, now);
@@ -457,34 +503,42 @@ export class Files extends DurableObject<Env> {
     return this.sql.exec<Part & Record<string, SqlStorageValue>>("SELECT c, m, size FROM posted WHERE up = ? AND n = ?", up, n).toArray()[0] ?? null;
   }
 
-  keep(up: string, n: number, p: Part): void {
+  /** Notes a message of an upload. False when the upload was stopped meanwhile. */
+  keep(up: string, n: number, p: Part): boolean {
+    if (this.sql.exec("SELECT 1 FROM finished WHERE up = ?", up).toArray().length) return false;
     this.sql.exec("INSERT OR REPLACE INTO posted VALUES (?, ?, ?, ?, ?, ?)", up, n, p.c, p.m, p.size, Date.now());
+    return true;
+  }
+
+  /** Nothing more is accepted for this upload. Returns the messages it has sent. */
+  stop(up: string): Part[] {
+    this.sql.exec("INSERT OR IGNORE INTO finished VALUES (?, '', ?)", up, Date.now());
+    return this.sql.exec<Part & Record<string, SqlStorageValue>>("SELECT c, m, size FROM posted WHERE up = ?", up).toArray();
+  }
+
+  /** These messages are gone. */
+  forget(up: string, messages: number[]): void {
+    for (const m of messages) this.sql.exec("DELETE FROM posted WHERE up = ? AND m = ?", up, m);
   }
 
   /** All parts are on Telegram. Returns where the file is now. Asking twice gives the same answer. */
   finish(up: string, tag: string, path: string, replace: boolean, size: number, mtime: number, count: number, visit: string): Answer<{ path: string }> {
     return answer(() => {
       const [done] = this.sql.exec<{ path: string }>("SELECT path FROM finished WHERE up = ?", up).toArray();
-      if (done) return done;
+      if (done?.path) return done;
+      if (done) throw new Refused("This upload was stopped");
       const parts = this.sql.exec<Part & Record<string, SqlStorageValue>>("SELECT c, m, size FROM posted WHERE up = ? ORDER BY n", up).toArray();
       if (parts.length !== count || parts.reduce((n, p) => n + p.size, 0) !== size) throw new Refused("The upload is not complete");
       const t = this.#tree(tag);
       // Somebody else may have taken the name during the upload.
       const to = t.upload(path, replace ? "replace" : "keep-both")!;
       this.#note(tag, t, { do: "add", path: to.path, size, mtime, parts, replace: to.replace, at: Date.now() });
-      this.drop(up);
+      this.sql.exec("DELETE FROM posted WHERE up = ?", up);
       this.sql.exec("INSERT INTO finished VALUES (?, ?, ?)", up, to.path, Date.now());
       this.sql.exec("UPDATE visits SET uploads = uploads + 1 WHERE id = ?", visit);
       this.#tell();
       this.#call();
       return { path: to.path };
     });
-  }
-
-  /** Forgets an upload. Returns the messages that it has sent. */
-  drop(up: string): Part[] {
-    const parts = this.sql.exec<Part & Record<string, SqlStorageValue>>("SELECT c, m, size FROM posted WHERE up = ?", up).toArray();
-    this.sql.exec("DELETE FROM posted WHERE up = ?", up);
-    return parts;
   }
 }

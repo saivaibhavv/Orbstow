@@ -58,6 +58,8 @@ export function AddressRow() {
 function ChangeName({ open, onClose }: { open: boolean; onClose: () => void }) {
   const now = useSnap((s) => s.sharing.name);
   const [typed, setTyped] = useState<string | null>(null);
+  // Another check of the same name.
+  const [round, setRound] = useState(0);
   const [is, setIs] = useState<{ name: string; state: NameState | null; error?: string } | null>(null);
   const { busy, run } = useAction();
   const ask = useConfirm();
@@ -87,7 +89,7 @@ function ChangeName({ open, onClose }: { open: boolean; onClose: () => void }) {
       late = true;
       clearTimeout(t);
     };
-  }, [open, name, now]);
+  }, [open, name, now, round]);
 
   const close = () => {
     if (busy) return;
@@ -98,7 +100,11 @@ function ChangeName({ open, onClose }: { open: boolean; onClose: () => void }) {
   const ready = name !== now && (known?.state === "free" || known?.state === "yours");
   const take = async () => {
     const works = await run("take", () => api.takeName(name), (r) => (r ? "Your address has changed" : "Your address has changed. It can take some minutes until it works everywhere."));
-    if (works === undefined) return setIs(null);
+    if (works === undefined) {
+      setIs(null);
+      setRound((n) => n + 1);
+      return;
+    }
     setTyped(null);
     onClose();
   };

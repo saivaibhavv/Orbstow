@@ -77,6 +77,7 @@ beforeEach(async () => {
   pass = "";
   address++; // only so many tries a minute
   await api("DELETE", "");
+  await api("PUT", "/done", { drive: TAG, op: Number.MAX_SAFE_INTEGER });
   await api("PUT", "", { password: "correct horse" });
   await poll();
   await put(start);
@@ -206,7 +207,7 @@ describe("changes", () => {
     expect((await me())).toMatchObject({ drives: [{ waiting: 7 }] });
     const first = (await poll()).drives[TAG]!;
     expect(first.ops.map(([, o]) => o.do)).toEqual(["mkdir", "move", "copy", "delete", "delete", "restore", "restore"]);
-    expect(first.ops[1]![1]).toMatchObject({ is: [1000, 1_700_000_000_000] });
+    expect(first.ops[1]![1]).toMatchObject({ is: [1000, 1_700_000_000_000, "77:1"] });
     expect((await poll("pc2")).drives[TAG]!.ops).toEqual([]); // the other one is at it
     expect((await poll()).drives[TAG]!.ops).toHaveLength(7);
     expect((await poll()).active).toBe(true);
@@ -294,9 +295,68 @@ describe("uploads", () => {
     expect((await send(PIECE, 5)).status).toBe(204);
     expect((await page("POST", "up/part", { ticket: t.ticket, n: 0 })).status).toBe(200);
     expect((await page("POST", "up/stop", { ticket: t.ticket })).status).toBe(204);
-    expect((await (await page("POST", "up/end", { ticket: t.ticket })).json<{ error: string }>()).error).toMatch(/not complete/);
+    expect((await (await page("POST", "up/end", { ticket: t.ticket })).json<{ error: string }>()).error).toMatch(/stopped/);
+    // A part that was on its way when the user stopped is taken back.
+    expect((await send(0, PIECE)).status).toBe(204);
+    expect((await send(PIECE, 5)).status).toBe(204);
+    expect((await page("POST", "up/part", { ticket: t.ticket, n: 0 })).status).toBe(409);
     expect(await names("/")).not.toContain("big.bin");
   });
+
+  it("work with every name that Windows allows", async () => {
+    const long = `/${"a".repeat(236)}.txt`;
+    const data = content(1, 10);
+    for (const path of ["/x.constructor", "/x.__proto__", long]) expect(await upload(path, data), path).toMatchObject({ path });
+    expect(await upload(long, data, "keep-both")).toMatchObject({ path: `/${"a".repeat(232)} (2).txt` });
+  });
+});
+
+it("turns off at once, but keeps the changes until a PC has made them", async () => {
+  await act({ do: "mkdir", path: "/Last" });
+  const [[id]] = (await poll()).drives[TAG]!.ops as [[number, Op]];
+  await api("DELETE", "");
+  expect(await me()).toEqual({ state: "off" });
+  const left = await poll();
+  expect(left).toMatchObject({ on: false, closing: true, waiting: true });
+  expect(left.drives[TAG]!.ops).toHaveLength(1);
+  await api("PUT", "/done", { drive: TAG, op: id });
+  expect(await poll()).toMatchObject({ on: false, closing: false, drives: {} });
+
+  // Turned on again before that, nothing is lost either, and the PC sends all of its list.
+  await api("PUT", "", { password: "correct horse" });
+  await poll();
+  await put(start);
+  pass = (await signIn()).pass;
+  await act({ do: "mkdir", path: "/Later" });
+  await api("DELETE", "");
+  await api("PUT", "", { password: "correct horse" });
+  expect(await poll()).toMatchObject({ on: true, closing: false, drives: { [TAG]: { at: 0, sum: "", ops: [[expect.any(Number), { path: "/Later" }]] } } });
+});
+
+it("does not show a file that is another one now", async () => {
+  await act({ do: "rename", from: "/Readme.txt", to: "/Mine.txt" }, { do: "delete", path: "/Photos/a.jpg" });
+  const now = { ...start, "/": { ...start["/"]!, f: [file("Readme.txt", 50, 9)] } };
+  expect(await put(now, { at: 2 })).toEqual({ need: [] });
+  expect(await names("/")).toEqual(["Empty/", "Photos/", "Readme.txt"]);
+  expect(await names("/Photos")).not.toContain("a.jpg");
+});
+
+it("waits for a PC that knows the last changes", async () => {
+  await act({ do: "mkdir", path: "/New" });
+  const [[id]] = (await poll()).drives[TAG]!.ops as [[number, Op]];
+  const done = { ...start, "/": { ...start["/"]!, d: [...start["/"]!.d, ["New", 1] as [string, number]] }, "/new": { d: [], f: [] } };
+  expect(await put(done, { at: 2, op: id })).toEqual({ need: [] });
+  expect(await put(start, { at: 3, op: 0 })).toEqual({ stale: true });
+  expect(await names("/")).toContain("New/");
+});
+
+it("finds what is in a restored folder", async () => {
+  const was = ["/Trip", 5] as [string, number];
+  const gone = { "/.trash": { d: [["Trip", 1, was]], f: [] } as unknown as Body, "/.trash/trip": { d: [], f: [file("needle.txt", 8)] } };
+  await put({ ...start, ...gone }, { at: 2 });
+  await act({ do: "restore", path: "/.Trash/Trip" });
+  const r = await (await page("GET", `d/${D}/find?p=/&q=needle`)).json<{ entries: { path: string }[] }>();
+  expect(r.entries.map((e) => e.path)).toEqual(["/Trip/needle.txt"]);
 });
 
 describe("open pages", () => {

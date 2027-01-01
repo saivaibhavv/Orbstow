@@ -293,6 +293,30 @@ async fn several_drives_renames_letters_and_crashes() {
     assert!(!root_a2.exists() && !root_b.exists());
 }
 
+/// Looks at a folder again and again until it is dropped, also when the test fails.
+struct Looks(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+
+impl Looks {
+    fn at(dir: std::path::PathBuf) -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let stop = over.clone();
+        let t = std::thread::spawn(move || {
+            while !stop.load(Relaxed) {
+                let _ = fs::read_dir(&dir).map(|all| all.count());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self(over, Some(t))
+    }
+}
+
+impl Drop for Looks {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+        let _ = self.1.take().map(std::thread::JoinHandle::join);
+    }
+}
+
 /// Files that rclone could not hand over before the app ended must arrive after the next start.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "mounts real drive letters"]
@@ -321,22 +345,14 @@ async fn unsaved_files_arrive_after_a_restart() {
 
     let e = reopened(d.path()).await;
     // Explorer lists the drive as soon as the letter is there, which is before the file was handed over.
-    let (over, seen) = (Arc::new(AtomicBool::new(false)), root.clone());
-    let stop = over.clone();
-    let looks = std::thread::spawn(move || {
-        while !stop.load(Relaxed) {
-            let _ = fs::read_dir(&seen).map(|all| all.count());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    });
+    let looks = Looks::at(root.clone());
     e.mount(&id).await.unwrap();
     until("the file", Duration::from_secs(30), async || {
         in_engine(&e, &id, "/open.bin").await == Some(3 << 20)
     })
     .await;
     let read = blocking(move || fs::read(root.join("open.bin")).unwrap()).await;
-    over.store(true, Relaxed);
-    looks.join().unwrap();
+    drop(looks);
     let differs = read.iter().zip(&data).position(|(a, b)| a != b);
     assert!(read == data, "{} bytes, the first wrong one at {differs:?}", read.len());
     e.shutdown().await;

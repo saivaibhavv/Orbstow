@@ -43,8 +43,8 @@ function signInForm(paused: number | undefined, done: () => void): HTMLFormEleme
       if (r.state !== "locked") return void load();
       error.textContent = r.wait ? `Too many tries. Wait ${wait(r.wait)}.` : "That password is not right.";
       field.select();
-    } catch {
-      error.textContent = "No connection. Try again.";
+    } catch (e) {
+      error.textContent = e instanceof Away ? e.message : "No connection. Try again.";
     } finally {
       button.disabled = false;
     }
@@ -119,7 +119,7 @@ const frame = h("div", { class: "home" }, rail, h("div", { class: "side-by" }, h
 let painted = "";
 
 function paintFrame(p: Place, d: DriveShown | undefined) {
-  const text = JSON.stringify([p.page, d?.id, drives]);
+  const text = JSON.stringify([p.page, p.path, d?.id, drives]);
   if (text === painted && frame.isConnected) return;
   painted = text;
   const item = (page: Place["page"], i: Icon, label: string) =>
@@ -216,13 +216,13 @@ async function open(d: DriveShown, path: string) {
   if (!around || around.drive !== d.id || !around.files.some((f) => f.path === path.slice(1))) {
     app.replaceChildren(h("main", { class: "stage" }, waiting()));
     const dir = parentOf(path);
-    const all = await web.list(d.id, dir).catch((e) => e as Error);
+    const all = await filesIn(d, dir).catch((e) => e as Error);
     if (now !== mine) return;
     if (all instanceof Error) {
       failed(all);
       return go("files", d.id, dir);
     }
-    around = { drive: d.id, dir, files: all.filter((e) => !e.dir && !e.closed).map((e) => itemOf(dir === ROOT ? `/${e.name}` : `${dir}/${e.name}`, e)) };
+    around = { drive: d.id, dir, files: all };
   }
   const files = around.files;
   const f = files.find((x) => x.path === path.slice(1));
@@ -231,7 +231,38 @@ async function open(d: DriveShown, path: string) {
     return go("files", d.id, parentOf(path));
   }
   painted = "";
-  screen = view(app, OWN, f, { back: () => go("files", d.id, parentOf(path)), among: files, all: () => files, go: (to) => history.replaceState(null, "", addressOf({ page: "view", drive: d.id, path: `/${to.path}` })) ?? paint() });
+  opened = f;
+  screen = view(app, OWN, f, near(d, path, files));
+}
+
+let opened: Item | null = null;
+const filesIn = async (d: DriveShown, dir: string) => (await web.list(d.id, dir)).filter((e) => !e.dir && !e.closed).map((e) => itemOf(dir === ROOT ? `/${e.name}` : `${dir}/${e.name}`, e));
+const near = (d: DriveShown, path: string, files: Item[]) => ({
+  back: () => go("files", d.id, parentOf(path)),
+  among: files,
+  all: () => files,
+  go: (to: Item) => history.replaceState(null, "", addressOf({ page: "view", drive: d.id, path: `/${to.path}` })) ?? paint(),
+});
+
+/** The file that is open, or its folder, may have changed on a PC. */
+async function follow() {
+  const [p, before] = [place(), screen];
+  const d = driveOf(p);
+  if (!before || p.page !== "view" || !d) return;
+  const dir = parentOf(p.path);
+  const files = await filesIn(d, dir);
+  if (screen !== before) return;
+  around = { drive: d.id, dir, files };
+  const f = files.find((x) => x.path === p.path.slice(1));
+  // One that was moved or deleted stays on the screen until the user leaves it.
+  if (!f || !opened) return;
+  if (f.version === opened.version) before.rules(OWN, f, near(d, p.path, files));
+  else {
+    const from = before.place();
+    before.leave();
+    screen = view(app, OWN, f, near(d, p.path, files), from);
+  }
+  opened = f;
 }
 
 // ── Sending files ───────────────────────────────────────────────────────────
@@ -253,8 +284,9 @@ function choose(folder: boolean, then: (what: uploads.Dropped) => void) {
 const fit = (path: string) =>
   path
     .split("/")
-    .map((n) => n.normalize("NFC").replace(/[<>:"\\|?*\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "").slice(0, 240) || "_")
+    .map((n) => n.normalize("NFC").replace(/[<>:"\\|?*\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim())
     .map((n) => (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n) ? `_${n}` : n))
+    .map((n) => n.slice(0, 240).replace(/[. ]+$/, "") || "_")
     .join("/");
 
 function send(d: DriveShown, dir: string, what: uploads.Dropped) {
@@ -267,7 +299,9 @@ function send(d: DriveShown, dir: string, what: uploads.Dropped) {
       for (const path of [...all].sort((a, b) => a.length - b.length)) await web.change(d.id, [{ do: "mkdir", path }]).catch((e) => e instanceof Refused || failed(e));
     })();
   }
-  if (!what.files.length && !what.empty.length) toast("There is nothing in it", "info");
+  const n = what.bad.length;
+  if (n) toast(n === 1 ? `“${nameOf(what.bad[0]!)}” could not be read and was not sent` : `${n} files or folders could not be read and were not sent`, "bad");
+  else if (!what.files.length && !what.empty.length) toast("There is nothing in it", "info");
 }
 
 function dropPage(d: DriveShown): HTMLElement {
@@ -462,8 +496,8 @@ async function load() {
     now = painted = "";
     page ??= listen(`${location.origin.replace(/^http/, "ws")}/web/live`, () => void refresh(), () => {}, () => null);
     paint();
-  } catch {
-    app.replaceChildren(center("gone", "The page did not load", "Check your connection.", h("button", { type: "button", class: "button", onclick: () => void load() }, icon("refresh"), "Try again")));
+  } catch (e) {
+    app.replaceChildren(center("gone", "The page did not load", e instanceof Away ? e.message : "Check your connection.", h("button", { type: "button", class: "button", onclick: () => void load() }, icon("refresh"), "Try again")));
   }
 }
 
@@ -479,7 +513,7 @@ async function refresh() {
     if (!take(s)) return void signInAgain();
     paint();
     await shown?.refresh();
-    if (screen) around = null;
+    await follow();
   } catch {
     // The next message or connection asks again.
   } finally {

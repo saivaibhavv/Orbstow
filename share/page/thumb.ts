@@ -8,32 +8,47 @@ const HEAD = 128 * 1024;
 const AT_ONCE = 2;
 const KEPT = 400;
 
-const wanted = new WeakMap<Element, Item>();
+/** With the address at that time, because the page may show another drive when its turn comes. */
+const wanted = new WeakMap<Element, { f: Item; url: string }>();
+type Small = { src: string; turn: number } | null;
 /** What was found, so that a new order of the list asks for nothing again. */
-const found = new Map<string, { src: string; turn: number } | null>();
+const found = new Map<string, Small>();
+/** What is on its way, so two tiles of the same file ask once. */
+const coming = new Map<string, Promise<Small>>();
 const films: (() => Promise<void>)[] = [];
 let running = 0;
 
 const looking = new IntersectionObserver(
   (list) => {
     for (const { target, isIntersecting } of list) {
-      const f = wanted.get(target);
-      if (!isIntersecting || !f) continue;
+      const w = wanted.get(target);
+      if (!isIntersecting || !w) continue;
+      const { f, url } = w;
       looking.unobserve(target);
-      const show = async (get: () => Promise<{ src: string; turn: number } | null>) => {
-        const key = `${f.path}@${f.version}`;
+      const show = async (get: () => Promise<Small>) => {
         // Scrolled past, or the folder was left.
         if (!target.isConnected) return;
-        if (!found.has(key)) {
-          found.set(key, await get().catch(() => null));
-          tidy();
+        if (!found.has(url)) {
+          const one = coming.get(url) ?? get();
+          coming.set(url, one);
+          try {
+            const p = await one;
+            if (coming.get(url) === one) {
+              found.set(url, p);
+              tidy();
+            }
+          } catch {
+            return; // Maybe the connection. The next time it is shown, it is tried again.
+          } finally {
+            if (coming.get(url) === one) coming.delete(url);
+          }
         }
-        const p = found.get(key);
+        const p = found.get(url);
         if (p) put(target, p);
       };
-      if (kindOf(f) === "image") void show(() => image(f));
+      if (kindOf(f) === "image") void show(() => image(f, url));
       else {
-        films.push(() => show(() => film(f)));
+        films.push(() => show(() => film(f, url)));
         void work();
       }
     }
@@ -63,7 +78,7 @@ export function thumb(into: HTMLElement, f: Item) {
   const k = kindOf(f);
   const saving = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData || matchMedia("(hover: none)").matches;
   if (k === "image" ? f.size > SMALL && f.type !== "image/jpeg" : k !== "video" || saving) return;
-  wanted.set(into, f);
+  wanted.set(into, { f, url: urlOf(f) });
   looking.observe(into);
 }
 
@@ -75,22 +90,24 @@ function put(into: Element, p: { src: string; turn: number }) {
   into.append(img);
 }
 
-async function film(f: Item) {
+async function film(f: Item, url: string) {
   const { frameOf } = await import("./convert");
-  const src = await frameOf(urlOf(f, f.playable ? "&play=1" : ""));
+  const src = await frameOf(url + (f.playable ? "&play=1" : ""));
   return src ? { src, turn: 0 } : null;
 }
 
 /** Photos from cameras carry a small one inside. */
-async function image(f: Item) {
+async function image(f: Item, url: string) {
   if (f.size <= SMALL) {
     // Kept here, because the browser may not keep files of the page with all files.
-    const r = await fetch(urlOf(f));
-    return r.ok ? { src: URL.createObjectURL(await r.blob()), turn: 0 } : null;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`${r.status}`);
+    return { src: URL.createObjectURL(await r.blob()), turn: 0 };
   }
-  const r = await fetch(urlOf(f), { headers: { range: `bytes=0-${HEAD - 1}` } });
+  const r = await fetch(url, { headers: { range: `bytes=0-${HEAD - 1}` } });
   if (r.status !== 206) {
     void r.body?.cancel();
+    if (!r.ok) throw new Error(`${r.status}`);
     return null;
   }
   const p = inside(new DataView(await r.arrayBuffer()));

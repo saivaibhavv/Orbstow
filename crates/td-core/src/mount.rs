@@ -334,6 +334,8 @@ impl Mount {
     /// (rclone issue 9876). So it happens before there is a drive letter.
     async fn send_rest(req: &MountRequest<'_>, exe: &Path, conf: &Path, log: &Path) -> TdResult<()> {
         const STUCK: Duration = Duration::from_secs(20);
+        /// The engine may have all of a large file and still be at work on it.
+        const SILENT: Duration = Duration::from_secs(120);
         let control = Control::new()?;
         let mut cmd = Self::rclone(req, exe, conf, log, &control)?;
         // Something has to open the files. Nobody knows the password of this server.
@@ -349,7 +351,7 @@ impl Mount {
         let _job = kill_with_this_process(&child);
 
         let mut patience = Patience::new();
-        let mut quiet_since = Instant::now();
+        let (mut quiet_since, mut before) = (Instant::now(), (0, 0));
         loop {
             if let Some(status) = child.try_wait()? {
                 return Err(TdError::Mount(format!("rclone stopped ({status}). {}", log_tail(log))));
@@ -359,11 +361,17 @@ impl Mount {
                 if n("uploadsInProgress") + n("uploadsQueued") == 0 {
                     break;
                 }
-                if n("uploadsInProgress") > 0 {
-                    quiet_since = Instant::now();
+                let stats = control.call("core/stats").await.unwrap_or_default();
+                let now = (
+                    stats["bytes"].as_u64().unwrap_or(0),
+                    n("uploadsInProgress") + n("uploadsQueued"),
+                );
+                if now != before {
+                    (quiet_since, before) = (Instant::now(), now);
                 }
                 // What cannot be sent now is tried again by the mounted rclone.
-                if quiet_since.elapsed() > STUCK {
+                let patience = if n("uploadsInProgress") > 0 { SILENT } else { STUCK };
+                if quiet_since.elapsed() > patience {
                     tracing::warn!("Some unsaved files could not be handed over yet");
                     break;
                 }

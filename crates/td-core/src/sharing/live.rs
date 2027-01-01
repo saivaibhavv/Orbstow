@@ -77,14 +77,15 @@ impl Live {
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
 
-async fn connect(http: &reqwest::Client, access: &Access, line: Line) -> TdResult<Socket> {
+async fn connect(sharing: &Sharing, access: &Access, line: Line) -> TdResult<Socket> {
     let path = match line {
         Line::Links => "live",
         Line::Page => "web/live",
     };
     let away = |e: reqwest::Error| TdError::Offline(e.to_string());
     // Made here and not by a library, so the proxy and the certificates are those of all other requests.
-    let r = http
+    let r = sharing
+        .http
         .get(format!("{}/api/{path}", access.url))
         .bearer_auth(&access.key)
         .header("connection", "Upgrade")
@@ -94,6 +95,11 @@ async fn connect(http: &reqwest::Client, access: &Access, line: Line) -> TdResul
         .send()
         .await
         .map_err(away)?;
+    if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let (refusal, e) = too_many(r.headers());
+        sharing.note_refusal(access, refusal, &e);
+        return Err(e);
+    }
     if r.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
         return Err(TdError::Storage(format!("The service answers {}", r.status())));
     }
@@ -124,7 +130,7 @@ impl DriveEngine {
                 wait = LOOK;
                 continue;
             };
-            match connect(&self.sharing.http, &access, line).await {
+            match connect(&self.sharing, &access, line).await {
                 Ok(mut s) => {
                     let since = std::time::Instant::now();
                     self.sharing.live.flag(line).store(true, Relaxed);
@@ -152,6 +158,8 @@ impl DriveEngine {
     /// Until the connection ends or belongs to another service.
     async fn listen(&self, s: &mut Socket, access: &Access, line: Line) {
         let (mut heard, mut pinged) = (std::time::Instant::now(), std::time::Instant::now());
+        // Not a new wait after every message, or a busy service would never let go.
+        let mut look = tokio::time::interval(LOOK);
         loop {
             tokio::select! {
                 m = s.next() => match m {
@@ -163,7 +171,7 @@ impl DriveEngine {
                     }
                     _ => return,
                 },
-                _ = tokio::time::sleep(LOOK) => {
+                _ = look.tick() => {
                     let same = self.sharing.access().is_some_and(|a| a.url == access.url && a.key == access.key);
                     if !same || heard.elapsed() > SILENT {
                         return;

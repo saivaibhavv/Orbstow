@@ -67,16 +67,19 @@ impl DriveEngine {
 
     async fn move_service(&self, access: Access) -> TdResult<()> {
         let _one = self.sharing.setup.lock().await;
+        // First for the other PCs. If that fails, this one stays as it is and tries all of it again.
+        let st = self.storage_for(None);
+        for chat in self.shared_channels().await? {
+            // Another account may belong to another service.
+            let note = self.read_note(&*st, &chat).await?;
+            if note.is_some_and(|(a, _)| a.key == access.key) {
+                self.write_note(&*st, &chat, &access).await?;
+            }
+        }
         tracing::info!("The sharing service has a new address");
         self.change_service(|s: &mut Service| s.access = access.clone())?;
         *self.sharing.known.lock().unwrap() = Known::default();
         self.sharing.wake.notify_one();
-        let st = self.storage_for(None);
-        for chat in self.shared_channels().await? {
-            if self.read_note(&*st, &chat).await?.is_some() {
-                self.write_note(&*st, &chat, &access).await?;
-            }
-        }
         if self.sharing.name().is_some() {
             self.confirm_name().await?;
         }

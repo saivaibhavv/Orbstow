@@ -62,6 +62,7 @@ const LIST_FRESH_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 /// A PC that is on saves its list of files long before this has passed.
 const CATCH_UP_MS: i64 = 60 * 60_000;
+const LOOK_AGAIN_MS: i64 = 2 * 60_000;
 /// Several changes in a row are exchanged together.
 const CALM_MS: i64 = 4_000;
 const BACKUP_GAP_MS: i64 = 20_000;
@@ -91,6 +92,9 @@ struct Service {
     /// The name people see in the address, see `sharing/names.rs`. All PCs get it from the service.
     #[serde(default)]
     name: Option<String>,
+    /// A name that was asked for, until the service knows it as well.
+    #[serde(default)]
+    wanted_name: Option<String>,
 }
 
 impl Service {
@@ -448,6 +452,8 @@ struct Known {
     visits: HashMap<String, KnownVisits>,
     /// Drive revision for which a link was last compared.
     checked: HashMap<String, u64>,
+    /// Links that wait for the files of another PC, and when to look again.
+    later: HashMap<String, i64>,
     trouble: HashMap<String, Trouble>,
     jobs: BTreeMap<String, SharingJob>,
     /// Contents that Windows cannot convert.
@@ -565,6 +571,14 @@ impl Sharing {
         self.service.read().unwrap().as_ref().and_then(|s| s.name.clone())
     }
 
+    fn wanted_name(&self) -> Option<String> {
+        self.service
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.wanted_name.clone())
+    }
+
     /// What people see. The PCs themselves use the address in [`Access`].
     fn public_url(&self) -> Option<String> {
         let s = self.service.read().unwrap();
@@ -610,7 +624,9 @@ impl Sharing {
             Err(e) => (Some(Refusal::Unknown), away(e)),
             Ok(res) => match res.status().as_u16() {
                 200..=299 => {
-                    self.rest.works();
+                    if self.is_current(access) {
+                        self.rest.works();
+                    }
                     return res.bytes().await.map_err(away);
                 }
                 404 => (
@@ -624,20 +640,10 @@ impl Sharing {
                     None,
                     TdError::AlreadyExists("Another PC changed this at the same time".into()),
                 ),
-                429 => match res
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|h| h.to_str().ok()?.parse().ok())
-                {
-                    Some(seconds) => (Some(Refusal::Seconds(seconds)), TdError::FloodWait { seconds }),
-                    None => (
-                        Some(Refusal::Day),
-                        TdError::Storage(format!(
-                            "Today's free requests at Cloudflare are used up. Links work again at {}.",
-                            rest::new_day()
-                        )),
-                    ),
-                },
+                429 => {
+                    let (r, e) = too_many(res.headers());
+                    (Some(r), e)
+                }
                 n => (
                     (n >= 500).then_some(Refusal::Unknown),
                     TdError::Storage(format!("The sharing service answered with error {n}. Try again later.")),
@@ -645,14 +651,40 @@ impl Sharing {
             },
         };
         if let Some(r) = refusal {
-            self.rest.refused(access, r, &e.user_message());
+            self.note_refusal(access, r, &e);
         }
         Err(e)
+    }
+
+    /// A request to the service before this one may still be on its way.
+    fn is_current(&self, access: &Access) -> bool {
+        self.access().is_none_or(|a| a == *access)
+    }
+
+    fn note_refusal(&self, access: &Access, r: Refusal, e: &TdError) {
+        if self.is_current(access) {
+            self.rest.refused(access, r, &e.user_message());
+        }
     }
 
     /// Work that nobody waits for has to wait.
     fn is_resting(&self) -> bool {
         self.access().is_some_and(|a| self.rest.is_on(&a))
+    }
+}
+
+/// Every refusal of the service itself names a time. One without it comes from Cloudflare.
+fn too_many(headers: &reqwest::header::HeaderMap) -> (Refusal, TdError) {
+    let after = headers.get("retry-after");
+    match after.and_then(|h| h.to_str().ok()?.parse().ok()) {
+        Some(seconds) => (Refusal::Seconds(seconds), TdError::FloodWait { seconds }),
+        None => (
+            Refusal::Day,
+            TdError::Storage(format!(
+                "Today's free requests at Cloudflare are used up. Links work again at {}.",
+                rest::new_day()
+            )),
+        ),
     }
 }
 
@@ -906,6 +938,7 @@ impl DriveEngine {
             cloudflare: known.as_ref().and_then(|s| s.cloudflare.clone()),
             by_hand: known.is_some_and(|s| s.by_hand),
             name: state.name.clone(),
+            wanted_name: None,
         }))?;
         *self.sharing.known.lock().unwrap() = Known::default();
         self.take_list(state);
@@ -921,6 +954,7 @@ impl DriveEngine {
             by_hand: cloudflare.is_none(),
             cloudflare,
             name: None,
+            wanted_name: None,
         }))
     }
 
@@ -1534,23 +1568,34 @@ impl DriveEngine {
                 let Some(l) = k.links.get(&token) else { continue };
                 // Ends on its own at some time, without a change in the drive.
                 let over = l.has_ended() && l.state.files > 0;
-                let same = k.checked.get(&token) == Some(&rev) && !k.trouble.contains_key(&token);
+                let again = k.later.get(&token).is_some_and(|t| now_ms() >= *t);
+                let same = k.checked.get(&token) == Some(&rev) && !k.trouble.contains_key(&token) && !again;
                 if waiting || (same && !over) {
                     continue;
                 }
             }
             let r = self.prepare_link(&token, &rt).await;
-            self.settle(&token, r.map(|()| Some(rev)));
+            {
+                let mut k = self.sharing.known.lock().unwrap();
+                match r {
+                    Ok(false) => k.later.insert(token.clone(), now_ms() + LOOK_AGAIN_MS),
+                    _ => k.later.remove(&token),
+                };
+            }
+            self.settle(&token, r.map(|_| Some(rev)));
         }
         self.sharing.settled.notify_one();
         if now_ms() >= self.sharing.next_sweep_ms.load(std::sync::atomic::Ordering::Relaxed) {
-            if self.sharing.name().is_some() {
+            let mut named = true;
+            if self.sharing.name().is_some() || self.sharing.wanted_name().is_some() {
                 if let Err(e) = self.confirm_name().await {
                     tracing::info!("The name in the address was not confirmed: {e}");
+                    named = false;
                 }
             }
             let wait = match self.clean_copies().await {
-                Ok(()) => DAY_MS,
+                Ok(()) if named => DAY_MS,
+                Ok(()) => DAY_MS / 24,
                 Err(e) => {
                     tracing::info!("Copies of old links were not checked: {e}");
                     DAY_MS / 24
@@ -1592,12 +1637,13 @@ impl DriveEngine {
         k.links.get(token).is_none_or(|l| l.state.waiting == 0)
     }
 
-    async fn prepare_link(&self, token: &str, rt: &Arc<DriveRuntime>) -> TdResult<()> {
+    /// False when it has to wait for what another PC knows.
+    async fn prepare_link(&self, token: &str, rt: &Arc<DriveRuntime>) -> TdResult<bool> {
         let _one = self.sharing.preparing.lock().await;
         let link = self.known_link(token)?;
         let have = self.items_of(token).await?;
         if link.has_ended() {
-            return self.empty_link(token, &have).await;
+            return self.empty_link(token, &have).await.map(|()| true);
         }
         let before = link.source();
         let me = self.pc_id()?;
@@ -1628,7 +1674,7 @@ impl DriveEngine {
             }
             if behind && now_ms() - before.at < CATCH_UP_MS {
                 tracing::info!("A link has files of another PC that are not known here yet");
-                return Ok(());
+                return Ok(false);
             }
             break (source, name, plan);
         };
@@ -1674,7 +1720,7 @@ impl DriveEngine {
             true => Err(TdError::InvalidInput(
                 "A file is encrypted now. Share it again to allow a readable copy.".into(),
             )),
-            false => Ok(()),
+            false => Ok(true),
         }
     }
 

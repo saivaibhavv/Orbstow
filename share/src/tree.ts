@@ -13,8 +13,11 @@ export interface Body {
   f: [name: string, size: number, mtime: number, parts: [chat: string, message: number, size: number][] | null, was?: Was][];
 }
 
-/** What was there when the user made the change, so a PC never touches another file with the same name. */
-export type Seen = [size: number, mtime: number];
+/**
+ * What was there when the user made the change, so nobody touches another file with the same name. `mark` is its first
+ * message: a PC may store an upload with another time, and may move a file to another channel, but never both.
+ */
+export type Seen = [size: number, mtime: number, mark: string | null];
 export type Op =
   | { do: "mkdir"; path: string; at: number }
   | { do: "add"; path: string; size: number; mtime: number; parts: Part[]; replace: boolean; at: number }
@@ -42,14 +45,18 @@ export const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) |
 export const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 export const join = (dir: string, name: string) => (dir === ROOT ? `/${name}` : `${dir}/${name}`);
 export const inTrash = (path: string) => `${keyOf(path)}/`.startsWith(`${keyOf(TRASH)}/`);
+const markOf = (n: Node) => (n.parts?.[0] ? `${n.parts[0].c}:${n.parts[0].m}` : null);
+/** Whether this is still what the user saw. Folders have no `is`. */
+const fits = (n: Node, is: Seen | undefined) => (is ? !n.dir && n.size === is[0] && (n.mtime === is[1] || (is[2] !== null && is[2] === markOf(n))) : n.dir);
 const within = (path: string, dir: string) => `${keyOf(path)}/`.startsWith(dir === ROOT ? ROOT : `${keyOf(dir)}/`);
 
+const LONGEST = 240;
 const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
 const SYSTEM = /^(\$recycle\.bin|system volume information|recycler|\$extend|found\.000|\.trash)$/i;
 
 /** The same rules as in Windows, because the file ends up on a drive there. */
 export function isName(name: string): boolean {
-  return !!name && name.length <= 240 && !/[<>:"/\\|?*\u0000-\u001f]/.test(name) && !/[. ]$|^ | {2}/.test(name) && !RESERVED.test(name);
+  return !!name && name.length <= LONGEST && !/[<>:"/\\|?*\u0000-\u001f]/.test(name) && !/[. ]$|^ | {2}/.test(name) && !RESERVED.test(name);
 }
 
 /** `/A/b.txt`, without tricks. */
@@ -97,9 +104,10 @@ export class Tree {
     if (!this.get(path)) return path;
     const name = nameOf(path);
     const dot = name.lastIndexOf(".");
-    const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+    const [stem, ext] = dot > 0 && name.length - dot < 40 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
     for (let i = 2; ; i++) {
-      const next = join(parentOf(path), `${stem} (${i})${ext}`);
+      const more = ` (${i})${ext}`;
+      const next = join(parentOf(path), stem.slice(0, Math.max(1, LONGEST - more.length)).trimEnd() + more);
       if (!this.get(next)) return next;
     }
   }
@@ -140,9 +148,10 @@ export class Tree {
     }
     if (op.do === "add") return this.#place(op.path, node("", false, { size: op.size, mtime: op.mtime, parts: op.parts }), op.at);
     const from = op.do === "delete" || op.do === "restore" ? op.path : op.from;
+    const there = this.get(from);
+    if (!there || (op.do !== "restore" && !fits(there, op.is))) return;
     if (op.do === "copy") {
-      const n = this.get(from);
-      return n ? this.#place(op.to, this.#twin(n), n.mtime) : undefined;
+      return this.#place(op.to, this.#twin(there), there.mtime);
     }
     const n = this.#take(from);
     if (!n || op.to === null) return;
@@ -165,9 +174,9 @@ export class Tree {
         return;
       }
       for (const [key, body] of search(at.base!, words[0] ?? "")) {
-        if (inTrash(key)) continue;
         // Names of the folders in between are only known in small letters here, see `#spelled`.
         const p = key === at.base ? path : path + key.slice(at.base === ROOT ? 0 : at.base!.length);
+        if (inTrash(p)) continue;
         const here = this.#shallow(body);
         for (const n of here) if (fits(n.name) && out.length < limit) out.push({ path: join(p, n.name), node: n });
         if (out.length >= limit) return;
@@ -197,7 +206,7 @@ export class Tree {
 
   // ── What the user asks for ────────────────────────────────────────────────
 
-  #seen = (n: Node): { is?: Seen } => (n.dir ? {} : { is: [n.size, n.mtime] });
+  #seen = (n: Node): { is?: Seen } => (n.dir ? {} : { is: [n.size, n.mtime, markOf(n)] });
 
   #need(path: string): Node {
     const n = isPath(path) && path !== ROOT ? this.get(path) : null;
@@ -271,8 +280,10 @@ export class Tree {
   files(paths: string[], limit: number): { path: string; node: Node }[] {
     const out: { path: string; node: Node }[] = [];
     const walk = (n: Node, as: string) => {
-      if (out.length > limit) throw new Refused(`An archive can hold up to ${limit.toLocaleString("en")} files. Choose fewer.`);
-      if (!n.dir) return void out.push({ path: as, node: n });
+      if (!n.dir) {
+        if (out.length >= limit) throw new Refused(`An archive can hold up to ${limit.toLocaleString("en")} files. Choose fewer.`);
+        return void out.push({ path: as, node: n });
+      }
       for (const k of this.kids(n).values()) walk(k, `${as}/${k.name}`);
     };
     for (const p of paths) {

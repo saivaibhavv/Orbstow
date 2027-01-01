@@ -109,32 +109,33 @@ export function clear() {
 const over = (j: Running) => j.stop.signal.aborted;
 class Stopped extends Error {}
 
-function pause(j: Running, ms: number, why: string): Promise<void> {
+function pause(j: Running, ms: number, why: string, until: AbortSignal): Promise<void> {
   [j.state, j.why] = ["paused", why];
   tell();
   return new Promise((ok, bad) => {
     const go = () => {
       clearTimeout(t);
       removeEventListener("online", go);
-      if (over(j)) return bad(new Stopped());
+      until.removeEventListener("abort", go);
+      if (until.aborted) return bad(new Stopped());
       [j.state, j.why] = ["sending", ""];
       tell();
       ok();
     };
     const t = setTimeout(go, ms);
     addEventListener("online", go);
-    j.stop.signal.addEventListener("abort", go, { once: true });
+    until.addEventListener("abort", go, { once: true });
   });
 }
 
 /** Does something until it works. A lost connection may last as long as it likes; other troubles may not. */
-async function patiently<T>(j: Running, f: () => Promise<T>): Promise<T> {
+async function patiently<T>(j: Running, f: () => Promise<T>, until = j.stop.signal): Promise<T> {
   for (let tries = 0, offline = 0; ; ) {
-    if (over(j)) throw new Stopped();
+    if (until.aborted) throw new Stopped();
     try {
       return await f();
     } catch (e) {
-      if (over(j)) throw new Stopped();
+      if (until.aborted) throw new Stopped();
       if (e instanceof SignedOut) {
         [j.state, j.why] = ["paused", "Sign in again to go on"];
         tell();
@@ -145,10 +146,10 @@ async function patiently<T>(j: Running, f: () => Promise<T>): Promise<T> {
       if (!(e instanceof Away)) throw e;
       // A little chance, so pieces that failed together do not come back together.
       const spread = 1 + Math.random() / 4;
-      if (e instanceof DayOver) await pause(j, e.seconds * 1_000, `${e.message} Leave this page open.`);
-      else if (!e.seconds || !navigator.onLine) await pause(j, Math.min(30_000, 1_000 * 2 ** offline++) * spread, "No connection. It goes on by itself.");
+      if (e instanceof DayOver) await pause(j, e.seconds * 1_000, `${e.message} Leave this page open.`, until);
+      else if (!e.seconds || !navigator.onLine) await pause(j, Math.min(30_000, 1_000 * 2 ** offline++) * spread, "No connection. It goes on by itself.", until);
       else if (++tries > TRIES) throw new Refused("Telegram does not take this file right now. Try again later.");
-      else await pause(j, e.seconds * 1_000 * Math.min(4, tries) * spread, "Telegram asks for a short pause");
+      else await pause(j, e.seconds * 1_000 * Math.min(4, tries) * spread, "Telegram asks for a short pause", until);
     }
   }
 }
@@ -161,12 +162,12 @@ const leave = () => {
 };
 
 /** `fetch` does not say how far it is, so this is the older way. */
-function put(j: Running, url: string, ticket: string, data: Blob, progress: (n: number) => void): Promise<void> {
+function put(until: AbortSignal, url: string, ticket: string, data: Blob, progress: (n: number) => void): Promise<void> {
   return new Promise((ok, bad) => {
     const x = new XMLHttpRequest();
     const abort = () => x.abort();
     const end = (f: () => void) => () => {
-      j.stop.signal.removeEventListener("abort", abort);
+      until.removeEventListener("abort", abort);
       f();
     };
     x.upload.onprogress = (e) => progress(e.loaded);
@@ -176,7 +177,7 @@ function put(j: Running, url: string, ticket: string, data: Blob, progress: (n: 
     x.timeout = 180_000;
     x.open("PUT", url);
     x.setRequestHeader("x-ticket", ticket);
-    j.stop.signal.addEventListener("abort", abort);
+    until.addEventListener("abort", abort);
     x.send(data);
   });
 }
@@ -205,6 +206,11 @@ async function send(j: Running) {
         j.sent = before + now;
         tell();
       };
+      // The first piece that cannot be sent ends the others, which might wait for a connection.
+      const all = new AbortController();
+      const end = () => all.abort();
+      j.stop.signal.addEventListener("abort", end);
+      if (over(j)) end();
       const pieces = Array.from({ length: Math.ceil(size / t.piece) }, (_, i) => i * t.piece);
       const one = async (at: number) => {
         await slot();
@@ -214,18 +220,25 @@ async function send(j: Running) {
           const bytes = await data.arrayBuffer().catch(() => {
             throw new Refused("This file was changed or moved on this computer. Choose it again.");
           });
-          await patiently(j, () => put(j, `/web/up/${n}/${at}`, ticket, new Blob([bytes]), (b) => (loaded.set(at, Math.min(b, bytes.byteLength)), show())));
+          await patiently(j, () => put(all.signal, `/web/up/${n}/${at}`, ticket, new Blob([bytes]), (b) => (loaded.set(at, Math.min(b, bytes.byteLength)), show())), all.signal);
           loaded.set(at, bytes.byteLength);
           show();
         } finally {
           leave();
         }
       };
+      let bad: unknown;
       const lanes = Array.from({ length: Math.min(PIECES, pieces.length) }, async () => {
-        for (let at = pieces.shift(); at !== undefined; at = pieces.shift()) await one(at);
+        try {
+          for (let at = pieces.shift(); at !== undefined; at = pieces.shift()) await one(at);
+        } catch (e) {
+          bad ??= e;
+          end();
+        }
       });
-      const bad = (await Promise.allSettled(lanes)).find((r) => r.status === "rejected");
-      if (bad) throw bad.reason;
+      await Promise.all(lanes);
+      j.stop.signal.removeEventListener("abort", end);
+      if (bad) throw bad;
       if (await patiently(j, () => web.part(ticket, n))) break;
       // Telegram keeps the pieces only for some time.
       if (again >= 2) throw new Refused("Telegram does not take this file right now. Try again later.");
@@ -242,7 +255,7 @@ function work() {
     if (!j) break;
     running++;
     [j.state, j.live] = ["sending", true];
-    void awake();
+    awake();
     send(j)
       .then(() => {
         j.state = "done";
@@ -274,26 +287,24 @@ export const answerAll = (same: Same) => {
 };
 
 /** The computer must not fall asleep during an upload. */
-let lock: { release(): Promise<void> } | null = null;
-async function awake() {
+type Lock = { release(): Promise<void> };
+let lock: Promise<Lock | null> | null = null;
+function awake() {
   if (lock || document.hidden) return;
-  try {
-    lock = await (navigator as unknown as { wakeLock: { request(t: string): Promise<typeof lock> } }).wakeLock.request("screen");
-  } catch {
-    return; // Not allowed or not known here.
-  }
+  const ask = async () => (navigator as unknown as { wakeLock: { request(t: string): Promise<Lock> } }).wakeLock.request("screen");
+  const mine = (lock = ask().catch(() => null)); // Not allowed or not known here.
   const wait = setInterval(() => {
-    if (busy()) return;
+    if (busy() && lock === mine) return;
     clearInterval(wait);
-    void lock?.release();
-    lock = null;
+    if (lock === mine) lock = null;
+    void mine.then((l) => l?.release()).catch(() => {});
   }, 2_000);
 }
 document.addEventListener("visibilitychange", () => {
   // The browser ends it when the tab goes to the background.
   if (!document.hidden && busy()) {
     lock = null;
-    void awake();
+    awake();
   }
 });
 
@@ -307,24 +318,27 @@ export interface Dropped {
   files: { path: string; file: File }[];
   /** Folders with nothing in them. */
   empty: string[];
+  /** What the browser could not read. */
+  bad: string[];
 }
 
 /** Files and whole folders, with their places inside. Has to be called at once, because the browser forgets them. */
 export async function dropped(data: DataTransfer): Promise<Dropped> {
   const entries = [...data.items].map((i) => (i.kind === "file" ? i.webkitGetAsEntry() : null)).filter((e) => e !== null);
-  const out: Dropped = { files: [], empty: [] };
-  if (!entries.length) return { files: [...data.files].map((file) => ({ path: file.name, file })), empty: [] };
+  const out: Dropped = { files: [], empty: [], bad: [] };
+  if (!entries.length) return { files: [...data.files].map((file) => ({ path: file.name, file })), empty: [], bad: [] };
   const walk = async (e: FileSystemEntry, as: string): Promise<void> => {
     if (e.isFile) {
+      if (/^(desktop\.ini|thumbs\.db|\.ds_store)$/i.test(e.name)) return;
       const file = await new Promise<File>((ok, bad) => (e as FileSystemFileEntry).file(ok, bad)).catch(() => null);
-      if (file && !/^(desktop\.ini|thumbs\.db|\.ds_store)$/i.test(e.name)) out.files.push({ path: as, file });
-      return;
+      return void (file ? out.files.push({ path: as, file }) : out.bad.push(as));
     }
     const reader = (e as FileSystemDirectoryEntry).createReader();
     let some = false;
     for (;;) {
       // Gives at most 100 at a time.
-      const batch = await new Promise<FileSystemEntry[]>((ok, bad) => reader.readEntries(ok, bad)).catch(() => []);
+      const batch = await new Promise<FileSystemEntry[]>((ok, bad) => reader.readEntries(ok, bad)).catch(() => null);
+      if (!batch) return void out.bad.push(as);
       if (!batch.length) break;
       some = true;
       for (const k of batch) await walk(k, `${as}/${k.name}`);
@@ -338,4 +352,5 @@ export async function dropped(data: DataTransfer): Promise<Dropped> {
 export const picked = (list: FileList): Dropped => ({
   files: [...list].filter((f) => !/^(desktop\.ini|thumbs\.db|\.ds_store)$/i.test(f.name)).map((file) => ({ path: file.webkitRelativePath || file.name, file })),
   empty: [],
+  bad: [],
 });

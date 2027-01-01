@@ -33,17 +33,22 @@ async function ask(path: string, init?: RequestInit): Promise<Response> {
   });
   if (r.status === 401) throw new SignedOut("Sign in again");
   if (r.status === 429) throw busy(r.headers.get("retry-after"));
-  if (r.status === 409) throw new Refused(((await r.json()) as { error?: string }).error ?? "taken");
+  if (r.status === 409) throw new Refused((await read<{ error?: string }>(r)).error ?? "taken");
   if (r.status >= 500) throw new Away(3);
   if (!r.ok) throw new Refused("This did not work. Load the page again.");
   return r;
 }
+/** An answer can break off in the middle. Then it is a lost connection like any other. */
+const read = <T>(r: Response): Promise<T> =>
+  r.json().catch(() => {
+    throw new Away();
+  });
 const post = (path: string, body: unknown) => ask(path, { method: "POST", body: JSON.stringify(body) });
 
 export type Wish = { do: "mkdir" | "delete" | "restore"; path: string } | { do: "rename" | "move" | "copy"; from: string; to: string };
 
 export const web = {
-  me: async () => (await ask("/web/me")).json() as Promise<Home>,
+  me: async () => read<Home>(await ask("/web/me")),
   /** A sign-in can be refused without an error. */
   signIn: async (password: string, keep: boolean, about: string) => {
     const r = await fetch(`/web/in${about}`, { method: "POST", body: JSON.stringify({ password, keep }) }).catch(() => {
@@ -51,16 +56,17 @@ export const web = {
     });
     if (r.status === 429 && !r.headers.get("retry-after")) throw new DayOver();
     if (!r.ok && r.status !== 429) throw new Away();
-    return r.json().catch(() => ({ state: "locked", wait: 60 })) as Promise<Home | { state: "in" }>;
+    if (r.ok) return read<Home | { state: "in" }>(r);
+    return r.json().catch(() => ({ state: "locked", wait: 60 })) as Promise<Home>;
   },
   signOut: () => post("/web/out", {}),
-  list: async (drive: string, path: string) => ((await (await ask(`${at(drive)}/list?p=${encodeURIComponent(path)}`)).json()) as { entries: Entry[] }).entries,
-  find: async (drive: string, path: string, q: string) => (await (await ask(`${at(drive)}/find?p=${encodeURIComponent(path)}&q=${encodeURIComponent(q)}`)).json()) as { entries: Entry[]; more: boolean },
-  change: async (drive: string, wishes: Wish[]) => ((await (await post(`${at(drive)}/do`, wishes)).json()) as { paths: string[] }).paths,
+  list: async (drive: string, path: string) => (await read<{ entries: Entry[] }>(await ask(`${at(drive)}/list?p=${encodeURIComponent(path)}`))).entries,
+  find: async (drive: string, path: string, q: string) => read<{ entries: Entry[]; more: boolean }>(await ask(`${at(drive)}/find?p=${encodeURIComponent(path)}&q=${encodeURIComponent(q)}`)),
+  change: async (drive: string, wishes: Wish[]) => (await read<{ paths: string[] }>(await post(`${at(drive)}/do`, wishes))).paths,
   /** `null`: the name is taken. */
   begin: async (what: { drive: string; path: string; size: number; mtime: number; same?: string | undefined }) => {
     try {
-      return (await (await post("/web/up", what)).json()) as Ticket;
+      return await read<Ticket>(await post("/web/up", what));
     } catch (e) {
       if (e instanceof Refused && e.message === "taken") return null;
       throw e;
@@ -74,10 +80,10 @@ export const web = {
     if (r.status === 502 && ((await r.json().catch(() => ({}))) as { lost?: boolean }).lost) return false;
     if (r.status === 401) throw new SignedOut();
     if (r.status === 429) throw busy(r.headers.get("retry-after"));
-    if (r.status === 409) throw new Refused(((await r.json()) as { error: string }).error);
+    if (r.status === 409) throw new Refused((await read<{ error: string }>(r)).error);
     if (!r.ok) throw new Away(3);
     return true;
   },
-  end: async (ticket: string) => ((await (await post("/web/up/end", { ticket })).json()) as { path: string }).path,
+  end: async (ticket: string) => (await read<{ path: string }>(await post("/web/up/end", { ticket }))).path,
   stop: (ticket: string) => post("/web/up/stop", { ticket }).catch(() => {}),
 };

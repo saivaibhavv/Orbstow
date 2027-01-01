@@ -34,29 +34,6 @@ const book = (env: Env) => env.NAMES.getByName("all");
 
 const isFine = (name: string) => NAME.test(name) && !name.includes("--");
 
-// ── Names as Workers ────────────────────────────────────────────────────────
-
-async function cloudflare(env: Env, method: string, path: string, body?: BodyInit, type?: string): Promise<boolean> {
-  const headers: Record<string, string> = { authorization: `Bearer ${env.TOKEN}`, ...(type ? { "content-type": type } : {}) };
-  const r = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT}/workers/scripts/${path}`, { method, headers, ...(body ? { body } : {}) });
-  if (!r.ok) console.warn(`Cloudflare answers ${r.status} to ${method}`);
-  await r.body?.cancel();
-  return r.ok || (method === "DELETE" && r.status === 404);
-}
-
-async function openDoor(env: Env, name: string): Promise<boolean> {
-  const form = new FormData();
-  const about = { main_module: "door.js", compatibility_date: "2026-12-01", bindings: [{ type: "service", name: "NAMES", service: US }], observability: { enabled: false } };
-  form.set("metadata", new Blob([JSON.stringify(about)], { type: "application/json" }));
-  const code = "export default { fetch: (req, env) => env.NAMES.fetch(req) };";
-  form.set("door.js", new File([code], "door.js", { type: "application/javascript+module" }));
-  if (!(await cloudflare(env, "PUT", name, form))) return false;
-  const on = JSON.stringify({ enabled: true, previews_enabled: false });
-  return cloudflare(env, "POST", `${name}/subdomain`, on, "application/json");
-}
-
-const closeDoor = (env: Env, name: string) => cloudflare(env, "DELETE", `${name}?force=true`);
-
 // ── Visits ──────────────────────────────────────────────────────────────────
 
 /** What the service wants to know about a visitor. It sees only this Worker. */
@@ -130,24 +107,12 @@ async function names(req: Request, env: Env, name: string): Promise<Response> {
   if (!TARGET.test(o.target) || !FRONT.test(o.front)) return json({ state: "invalid" }, 400);
   if (KEPT.has(name)) return json({ state: "taken" }, 409);
   if (!(await belongs(name, o))) return json({ state: "unknown" }, 403);
-  if (req.method === "DELETE") {
-    const now = await b.find(name);
-    if (now && now.target !== o.target && now.front !== o.front) return json({ state: "taken" }, 403);
-    if (now && !(await closeDoor(env, name))) return json({ state: "away" }, 502);
-    if (now) await b.giveUp(name);
-    known.delete(name);
-    return json({ state: "free" });
-  }
-  if (!(await b.find(name)) && (await isAddress(name, o.target))) return json({ state: "taken" }, 409);
-  const r = await b.take(name, o);
-  if (typeof r === "string") return json({ state: r }, 409);
-  if (r.isNew && !(await openDoor(env, name))) {
-    await b.drop(name);
-    return json({ state: "away" }, 502);
-  }
-  for (const old of r.old) if (await closeDoor(env, old)) await b.giveUp(old);
   known.delete(name);
-  return json({ state: "yours" });
+  if (req.method === "DELETE") return (await b.leave(name, o)) ? json({ state: "free" }) : json({ state: "taken" }, 403);
+  if (!(await b.find(name)) && (await isAddress(name, o.target))) return json({ state: "taken" }, 409);
+  const state = await b.take(name, o);
+  known.clear(); // also the names it had before
+  return json({ state }, state === "yours" ? 200 : state === "away" ? 502 : 409);
 }
 
 export default {
@@ -164,8 +129,8 @@ export default {
   async scheduled(_event, env) {
     const b = book(env);
     for (const { name, target, front } of await b.toCheck(PER_DAY)) {
-      const there = await belongs(name, { target, front });
-      if ((await b.checked(name, there)) && (await closeDoor(env, name))) await b.giveUp(name);
+      await b.checked(name, await belongs(name, { target, front }));
     }
+    await b.tidy();
   },
 } satisfies ExportedHandler<Env>;

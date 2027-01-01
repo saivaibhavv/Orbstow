@@ -11,7 +11,7 @@ const TEXT = /\.(txt|md|csv|tsv|log|json|xml|ya?ml|ini|cfg|toml|srt|vtt|js|ts|ts
 export const typeOf = (name: string): string => {
   const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
   // Code and web pages are text here, never something that runs.
-  return TYPES[ext] ?? (TEXT.test(name) ? "text/plain; charset=utf-8" : "application/octet-stream");
+  return (Object.hasOwn(TYPES, ext) && TYPES[ext]) || (TEXT.test(name) ? "text/plain; charset=utf-8" : "application/octet-stream");
 };
 
 export const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);

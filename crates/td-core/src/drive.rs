@@ -270,6 +270,16 @@ impl DriveRuntime {
 
     /// Only if `check` still agrees when nobody else can change the drive. False when it does not.
     pub(crate) async fn delete_if(&self, path: &str, check: impl FnOnce(&IndexStore) -> bool + Send) -> TdResult<bool> {
+        self.delete_at(path, now_ms(), check).await
+    }
+
+    /// The same, with the time that the Trash shows.
+    pub(crate) async fn delete_at(
+        &self,
+        path: &str,
+        at: i64,
+        check: impl FnOnce(&IndexStore) -> bool + Send,
+    ) -> TdResult<bool> {
         let mut idx = self.index.write().await;
         if !check(&idx) {
             return Ok(false);
@@ -293,7 +303,8 @@ impl DriveRuntime {
             }
             idx.remove(path)?
         } else {
-            idx.trash(path)?;
+            let place = idx.trash(path)?;
+            idx.update(&place, |n| n.trashed_at = Some(at));
             Removed::default()
         };
         let was_channel = Self::detach_folder(&mut idx, &node.path);
@@ -366,13 +377,13 @@ impl DriveRuntime {
         to: &str,
         overwrite: bool,
         copy: bool,
-        check: impl FnOnce(&IndexStore) -> bool + Send,
+        check: impl FnOnce(&mut IndexStore) -> bool + Send,
     ) -> TdResult<Option<bool>> {
         Self::check_writable(from)?;
         Self::check_writable(to)?;
         let (replaced, removed) = {
             let mut idx = self.index.write().await;
-            if !check(&idx) {
+            if !check(&mut idx) {
                 return Ok(None);
             }
             let same = key_of(from) == key_of(to);

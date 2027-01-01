@@ -3,6 +3,7 @@
 //! The names belong to Orbstow's account at Cloudflare, see `share/names`. A name only leads visitors
 //! to the user's own service. The PCs never go through it: their key goes straight to the service.
 
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use sha2::Sha256;
 use super::{clean_url, Access, WORKER};
 use crate::engine::DriveEngine;
 use crate::error::{TdError, TdResult};
+use crate::util::now_ms;
 
 /// Where a name leads. The name `names` is the service that gives them out.
 const PLACE: &str = "https://{}.orbstow-share.workers.dev";
@@ -147,7 +149,10 @@ impl DriveEngine {
     async fn tell_name(&self, access: &Access, name: Option<&str>) -> TdResult<()> {
         let body = serde_json::to_vec(&serde_json::json!({ "name": name }))?;
         self.sharing.call(access, Method::PUT, "name", Some(body)).await?;
-        self.keep_name(name.map(Into::into))
+        self.change_service(|s| {
+            s.name = name.map(Into::into);
+            s.wanted_name = None;
+        })
     }
 
     pub(super) fn keep_name(&self, name: Option<String>) -> TdResult<()> {
@@ -170,11 +175,26 @@ impl DriveEngine {
             ));
         }
         let _one = self.sharing.naming.lock().await;
-        match self.change_at_names(Method::PUT, &access, name).await? {
-            NameState::Yours => {}
-            s => return Err(refusal(s)),
+        // Two places have to agree. If this is interrupted between them, `confirm_name` ends it.
+        self.change_service(|s| s.wanted_name = Some(name.into()))?;
+        let r = self.change_at_names(Method::PUT, &access, name).await;
+        match r {
+            Ok(NameState::Yours) => {}
+            Ok(s) => {
+                if s != NameState::Away {
+                    self.change_service(|s| s.wanted_name = None)?;
+                }
+                return Err(refusal(s));
+            }
+            Err(e) => {
+                self.look_at_name_soon();
+                return Err(e);
+            }
         }
-        self.tell_name(&access, Some(name)).await?;
+        if let Err(e) = self.tell_name(&access, Some(name)).await {
+            self.look_at_name_soon();
+            return Err(e);
+        }
         let check = format!("{}/name-check", self.sharing.names.address(name));
         let works = async {
             // Cloudflare has many servers, and the first one that knows the name is not all of them.
@@ -191,6 +211,10 @@ impl DriveEngine {
             }
         };
         Ok(tokio::time::timeout(PATIENCE, works).await.is_ok())
+    }
+
+    fn look_at_name_soon(&self) {
+        self.sharing.next_sweep_ms.store(now_ms() + 60_000, Relaxed);
     }
 
     /// Back to the address of the service itself.
@@ -210,6 +234,13 @@ impl DriveEngine {
     pub async fn confirm_name(&self) -> TdResult<()> {
         let access = self.sharing.service()?.access;
         let _one = self.sharing.naming.lock().await;
+        if let Some(name) = self.sharing.wanted_name() {
+            match self.change_at_names(Method::PUT, &access, &name).await? {
+                NameState::Yours => return self.tell_name(&access, Some(&name)).await,
+                s @ (NameState::Away | NameState::Busy) => return Err(refusal(s)),
+                _ => self.change_service(|s| s.wanted_name = None)?,
+            }
+        }
         // Another PC may have changed it.
         let Some(name) = self.read_state(&access).await?.name else {
             return self.keep_name(None);
@@ -225,18 +256,22 @@ impl DriveEngine {
     /// The services that somebody can mean with what they type at a sign-in, the likeliest first.
     pub(crate) async fn services_named(&self, typed: &str) -> TdResult<Vec<String>> {
         let typed = typed.trim().trim_end_matches('/').to_lowercase();
-        let short = host(&typed);
+        let short = host(&typed).split('/').next().unwrap_or_default();
+        let short = short.strip_suffix(":443").unwrap_or(short);
+        let is_ours = short.ends_with(ROOT);
         let name = short.strip_suffix(ROOT).unwrap_or(short);
         let is_plain = !name.contains(['.', ':', '/']);
         let mut all = Vec::new();
         if looks_like_name(name) {
             let said = self.ask_names(Method::GET, &self.sharing.names.desk(name), None).await;
             match said {
+                Ok(s) if is_ours && s.target.is_none() && s.state == NameState::Busy => return Err(refusal(s.state)),
                 Ok(s) => all.extend(s.target.map(|t| clean_url(&t)).transpose()?),
+                Err(e) if is_ours => return Err(e),
                 Err(e) => tracing::info!("The names do not answer: {e}"),
             }
         }
-        if short.ends_with(ROOT) {
+        if is_ours {
             if all.is_empty() {
                 return Err(TdError::InvalidInput("Nobody has this name. Check it.".into()));
             }

@@ -230,11 +230,11 @@ export function SharingSettings() {
         <Row
           icon={<Link2 />}
           title="Your links"
-          description={sharing.trouble ? "They do not open at the moment." : "People can open them."}
+          description={sharing.trouble ? "This PC cannot update them at the moment." : "People can open them."}
           control={
             sharing.trouble ? (
               <Badge tone="warning" dot>
-                Paused
+                Not reached
               </Badge>
             ) : (
               <Badge tone="success" dot>

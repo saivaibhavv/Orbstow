@@ -288,9 +288,13 @@ impl DriveEngine {
         if !known.is_empty() {
             return Ok(known);
         }
-        let id = random_text(9);
-        self.change_config(|c| c.pc_id = id.clone())?;
-        Ok(id)
+        self.change_config(|c| {
+            // Somebody else may have asked at the same time.
+            if c.pc_id.is_empty() {
+                c.pc_id = random_text(9);
+            }
+            c.pc_id.clone()
+        })
     }
 
     fn this_pc(&self) -> TdResult<Pc> {
