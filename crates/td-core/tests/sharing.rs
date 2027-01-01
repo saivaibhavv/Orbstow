@@ -910,13 +910,21 @@ async fn a_pc_that_lags_behind_leaves_links_alone() {
     other.follow_files().await.unwrap();
     assert_eq!(w.file(&l.token).await.1, b"first");
 
-    // The same with other content.
+    // The same with other content, while this PC knows that there is another one.
     rt.sync_index().await.unwrap();
+    other.create_folder(Some(&there), "/Theirs").await.unwrap();
     other.runtime(Some(&there)).await.unwrap().sync_index().await.unwrap();
+    rt.sync_index().await.unwrap();
+    assert!(rt.other_pc_active());
     w.save("/new.txt", b"second").await;
     w.uploaded().await;
-    w.e.follow_files().await.unwrap();
-    assert_eq!(w.file(&l.token).await.1, b"second");
+    // It waits for a calm moment first, and then tells the other PC before the link changes.
+    let t = std::time::Instant::now();
+    while w.file(&l.token).await.1 != b"second" {
+        assert!(t.elapsed() < Duration::from_secs(45), "the link has the old content");
+        w.e.follow_files().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     other.shared_links().await.unwrap();
     other.follow_files().await.unwrap();
     assert_eq!(w.file(&l.token).await.1, b"second");
